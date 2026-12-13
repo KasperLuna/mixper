@@ -38,7 +38,7 @@ struct LiveView: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("LIVE")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 24, weight: .bold))
                     .tracking(3)
                     .foregroundStyle(.white.opacity(0.55))
                 Text(viewModel.info.playlistName)
@@ -53,15 +53,15 @@ struct LiveView: View {
     private var outputBadge: some View {
         HStack(spacing: 8) {
             Image(systemName: viewModel.output.isWireless ? "wifi.exclamationmark" : "hifispeaker.fill")
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 24, weight: .semibold))
             VStack(alignment: .leading, spacing: 1) {
                 Text(viewModel.output.name)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(.white)
                 Text(viewModel.output.isWireless
                      ? "Wireless — \(viewModel.output.latencyClass)"
                      : viewModel.output.latencyClass)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(viewModel.output.isWireless ? Color.orange : .white.opacity(0.6))
             }
         }
@@ -76,7 +76,7 @@ struct LiveView: View {
         VStack(spacing: 12) {
             banner
             Text("NOW PLAYING")
-                .font(.system(size: 14, weight: .bold))
+                .font(.system(size: 24, weight: .bold))
                 .tracking(3)
                 .foregroundStyle(.white.opacity(0.45))
             Text(viewModel.currentTitle)
@@ -91,8 +91,8 @@ struct LiveView: View {
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
             } else {
-                Text(viewModel.isComplete ? "Class rest" : "Last item")
-                    .font(.system(size: 17, weight: .medium))
+                Text(viewModel.isComplete ? "Class complete" : "Last item")
+                    .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(.white.opacity(0.5))
             }
         }
@@ -102,12 +102,12 @@ struct LiveView: View {
         if let reason = viewModel.heldReason {
             VStack(spacing: 12) {
                 Label("Playback held", systemImage: "pause.circle.fill")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(.white)
                 // Verbatim recovery reason: never recompute the time here, so
                 // the banner cannot contradict the resume point.
                 Text(reason)
-                    .font(.system(size: 18))
+                    .font(.system(size: 24))
                     .foregroundStyle(.white.opacity(0.85))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -115,7 +115,7 @@ struct LiveView: View {
                     viewModel.resume()
                 } label: {
                     Label("Resume", systemImage: "play.fill")
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 24, weight: .semibold))
                         .frame(minWidth: 220, minHeight: 52)
                 }
                 .buttonStyle(.borderedProminent)
@@ -127,7 +127,7 @@ struct LiveView: View {
             .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.15)))
         } else if viewModel.isComplete {
             Label("Class complete", systemImage: "flag.checkered")
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 22)
                 .padding(.vertical, 14)
@@ -151,7 +151,7 @@ struct LiveView: View {
     private func countdown(_ label: String, _ seconds: Double) -> some View {
         VStack(spacing: 6) {
             Text(label)
-                .font(.system(size: 12, weight: .bold))
+                .font(.system(size: 24, weight: .bold))
                 .tracking(1.5)
                 .foregroundStyle(.white.opacity(0.5))
             Text(timeString(seconds))
@@ -202,7 +202,7 @@ struct LiveView: View {
                 Image(systemName: systemImage)
                     .font(.system(size: 24, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 24, weight: .semibold))
             }
             .frame(minWidth: 92, minHeight: 64)
             .foregroundStyle(enabled ? Color.white : Color.white.opacity(0.35))
@@ -221,7 +221,7 @@ struct LiveView: View {
             Image(systemName: "speaker.slash.fill")
                 .font(.system(size: 24, weight: .semibold))
             Text("Duck")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 24, weight: .semibold))
         }
         .frame(minWidth: 92, minHeight: 64)
         .foregroundStyle(viewModel.canDuck ? Color.white : Color.white.opacity(0.35))
@@ -250,13 +250,13 @@ struct LiveView: View {
                 in: -30...0,
                 step: 1
             )
-            .frame(maxWidth: 300)
+            .frame(maxWidth: 300, minHeight: 44)
             .tint(.white)
             Text(String(format: "%.0f dB", viewModel.volumeDB))
-                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                .font(.system(size: 24, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.8))
                 .monospacedDigit()
-                .frame(width: 62, alignment: .trailing)
+                .frame(width: 110, alignment: .trailing)
         }
         .disabled(!viewModel.canChangeVolume)
         .opacity(viewModel.canChangeVolume ? 1 : 0.4)
@@ -269,14 +269,14 @@ struct LiveView: View {
             Image(systemName: viewModel.isUnlocking ? "lock.open.fill" : "lock.fill")
                 .font(.system(size: 24, weight: .semibold))
             Text("Hold to unlock")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 24, weight: .semibold))
             if viewModel.isUnlocking {
                 ProgressView(value: viewModel.unlockProgress)
                     .frame(width: 90)
                     .tint(.orange)
             } else {
                 Text("1.2 s")
-                    .font(.system(size: 11))
+                    .font(.system(size: 24))
                     .foregroundStyle(.white.opacity(0.5))
             }
         }
@@ -305,7 +305,7 @@ struct LiveView: View {
     @ViewBuilder private var footer: some View {
         if !viewModel.info.notes.isEmpty {
             Text(viewModel.info.notes)
-                .font(.system(size: 13))
+                .font(.system(size: 24))
                 .foregroundStyle(.white.opacity(0.5))
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)

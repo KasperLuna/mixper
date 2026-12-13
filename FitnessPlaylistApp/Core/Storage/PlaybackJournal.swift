@@ -7,6 +7,8 @@ final class PlaybackJournal {
     /// failure path disable it; production keeps the loud assertion.
     private let assertOnError: Bool
     private(set) var lastError: Error?
+    /// Number of `save` calls; test seam for asserting journaling stopped.
+    private(set) var saveCount = 0
 
     init(store: LibraryStore, assertOnError: Bool = true) {
         self.store = store
@@ -22,6 +24,7 @@ final class PlaybackJournal {
     }
 
     func save(_ snapshot: PlaybackSnapshot) {
+        saveCount += 1
         do {
             try store.dbWriter.write { db in
                 try db.execute(

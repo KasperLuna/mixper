@@ -398,6 +398,9 @@ final class LiveViewModel: ObservableObject {
     /// The only held -> audio path. A programless hold stays held: the engine
     /// must be rebuilt with `restore(snapshot:program:)` before any play.
     func resume() {
+        // A duck released during the hold may have been dropped by the
+        // `.playing` guard; always unlatch it before returning to audio.
+        engine.duck(false)
         guard case let .heldPaused(_, snapshot) = state else { return }
         guard let program, !program.isEmpty else {
             syncFromController()
@@ -410,6 +413,7 @@ final class LiveViewModel: ObservableObject {
         controller.resumeFromHold()
         syncFromController()
         refreshCountdowns()
+        refreshOutput()
     }
 
     func next() {
@@ -434,7 +438,11 @@ final class LiveViewModel: ObservableObject {
     }
 
     func duckHeld(_ held: Bool) {
-        guard case .playing = state else { return }
+        // Press requires playback; release is ALWAYS forwarded so a hold that
+        // interrupts the press can never leave the engine latched at -12 dB.
+        if held {
+            guard case .playing = state else { return }
+        }
         engine.duck(held)
     }
 
@@ -568,13 +576,17 @@ final class LiveViewModel: ObservableObject {
                 return
             }
         }
-        // Stop-and-hold: pause exactly once and show "Class complete" until the
-        // instructor exits. No loop, no next item.
+        // Stop-and-hold: controller.pause() journals and stops its 250 ms timer
+        // before the VM becomes terminal `.complete`. No loop, no next item.
+        controller.pause()
         engine.pause()
         state = .complete
     }
 
     private func syncFromController() {
+        // `.complete` is terminal: the controller is left paused but its state
+        // must not overwrite the end banner on later syncs.
+        if state == .complete { return }
         state = Self.map(controller.state)
     }
 

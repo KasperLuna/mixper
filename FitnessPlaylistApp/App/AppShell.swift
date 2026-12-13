@@ -67,7 +67,7 @@ final class AppShell: ObservableObject {
         let queue = AnalysisQueue(
             store: store,
             libraryRoot: root,
-            bpmDetectorFactory: { BPMDetector() },
+            bpmDetectorFactory: { BeatThisBPMDetector() },
             loudnessMeasurerFactory: { LoudnessAnalyzer() }
         )
         // Set ONCE. The queue delivers off-main; every callback hops to main
@@ -104,11 +104,9 @@ final class AppShell: ObservableObject {
 
         if let snapshot = recovery.restoreHeldStateOnLaunch() {
             presentRestoredHold(snapshot: snapshot, repository: repository)
-        } else if case let .heldPaused(reason, _) = recovery.state,
-                  reason.localizedCaseInsensitiveContains("journal") {
-            // Task 4 publishes a held state naming a journal read failure even
-            // with no snapshot; surfacing it here keeps that failure from being
-            // silently swallowed by the Build screen.
+        } else if recovery.lastLaunchJournalError != nil {
+            // Task 4 exposes the typed launch journal error; surface that held
+            // state instead of letting the Build screen swallow it.
             presentLiveHeld(
                 playlistID: playlist.id,
                 program: nil,

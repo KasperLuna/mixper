@@ -81,6 +81,10 @@ final class RecoveryController {
 
     private var playlistID = UUID()
     private var program: [ResolvedItem] = []
+    /// The journal read failure from the most recent `restoreHeldStateOnLaunch`,
+    /// if any. A typed surface for callers (Task 10 shell) that surface the
+    /// failure without parsing the plain-language reason string.
+    private(set) var lastLaunchJournalError: Error?
     /// Bumped by every `handle`. Callers that drive the engine check it so a
     /// synchronously-reported interruption (e.g. `startAt` hitting a missing
     /// file) cannot be overwritten by the caller's next state assignment.
@@ -203,12 +207,14 @@ final class RecoveryController {
     func restoreHeldStateOnLaunch() -> PlaybackSnapshot? {
         let snapshot = journal.load()
         if let error = journal.takeLastError() {
+            lastLaunchJournalError = error
             state = .heldPaused(
                 reason: "Could not read the saved playback position (journal error: \(error.localizedDescription)). Nothing is playing; press play when ready.",
                 snapshot: idleSnapshot()
             )
             return nil
         }
+        lastLaunchJournalError = nil
         guard let snapshot else { return nil }
 
         playlistID = snapshot.playlistID

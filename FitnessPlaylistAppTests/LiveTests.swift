@@ -9,6 +9,15 @@ import XCTest
 @MainActor
 final class LiveTests: XCTestCase {
     private let playlistID = UUID()
+    private var liveViewModels: [LiveViewModel] = []
+
+    override nonisolated func tearDown() {
+        MainActor.assumeIsolated {
+            for viewModel in liveViewModels { viewModel.deactivate() }
+            liveViewModels.removeAll()
+        }
+        super.tearDown()
+    }
 
     // MARK: - Fakes
 
@@ -111,6 +120,26 @@ final class LiveTests: XCTestCase {
         func stopTicking() {}
     }
 
+    /// Drivable journaling clock: `advance` fires the controller tick once, so a
+    /// test can prove the tick stops after completion.
+    private final class ManualClock: RecoveryClock {
+        var now = Date(timeIntervalSinceReferenceDate: 0)
+        private var handler: (() -> Void)?
+
+        func startTicking(every interval: TimeInterval, _ tick: @escaping () -> Void) {
+            handler = tick
+        }
+
+        func stopTicking() {
+            handler = nil
+        }
+
+        func advance(by seconds: TimeInterval) {
+            now = now.addingTimeInterval(seconds)
+            handler?()
+        }
+    }
+
     // MARK: - Fixtures
 
     private func makeItem(
@@ -149,7 +178,7 @@ final class LiveTests: XCTestCase {
         clock: TestClock = TestClock()
     ) -> LiveViewModel {
         let recovery = controller ?? RecoveryController(engine: engine, journal: journal, clock: NoopClock())
-        return LiveViewModel(
+        let viewModel = LiveViewModel(
             controller: recovery,
             engine: engine,
             playlistID: playlistID,
@@ -164,6 +193,8 @@ final class LiveTests: XCTestCase {
             sleep: sleep,
             now: { clock.now }
         )
+        liveViewModels.append(viewModel)
+        return viewModel
     }
 
     // MARK: - Brief tests
@@ -395,6 +426,80 @@ final class LiveTests: XCTestCase {
     }
 
     // MARK: - Supporting rulings
+
+    func testDuckReleaseSurvivesHoldAndResume() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let viewModel = makeViewModel(program: [makeItem(durationSeconds: 60)], engine: engine, journal: journal)
+        viewModel.beginLive()
+
+        viewModel.duckHeld(true)
+        XCTAssertEqual(engine.duckCalls, [true])
+
+        engine.fire(.deviceChanged)
+        viewModel.tick()
+        XCTAssertTrue(viewModel.canResume)
+
+        // Release arrives after the interruption flipped the VM to held; it must
+        // still reach the engine so the -12 dB latch cannot survive.
+        viewModel.duckHeld(false)
+        XCTAssertEqual(engine.duckCalls.last, false)
+        XCTAssertEqual(engine.duckCalls.filter { $0 }, [true])
+
+        viewModel.resume()
+        XCTAssertEqual(viewModel.state, .playing)
+        XCTAssertEqual(engine.duckCalls.last, false, "resume must also unlatch duck")
+    }
+
+    func testCompleteStopsControllerJournalingAndStaysTerminal() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let clock = ManualClock()
+        let controller = RecoveryController(engine: engine, journal: journal, clock: clock)
+        let viewModel = makeViewModel(
+            program: [makeItem(durationSeconds: 30)],
+            engine: engine,
+            journal: journal,
+            controller: controller
+        )
+        viewModel.beginLive()
+
+        let savesAtStart = journal.saveCount
+        clock.advance(by: 0.25)
+        XCTAssertGreaterThan(journal.saveCount, savesAtStart, "journaling is active while playing")
+
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 30
+        engine.isPlaying = false
+        viewModel.tick()
+
+        XCTAssertEqual(viewModel.state, .complete)
+        XCTAssertNotEqual(controller.state, .playing, "completion pauses the controller")
+        let savesAtComplete = journal.saveCount
+
+        clock.advance(by: 1.0)
+        viewModel.tick()
+        XCTAssertEqual(viewModel.state, .complete, ".complete is terminal")
+        XCTAssertEqual(journal.saveCount, savesAtComplete, "no journal snapshot after completion")
+    }
+
+    func testLaunchJournalErrorIsExposedTyped() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let journal = PlaybackJournal(store: store, assertOnError: false)
+        try store.dbWriter.write { db in
+            try db.execute(sql: "DROP TABLE playback_state")
+        }
+        let engine = FakeEngine()
+        let controller = RecoveryController(engine: engine, journal: journal, clock: NoopClock())
+
+        let snapshot = controller.restoreHeldStateOnLaunch()
+
+        XCTAssertNil(snapshot)
+        XCTAssertNotNil(controller.lastLaunchJournalError, "shell needs a typed launch journal error")
+        guard case .heldPaused = controller.state else {
+            return XCTFail("journal failure must publish a held state")
+        }
+    }
 
     func testSleepAssertionHeldThroughCompleteAndReleasedOnce() throws {
         let engine = FakeEngine()
