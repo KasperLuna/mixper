@@ -114,6 +114,7 @@ final class BuildUITests: XCTestCase {
 
     func testFixedBPFilterBandAndNoBPMExclusion() {
         let inBand = makeTrack(title: "In Band")
+        let exactBoundary = makeTrack(title: "Exact Boundary")
         let boundaryOut = makeTrack(title: "Boundary Out")
         let octave = makeTrack(title: "Octave")
         let noBPMTrack = makeTrack(title: "No BPM")
@@ -127,6 +128,15 @@ final class BuildUITests: XCTestCase {
                     track: inBand,
                     bpmDetected: 126.5,
                     bpmEffective: 126.5,
+                    state: .measured(confidence: .high)
+                )
+            ),
+            LibraryViewModel.Row(
+                track: exactBoundary,
+                analysis: makeAnalysis(
+                    track: exactBoundary,
+                    bpmDetected: 130,
+                    bpmEffective: 130,
                     state: .measured(confidence: .high)
                 )
             ),
@@ -176,11 +186,17 @@ final class BuildUITests: XCTestCase {
         let band = vm.bandMatchedRows()
         let bandTitles = Set(band.map(\.track.title))
         XCTAssertTrue(bandTitles.contains("In Band"))
+        XCTAssertTrue(bandTitles.contains("Exact Boundary"))
         XCTAssertTrue(bandTitles.contains("Octave"))
         XCTAssertTrue(bandTitles.contains("Chase the Sun"))
         XCTAssertFalse(bandTitles.contains("Boundary Out"), "130.5 is outside 128 ± 2")
         XCTAssertFalse(bandTitles.contains("No BPM"))
         XCTAssertFalse(bandTitles.contains("Unmeasured"))
+
+        // The binding matcher is inclusive: exactly 130.0 (target 128, ±2) is
+        // an exact match. The brief's "130 out" sketch conflicts with this.
+        let exactBoundaryRow = rows.first { $0.track.id == exactBoundary.id }!
+        XCTAssertEqual(vm.matchKind(for: exactBoundaryRow), BeatGrid.FixedBandMatch.exact)
 
         // Octave-equivalents are shown with their kind, never as an exact match.
         let octaveRow = rows.first { $0.track.id == octave.id }!
@@ -409,7 +425,46 @@ final class BuildUITests: XCTestCase {
         XCTAssertFalse(vm.hasOverrun)
     }
 
-    // MARK: - 5. Undo restores the latest playlist mutation
+    // MARK: - 5. Segment population + undo
+
+    func testSegmentPopulationAddsTrackToSegmentAndUndoRemovesIt() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+
+        let track = makeTrack(durationSeconds: 10)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+
+        let viewModel = try PlaylistBuilderViewModel(
+            repository: repository,
+            playlistID: playlist.id
+        )
+        try viewModel.addSegment(name: "Block", durationSeconds: 30)
+        guard let segmentEntry = viewModel.topLevelEntries.first,
+              case let .segment(segmentID, _, _, _) = segmentEntry.item.kind else {
+            return XCTFail("expected a segment")
+        }
+
+        try viewModel.addTrack(track.id, toSegmentID: segmentID)
+
+        // Segment is populated: its resolved program contains the track (not
+        // only silence) and still sums to the authoritative duration.
+        let filled = viewModel.program
+        XCTAssertTrue(filled.contains { $0.trackID == track.id })
+        XCTAssertFalse(filled.allSatisfy(\.isSilence))
+        XCTAssertEqual(viewModel.computedDurationSeconds, 30, accuracy: 0.001)
+
+        // Undo removes the population and leaves the empty segment's silence.
+        XCTAssertTrue(try viewModel.undo())
+        let afterUndo = viewModel.program
+        XCTAssertFalse(afterUndo.contains { $0.trackID == track.id })
+        XCTAssertTrue(afterUndo.allSatisfy(\.isSilence))
+    }
+
+    // MARK: - 6. Undo restores the latest playlist mutation
 
     func testUndoRestoresLatestMutation() throws {
         let store = try LibraryStore.makeInMemoryForTesting()

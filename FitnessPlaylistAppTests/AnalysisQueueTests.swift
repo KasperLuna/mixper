@@ -101,6 +101,7 @@ final class AnalysisQueueTests: XCTestCase {
         let failOnConsume: Bool
         let failOnFinish: Bool
         var analyzerVersion: String = "fixture-bpm-v1"
+        var beats: [Beat] = [Beat(timeSeconds: 0.25, isDownbeat: true)]
 
         func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {
             recorder.recordBPM()
@@ -110,7 +111,7 @@ final class AnalysisQueueTests: XCTestCase {
         func finish() throws -> BPMResult {
             if failOnFinish { throw FixtureDetectorError.failed }
             return BPMResult(
-                beats: [Beat(timeSeconds: 0.25, isDownbeat: true)],
+                beats: beats,
                 bpmDetected: 128,
                 confidence: .high,
                 octaveAmbiguous: false
@@ -137,7 +138,8 @@ final class AnalysisQueueTests: XCTestCase {
         failBPM: Bool = false,
         failFinish: Bool = false,
         analyzerVersion: String? = "v1",
-        bpmAnalyzerVersion: String = "fixture-bpm-v1"
+        bpmAnalyzerVersion: String = "fixture-bpm-v1",
+        bpmBeats: [Beat] = [Beat(timeSeconds: 0.25, isDownbeat: true)]
     ) -> AnalysisQueue {
         AnalysisQueue(
             store: environment.store,
@@ -148,7 +150,8 @@ final class AnalysisQueueTests: XCTestCase {
                     recorder: recorder,
                     failOnConsume: failBPM,
                     failOnFinish: failFinish,
-                    analyzerVersion: bpmAnalyzerVersion
+                    analyzerVersion: bpmAnalyzerVersion,
+                    beats: bpmBeats
                 )
             },
             loudnessMeasurerFactory: {
@@ -250,6 +253,7 @@ final class AnalysisQueueTests: XCTestCase {
         XCTAssertEqual(results, [])
         XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 0)
         XCTAssertEqual(try rowCount("waveform_peaks", in: environment.store), 0)
+        XCTAssertEqual(try rowCount("beat", in: environment.store), 0)
     }
 
     func testFinishFailureLeavesNoPartialRow() throws {
@@ -265,6 +269,7 @@ final class AnalysisQueueTests: XCTestCase {
         XCTAssertEqual(errors, [track.id])
         XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 0)
         XCTAssertEqual(try rowCount("waveform_peaks", in: environment.store), 0)
+        XCTAssertEqual(try rowCount("beat", in: environment.store), 0)
     }
 
     func testEnqueueStaleResumesUnanalyzedTracks() throws {
@@ -359,6 +364,129 @@ final class AnalysisQueueTests: XCTestCase {
         // 0.25 s at 20 peaks/s is 5 buckets.
         XCTAssertEqual(peaks.bucketValues().count, 5)
         XCTAssertEqual(try rowCount("waveform_peaks", in: environment.store), 1)
+    }
+
+    func testBeatsPersistedAtomicallyWithAnalysis() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        let queue = makeQueue(environment, recorder: CallRecorder())
+
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+
+        let rows = try environment.store.dbWriter.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                SELECT analyzer_version, time_seconds, is_downbeat FROM beat
+                WHERE content_sha256 = ? ORDER BY time_seconds
+                """,
+                arguments: [track.contentSHA256]
+            )
+        }
+        XCTAssertEqual(rows.count, 1)
+        let version: String = rows[0]["analyzer_version"]
+        let time: Double = rows[0]["time_seconds"]
+        let downbeat: Int64 = rows[0]["is_downbeat"]
+        XCTAssertEqual(version, "v1")
+        XCTAssertEqual(time, 0.25, accuracy: 1e-9)
+        XCTAssertEqual(downbeat, 1)
+    }
+
+    func testReanalysisNewVersionPersistsBeatsAndLatestWins() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+
+        let v1 = makeQueue(
+            environment,
+            recorder: CallRecorder(),
+            analyzerVersion: "v1",
+            bpmBeats: [Beat(timeSeconds: 0.25, isDownbeat: true)]
+        )
+        v1.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        v1.waitUntilIdle()
+
+        let v2 = makeQueue(
+            environment,
+            recorder: CallRecorder(),
+            analyzerVersion: "v2",
+            bpmBeats: [
+                Beat(timeSeconds: 0.5, isDownbeat: false),
+                Beat(timeSeconds: 0.75, isDownbeat: true)
+            ]
+        )
+        v2.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        v2.waitUntilIdle()
+
+        // Old-version rows may remain; the new version's rows are written.
+        let v1Count = try environment.store.dbWriter.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM beat WHERE content_sha256 = ? AND analyzer_version = 'v1'",
+                arguments: [track.contentSHA256]
+            ) ?? 0
+        }
+        let v2Count = try environment.store.dbWriter.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM beat WHERE content_sha256 = ? AND analyzer_version = 'v2'",
+                arguments: [track.contentSHA256]
+            ) ?? 0
+        }
+        XCTAssertEqual(v1Count, 1)
+        XCTAssertEqual(v2Count, 2)
+
+        // Latest analyzer version wins on read.
+        let repository = BuildRepository(store: environment.store, libraryRoot: environment.root)
+        let latest = try repository.loadLatestBeats(contentSHA256: track.contentSHA256)
+        XCTAssertEqual(latest.map(\.timeSeconds), [0.5, 0.75])
+        XCTAssertEqual(latest.map(\.isDownbeat), [false, true])
+    }
+
+    @MainActor
+    func testCutEditorLoadsBeatsFromStoreAfterQueueRun() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        let queue = makeQueue(
+            environment,
+            recorder: CallRecorder(),
+            bpmBeats: [Beat(timeSeconds: 0.25, isDownbeat: true)]
+        )
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+
+        let repository = BuildRepository(store: environment.store, libraryRoot: environment.root)
+        let cut = Cut(
+            id: UUID(),
+            inFrame: 0,
+            outFrame: track.durationFrames,
+            fadeInSeconds: 2,
+            fadeOutSeconds: 2
+        )
+        let playlistID = UUID()
+        let item = PlaylistItem(
+            id: UUID(),
+            playlistID: playlistID,
+            position: 0,
+            kind: .track(trackID: track.id, cutID: nil, transitionOutSeconds: nil)
+        )
+        let viewModel = CutEditorViewModel(
+            playlistID: playlistID,
+            item: item,
+            track: track,
+            cut: cut,
+            repository: repository
+        )
+        XCTAssertTrue(viewModel.beats.isEmpty, "no injected beats before load")
+
+        viewModel.loadBeats()
+        XCTAssertFalse(viewModel.beats.isEmpty, "beats load from the persisted grid")
+
+        let frame = viewModel.secondsToFrame(0.24)
+        XCTAssertNotNil(
+            viewModel.suggestTrimSnap(atFrame: frame, edge: .trimIn),
+            "a persisted beat makes a confirmable snap suggestion available"
+        )
     }
 
     func testCappedResolutionIsBounded() {

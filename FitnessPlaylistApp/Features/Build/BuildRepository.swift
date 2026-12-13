@@ -105,6 +105,45 @@ struct BuildRepository {
         }
     }
 
+    /// Beat grid for the latest analyzer version that produced beats for this
+    /// content hash. `audio_analysis.analyzed_at` (then insert order) picks the
+    /// version, so a reanalysis under a new analyzer version wins while the old
+    /// version's rows may remain in the table untouched.
+    func loadLatestBeats(contentSHA256: String) throws -> [Beat] {
+        try store.dbWriter.read { db in
+            let version: String? = try String.fetchOne(
+                db,
+                sql: """
+                SELECT b.analyzer_version
+                FROM beat b
+                LEFT JOIN audio_analysis a
+                  ON a.content_sha256 = b.content_sha256
+                 AND a.analyzer_version = b.analyzer_version
+                WHERE b.content_sha256 = ?
+                GROUP BY b.analyzer_version
+                ORDER BY COALESCE(a.analyzed_at, -1) DESC, MAX(b.rowid) DESC
+                LIMIT 1
+                """,
+                arguments: [contentSHA256]
+            )
+            guard let version else { return [] }
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT time_seconds, is_downbeat FROM beat
+                WHERE content_sha256 = ? AND analyzer_version = ?
+                ORDER BY time_seconds
+                """,
+                arguments: [contentSHA256, version]
+            )
+            return rows.map { row in
+                let time: Double = row["time_seconds"]
+                let downbeat: Int64 = row["is_downbeat"]
+                return Beat(timeSeconds: time, isDownbeat: downbeat != 0)
+            }
+        }
+    }
+
     // MARK: - Write: seeds (import owns tracks; these seed tests / new playlists)
 
     func insertTrack(_ track: Track) throws {

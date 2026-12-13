@@ -355,18 +355,25 @@ final class AnalysisQueue {
             loudnessShortfallLU: measurable ? gain.shortfallLU : nil
         )
         let waveform = peaks.finish(contentSHA256: target.contentSHA256)
-        let stored = try persist(analysis: analysis, waveform: waveform)
+        let stored = try persist(analysis: analysis, waveform: waveform, beats: bpm.beats)
         onProgress?(item.trackID, stored)
     }
 
     // MARK: - Persistence (one transaction per track)
 
-    /// Persists the analysis + waveform atomically and returns the row as
-    /// actually written. A manual `.noBPM` tag from any prior analyzer version
-    /// for the same content survives reanalysis: the new row stays `.noBPM`
-    /// with a nil effective BPM, while the freshly detected BPM is still stored.
+    /// Persists the analysis + waveform + beat grid atomically and returns the
+    /// row as actually written. A manual `.noBPM` tag from any prior analyzer
+    /// version for the same content survives reanalysis: the new row stays
+    /// `.noBPM` with a nil effective BPM, while the freshly detected BPM is
+    /// still stored. Beat rows are written for this `analyzer_version` in the
+    /// same transaction; old-version rows may remain (the reader picks the
+    /// latest version present).
     @discardableResult
-    private func persist(analysis: AudioAnalysis, waveform: WaveformPeaks) throws -> AudioAnalysis {
+    private func persist(
+        analysis: AudioAnalysis,
+        waveform: WaveformPeaks,
+        beats: [Beat]
+    ) throws -> AudioAnalysis {
         let analyzedAt = Int64(Date().timeIntervalSince1970)
         var stored = analysis
         try store.dbWriter.write { db in
@@ -439,6 +446,27 @@ final class AnalysisQueue {
                     waveform.generatedFromSHA256
                 ]
             )
+            // Beat grid lives in the same transaction: a detector failure never
+            // reaches here, so a failed track writes no beat rows either.
+            try db.execute(
+                sql: "DELETE FROM beat WHERE content_sha256 = ? AND analyzer_version = ?",
+                arguments: [stored.contentSHA256, stored.analyzerVersion]
+            )
+            for beat in beats {
+                try db.execute(
+                    sql: """
+                    INSERT OR REPLACE INTO beat (
+                        content_sha256, analyzer_version, time_seconds, is_downbeat
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    arguments: [
+                        stored.contentSHA256,
+                        stored.analyzerVersion,
+                        beat.timeSeconds,
+                        beat.isDownbeat ? 1 : 0
+                    ]
+                )
+            }
         }
         return stored
     }

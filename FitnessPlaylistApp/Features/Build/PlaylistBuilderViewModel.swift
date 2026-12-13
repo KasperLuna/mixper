@@ -183,6 +183,18 @@ final class PlaylistBuilderViewModel: ObservableObject {
         try refresh()
     }
 
+    /// Append a track to an existing segment container (the repo call is the
+    /// same one used by the segment builder affordance).
+    func addTrack(_ trackID: UUID, toSegmentID segmentID: UUID) throws {
+        guard let repository else { return }
+        try repository.addTrackToSegment(
+            playlistID: playlist.id,
+            segmentID: segmentID,
+            trackID: trackID
+        )
+        try refresh()
+    }
+
     func addSegment(name: String, durationSeconds: Double, at index: Int? = nil) throws {
         guard let repository else { return }
         try repository.addSegment(

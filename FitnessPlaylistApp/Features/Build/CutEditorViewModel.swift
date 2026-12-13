@@ -31,10 +31,12 @@ final class CutEditorViewModel: ObservableObject {
     let playlistID: UUID
     let item: PlaylistItem
     let track: Track
-    let beats: [Beat]
 
     @Published private(set) var baseCut: Cut
     @Published private(set) var waveform: WaveformState = .loading
+    /// Persisted beat grid; loaded from the store unless a test/preview injects
+    /// one. Snap is offered only while this is non-empty.
+    @Published private(set) var beats: [Beat]
     @Published private(set) var pendingTrimSnap: SnapSuggestion? = nil
     @Published private(set) var pendingCrossfadeSeconds: Double? = nil
     @Published private(set) var lastError: String? = nil
@@ -46,6 +48,8 @@ final class CutEditorViewModel: ObservableObject {
     @Published var transitionOutSeconds: Double
 
     private let repository: BuildRepository
+    /// Non-nil = injected seam (tests/preview); `nil` = read the store.
+    private let injectedBeats: [Beat]?
 
     init(
         playlistID: UUID,
@@ -53,14 +57,15 @@ final class CutEditorViewModel: ObservableObject {
         track: Track,
         cut: Cut,
         repository: BuildRepository,
-        beats: [Beat] = []
+        beats: [Beat]? = nil
     ) {
         self.playlistID = playlistID
         self.item = item
         self.track = track
         self.baseCut = cut
         self.repository = repository
-        self.beats = beats
+        self.injectedBeats = beats
+        self.beats = beats ?? []
         self.inFrame = cut.inFrame
         self.outFrame = cut.outFrame
         self.fadeInSeconds = cut.fadeInSeconds
@@ -87,6 +92,22 @@ final class CutEditorViewModel: ObservableObject {
             }
         } catch {
             waveform = .unavailable("Waveform unavailable: \(error)")
+        }
+    }
+
+    // MARK: - Beat grid
+
+    /// Production path: read the persisted grid for the latest analyzer version
+    /// present. An injected seam (tests/preview) is used verbatim instead.
+    func loadBeats() {
+        if let injectedBeats {
+            beats = injectedBeats
+            return
+        }
+        do {
+            beats = try repository.loadLatestBeats(contentSHA256: track.contentSHA256)
+        } catch {
+            beats = []
         }
     }
 

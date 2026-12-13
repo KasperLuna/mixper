@@ -24,7 +24,10 @@ struct CutEditorView: View {
                 .padding(16)
             }
         }
-        .onAppear { viewModel.loadWaveform() }
+        .onAppear {
+            viewModel.loadWaveform()
+            viewModel.loadBeats()
+        }
     }
 
     private var header: some View {

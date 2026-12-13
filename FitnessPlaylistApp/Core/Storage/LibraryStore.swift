@@ -6,7 +6,7 @@ enum LibraryStoreError: Error {
 }
 
 final class LibraryStore {
-    static let schemaVersion = 1
+    static let schemaVersion = 2
 
     let dbWriter: any DatabaseWriter
 
@@ -71,6 +71,9 @@ final class LibraryStore {
                 try db.execute(sql: statement)
             }
         }
+        migrator.registerMigration("v2_beats") { db in
+            try db.execute(sql: beatTableStatement)
+        }
         try migrator.migrate(writer)
     }
 
@@ -85,6 +88,19 @@ final class LibraryStore {
             )
         }
     }
+
+    /// v2: persisted beat/downbeat grid, keyed by content hash + analyzer
+    /// version so a model bump writes a new grid while the old one can remain
+    /// (readers pick the latest analyzer version present).
+    private static let beatTableStatement = """
+        CREATE TABLE beat (
+            content_sha256 TEXT NOT NULL,
+            analyzer_version TEXT NOT NULL,
+            time_seconds REAL NOT NULL,
+            is_downbeat INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (content_sha256, analyzer_version, time_seconds)
+        )
+        """
 
     private static let schemaStatements: [String] = [
         """

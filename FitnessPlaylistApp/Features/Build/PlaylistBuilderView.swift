@@ -7,6 +7,10 @@ import AppKit
 /// all driven by `PlaylistBuilderViewModel` so the view stays thin.
 struct PlaylistBuilderView: View {
     @ObservedObject var viewModel: PlaylistBuilderViewModel
+    /// Library catalog the parent supplies so a segment can be populated with a
+    /// track (`PlaylistBuilderView` does not own the library). Empty disables
+    /// the per-segment "Add track" menu.
+    var availableTracks: [Track] = []
     var onGoLive: ([ResolvedItem]) -> Void = { _ in }
 
     @State private var showingSegmentSheet = false
@@ -31,7 +35,7 @@ struct PlaylistBuilderView: View {
             Divider()
             List {
                 ForEach(viewModel.topLevelEntries, id: \.item.id) { entry in
-                    BuilderRow(entry: entry, viewModel: viewModel)
+                    BuilderRow(entry: entry, viewModel: viewModel, availableTracks: availableTracks)
                 }
                 .onMove(perform: move)
                 .onDelete(perform: delete)
@@ -222,6 +226,7 @@ struct PlaylistBuilderView: View {
 private struct BuilderRow: View {
     let entry: PlaylistEntry
     @ObservedObject var viewModel: PlaylistBuilderViewModel
+    let availableTracks: [Track]
 
     var body: some View {
         switch entry.item.kind {
@@ -268,6 +273,20 @@ private struct BuilderRow: View {
                 .frame(width: 56)
                 .font(.system(size: 11, design: .monospaced))
                 Text("s").font(.caption).foregroundStyle(.secondary)
+                if !availableTracks.isEmpty {
+                    Menu {
+                        ForEach(availableTracks) { track in
+                            Button(track.title.isEmpty ? "Untitled" : track.title) {
+                                try? viewModel.addTrack(track.id, toSegmentID: entry.item.id)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Add a library track inside this segment")
+                }
             }
             let children = viewModel.children(of: entry.item.id)
             ForEach(children, id: \.item.id) { child in

@@ -38,5 +38,5 @@ xcodebuild test -scheme FitnessPlaylistApp -destination 'platform=macOS'
 GRDB + SQLite in WAL mode, `synchronous=FULL`, `foreign_keys=ON`. Migrations run
 on every open and stamp `library_setting.schema_version`. Backups use `VACUUM INTO`
 (never copy a live WAL). Schema tables: `track`, `audio_analysis`, `waveform_peaks`,
-`playlist`, `playlist_item`, `cut`, `edit_event`, `import_source`, `library_setting`,
+`beat`, `playlist`, `playlist_item`, `cut`, `edit_event`, `import_source`, `library_setting`,
 `playback_state`.
