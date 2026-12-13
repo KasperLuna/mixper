@@ -331,6 +331,15 @@ final class AnalysisQueue {
         let bpm = try bpmDetector.finish()
         let loudness = try loudnessMeasurer.finish()
 
+        // Non-finite loudness (digital silence, sub-400 ms input) is stored as
+        // NULL — "not measurable" — and kept at unity gain. Never persist NaN
+        // or ±∞ into the gain column.
+        let measurable = loudness.integratedLUFS.isFinite && loudness.truePeakDBTP.isFinite
+        let gain = GainPolicy.appliedGain(
+            integratedLUFS: loudness.integratedLUFS,
+            truePeakDBTP: loudness.truePeakDBTP
+        )
+
         let analysis = AudioAnalysis(
             contentSHA256: target.contentSHA256,
             analyzerVersion: analyzerVersion,
@@ -339,11 +348,11 @@ final class AnalysisQueue {
             bpmEffective: bpm.bpmDetected,
             bpmState: .measured(confidence: bpm.confidence),
             octaveAmbiguous: bpm.octaveAmbiguous,
-            integratedLUFS: loudness.integratedLUFS,
-            truePeakDBTP: loudness.truePeakDBTP,
-            appliedGainDB: nil,
-            peakLimited: false,
-            loudnessShortfallLU: nil
+            integratedLUFS: measurable ? loudness.integratedLUFS : nil,
+            truePeakDBTP: measurable ? loudness.truePeakDBTP : nil,
+            appliedGainDB: measurable ? gain.gainDB : 0,
+            peakLimited: measurable ? gain.peakLimited : false,
+            loudnessShortfallLU: measurable ? gain.shortfallLU : nil
         )
         let waveform = peaks.finish(contentSHA256: target.contentSHA256)
         let stored = try persist(analysis: analysis, waveform: waveform)
