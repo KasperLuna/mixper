@@ -1,0 +1,299 @@
+import SwiftUI
+
+/// Composition root for the single-window app.
+///
+/// Owns the one `AnalysisQueue` (callbacks are set exactly once and hop to the
+/// main actor before touching a view model), wires Build <-> Live presentation,
+/// and resolves the launch-restored hold into a Live banner without ever
+/// starting audio. Build stays the default surface; Live is presented only by
+/// an explicit Go Live or by a journaled session on launch.
+@MainActor
+final class AppShell: ObservableObject {
+    enum Screen {
+        case build
+        case live
+    }
+
+    @Published private(set) var screen: Screen = .build
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var live: LiveViewModel?
+
+    private(set) var library: LibraryViewModel?
+    private(set) var builder: PlaylistBuilderViewModel?
+
+    private var analysisQueue: AnalysisQueue?
+    private var engine: PlaybackEngine?
+    private var recovery: RecoveryController?
+    private var journal: PlaybackJournal?
+
+    init() {
+        do {
+            try setUp()
+        } catch {
+            errorMessage = "Could not start Fitness Playlist: \(error)"
+        }
+    }
+
+    // MARK: - Composition
+
+    private func setUp() throws {
+        let root = Self.libraryRoot()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let store = try LibraryStore(path: root.appendingPathComponent("Library.sqlite"))
+        let repository = BuildRepository(store: store, libraryRoot: root)
+
+        if try repository.loadPlaylists().isEmpty {
+            try repository.insertPlaylist(Playlist(
+                id: UUID(),
+                kind: .class,
+                name: "My Class",
+                notes: "",
+                templateID: nil,
+                version: 1,
+                createdAt: Date(),
+                updatedAt: Date()
+            ))
+        }
+        guard let playlist = try repository.loadPlaylists().first else {
+            throw AppShellError.noPlaylist
+        }
+
+        let library = try LibraryViewModel(repository: repository, artworkRoot: root)
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        self.library = library
+        self.builder = builder
+
+        let queue = AnalysisQueue(
+            store: store,
+            libraryRoot: root,
+            bpmDetectorFactory: { BPMDetector() },
+            loudnessMeasurerFactory: { LoudnessAnalyzer() }
+        )
+        // Set ONCE. The queue delivers off-main; every callback hops to main
+        // before publishing a view-model change.
+        queue.onProgress = { [weak self] trackID, analysis in
+            Task { @MainActor in
+                guard let self else { return }
+                self.library?.applyAnalysis(trackID: trackID, analysis: analysis)
+                self.builder?.applyAnalysis(trackID: trackID, analysis: analysis)
+            }
+        }
+        queue.onError = { [weak self] trackID, error in
+            Task { @MainActor in
+                self?.library?.handleAnalysisError(trackID: trackID, error: error)
+            }
+        }
+        self.analysisQueue = queue
+        queue.enqueueStale()
+
+        let engine = PlaybackEngine()
+        let journal = PlaybackJournal(store: store)
+        let trackLookup = repository
+        let recovery = RecoveryController(
+            engine: engine,
+            journal: journal,
+            trackName: { id in
+                guard let track = try? trackLookup.loadTrack(id: id) else { return nil }
+                return track.title
+            }
+        )
+        self.engine = engine
+        self.recovery = recovery
+        self.journal = journal
+
+        if let snapshot = recovery.restoreHeldStateOnLaunch() {
+            presentRestoredHold(snapshot: snapshot, repository: repository)
+        } else if case let .heldPaused(reason, _) = recovery.state,
+                  reason.localizedCaseInsensitiveContains("journal") {
+            // Task 4 publishes a held state naming a journal read failure even
+            // with no snapshot; surfacing it here keeps that failure from being
+            // silently swallowed by the Build screen.
+            presentLiveHeld(
+                playlistID: playlist.id,
+                program: nil,
+                metadata: liveInfo(from: builder)
+            )
+        }
+    }
+
+    // MARK: - Build <-> Live
+
+    /// Go Live with a preflight-approved program. A nil program never reaches
+    /// here: `PlaylistBuilderView` disables the control and shows the blockers.
+    func goLive(program: [ResolvedItem]) {
+        guard let recovery, let engine, let builder, !program.isEmpty else { return }
+        let live = makeLive(
+            recovery: recovery,
+            engine: engine,
+            playlistID: builder.playlist.id,
+            program: program,
+            metadata: liveInfo(from: builder)
+        )
+        live.beginLive()
+        self.live = live
+        analysisQueue?.setLiveActive(true)
+        screen = .live
+    }
+
+    /// Exit Live (the only path is the hold-to-confirm unlock). Releases the
+    /// session sleep assertion and resumes background analysis.
+    func exitLive() {
+        live?.deactivate()
+        live = nil
+        // Leaving Live ends the session: pause any audio and clear the crash-
+        // recovery journal so the next launch does not resurrect an intentional exit.
+        recovery?.pause()
+        engine?.pause()
+        engine?.setDuckHeld(false)
+        engine?.setMasterGainDB(0)
+        journal?.clear()
+        analysisQueue?.setLiveActive(false)
+        screen = .build
+    }
+
+    private func presentRestoredHold(snapshot: PlaybackSnapshot, repository: BuildRepository) {
+        let restoredBuilder = try? PlaylistBuilderViewModel(
+            repository: repository,
+            playlistID: snapshot.playlistID
+        )
+        presentLiveHeld(
+            playlistID: snapshot.playlistID,
+            program: restoredBuilder?.program,
+            metadata: liveInfo(from: restoredBuilder)
+        )
+    }
+
+    /// Presents Live in the held state. No audio and no engine load: the first
+    /// Resume performs `restore(snapshot:program:)` then `resumeFromHold()`.
+    private func presentLiveHeld(
+        playlistID: UUID,
+        program: [ResolvedItem]?,
+        metadata: LiveProgramInfo
+    ) {
+        guard let recovery, let engine else { return }
+        let live = makeLive(
+            recovery: recovery,
+            engine: engine,
+            playlistID: playlistID,
+            program: program,
+            metadata: metadata
+        )
+        live.presentRestoredHold()
+        self.live = live
+        analysisQueue?.setLiveActive(true)
+        screen = .live
+    }
+
+    private func makeLive(
+        recovery: RecoveryController,
+        engine: PlaybackEngine,
+        playlistID: UUID,
+        program: [ResolvedItem]?,
+        metadata: LiveProgramInfo
+    ) -> LiveViewModel {
+        let live = LiveViewModel(
+            controller: recovery,
+            engine: engine,
+            playlistID: playlistID,
+            program: program,
+            info: metadata
+        )
+        live.onUnlock = { [weak self] in self?.exitLive() }
+        return live
+    }
+
+    private func liveInfo(from builder: PlaylistBuilderViewModel?) -> LiveProgramInfo {
+        guard let builder else { return LiveProgramInfo(playlistName: "Class") }
+        var titles: [UUID: String] = [:]
+        var segments: [UUID: String] = [:]
+        for entry in builder.entries {
+            if let track = entry.track { titles[track.id] = track.title }
+            if case let .segment(id, name, _, _) = entry.item.kind { segments[id] = name }
+        }
+        return LiveProgramInfo(
+            playlistName: builder.playlist.name,
+            notes: builder.notes,
+            trackTitle: { titles[$0] },
+            segmentName: { segments[$0] }
+        )
+    }
+
+    private static func libraryRoot() -> URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("FitnessPlaylist", isDirectory: true)
+    }
+}
+
+enum AppShellError: Error {
+    case noPlaylist
+}
+
+// MARK: - Root + Build shell views
+
+struct AppShellView: View {
+    @ObservedObject var shell: AppShell
+
+    var body: some View {
+        Group {
+            if let errorMessage = shell.errorMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(40)
+            } else if let library = shell.library, let builder = shell.builder {
+                switch shell.screen {
+                case .build:
+                    BuildShellView(
+                        library: library,
+                        builder: builder,
+                        onGoLive: { shell.goLive(program: $0) }
+                    )
+                case .live:
+                    if let live = shell.live {
+                        LiveView(viewModel: live)
+                    } else {
+                        BuildShellView(
+                            library: library,
+                            builder: builder,
+                            onGoLive: { shell.goLive(program: $0) }
+                        )
+                    }
+                }
+            } else {
+                ProgressView("Opening library…")
+            }
+        }
+        .frame(minWidth: 960, minHeight: 680)
+    }
+}
+
+private struct BuildShellView: View {
+    @ObservedObject var library: LibraryViewModel
+    @ObservedObject var builder: PlaylistBuilderViewModel
+    var onGoLive: ([ResolvedItem]) -> Void
+
+    var body: some View {
+        HSplitView {
+            LibraryView(viewModel: library, onAdd: { track in
+                _ = try? builder.addTrack(track)
+            })
+            .frame(minWidth: 380)
+            PlaylistBuilderView(
+                viewModel: builder,
+                availableTracks: library.allRows.map(\.track),
+                onGoLive: onGoLive
+            )
+            .frame(minWidth: 480)
+        }
+    }
+}

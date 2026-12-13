@@ -304,6 +304,10 @@ final class PlaybackEngine: PlaybackControlling {
             + engine.outputNode.latency
     }
 
+    /// True while the player node is actively producing audio. Live uses this
+    /// (with the position at the last item's end) for its stop-and-hold.
+    var isPlaying: Bool { player.isPlaying }
+
     /// Paused-position and item progression consumed by Task 4 and the Live UI.
     var currentPositionSeconds: Double {
         guard let entry = entry(at: playbackSeconds()) ?? timeline.last else { return 0 }
