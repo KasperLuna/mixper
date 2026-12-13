@@ -1,4 +1,6 @@
 import XCTest
+import CoreGraphics
+import ImageIO
 @testable import FitnessPlaylistApp
 
 final class IngestTests: XCTestCase {
@@ -25,6 +27,33 @@ final class IngestTests: XCTestCase {
         let destination = directory.appendingPathComponent(name)
         try FileManager.default.copyItem(at: source, to: destination)
         return destination
+    }
+
+    private func makeSolidImageData(width: Int, height: Int) -> Data {
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return Data() }
+        context.setFillColor(CGColor(red: 0.8, green: 0.2, blue: 0.4, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = context.makeImage(),
+              let output = CFDataCreateMutable(nil, 0),
+              let destination = CGImageDestinationCreateWithData(
+                output,
+                "public.png" as CFString,
+                1,
+                nil
+              ) else {
+            return Data()
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return Data() }
+        return output as Data
     }
 
     private func audioFileCount(under root: URL) -> Int {
@@ -206,5 +235,38 @@ final class IngestTests: XCTestCase {
             )
         }
         XCTAssertTrue(relPath?.hasSuffix("relocated.wav") ?? false)
+    }
+
+    func testArtworkCacheStoresDownscaledAndReturnsNilForGarbage() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FitnessPlaylistArtwork-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let cache = ArtworkCache(libraryRoot: root)
+        let hash = String(repeating: "a", count: 64)
+        let imageData = makeSolidImageData(width: 1024, height: 768)
+
+        let stored = try XCTUnwrap(cache.store(data: imageData, contentSHA256: hash))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stored.path))
+        XCTAssertEqual(cache.cachedURL(contentSHA256: hash), stored)
+
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(stored as CFURL, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertLessThanOrEqual(max(image.width, image.height), 512)
+
+        let garbageHash = String(repeating: "b", count: 64)
+        XCTAssertNil(cache.store(data: Data([0, 1, 2, 3]), contentSHA256: garbageHash))
+        XCTAssertNil(cache.cachedURL(contentSHA256: garbageHash))
+    }
+
+    func testImportWithoutArtworkSucceedsAndLeavesArtworkCacheEmpty() throws {
+        let (importer, _, root) = try makeImporter()
+        let source = try copyFixture(
+            "tone.wav",
+            into: root.appendingPathComponent("noart", isDirectory: true)
+        )
+        let track = try importer.importFile(at: source, mode: .reference)
+        XCTAssertNil(ArtworkCache(libraryRoot: root).cachedURL(contentSHA256: track.contentSHA256))
     }
 }

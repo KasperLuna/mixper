@@ -52,12 +52,14 @@ final class Importer {
     private let store: LibraryStore
     private let libraryRoot: URL
     private var identity: FileIdentity
+    private let artworkCache: ArtworkCache
     private let fileManager = FileManager.default
 
     init(store: LibraryStore, libraryRoot: URL, identity: FileIdentity = FileIdentity()) {
         self.store = store
         self.libraryRoot = libraryRoot
         self.identity = identity
+        self.artworkCache = ArtworkCache(libraryRoot: libraryRoot)
     }
 
     // MARK: - Import
@@ -94,7 +96,7 @@ final class Importer {
             return (existing, true)
         }
 
-        let probe = try probeAudio(at: sourceURL)
+        let probe = try probeAudio(at: sourceURL, contentSHA256: hash)
         let now = Date()
         let storageMode: StorageMode
         let relPath: String?
@@ -249,7 +251,7 @@ final class Importer {
         var genre: String?
     }
 
-    private func probeAudio(at url: URL) throws -> Probe {
+    private func probeAudio(at url: URL, contentSHA256: String) throws -> Probe {
         let audioFile: AVAudioFile
         do {
             audioFile = try AVAudioFile(forReading: url)
@@ -293,7 +295,12 @@ final class Importer {
             throw ImportError.undecodable(url: url, reason: "decode failed: \(Self.reason(for: error))")
         }
 
-        let metadata = readMetadata(for: url)
+        let items = AVURLAsset(url: url).commonMetadata
+        let metadata = readMetadata(from: items)
+        // Artwork is best-effort and must never affect the import result.
+        if let artwork = artworkData(from: items) {
+            _ = artworkCache.store(data: artwork, contentSHA256: contentSHA256)
+        }
         return Probe(
             title: metadata.title ?? url.deletingPathExtension().lastPathComponent,
             artist: metadata.artist ?? "",
@@ -307,15 +314,24 @@ final class Importer {
         )
     }
 
-    private func readMetadata(for url: URL) -> Metadata {
-        let items = AVURLAsset(url: url).commonMetadata
-        return Metadata(
+    private func readMetadata(from items: [AVMetadataItem]) -> Metadata {
+        Metadata(
             title: stringValue(items, .commonIdentifierTitle),
             artist: stringValue(items, .commonIdentifierArtist),
             album: stringValue(items, .commonIdentifierAlbumName),
             year: yearValue(items, .commonIdentifierCreationDate),
             genre: stringValue(items, .commonIdentifierGenre)
         )
+    }
+
+    private func artworkData(from items: [AVMetadataItem]) -> Data? {
+        guard let item = AVMetadataItem.metadataItems(
+            from: items,
+            filteredByIdentifier: .commonIdentifierArtwork
+        ).first else { return nil }
+        if let data = item.dataValue, !data.isEmpty { return data }
+        if let data = item.value as? Data, !data.isEmpty { return data }
+        return nil
     }
 
     private func stringValue(
