@@ -14,6 +14,7 @@ protocol PlaybackControlling: AnyObject {
     var onInterruption: ((Interruption) -> Void)? { get set }
     var currentPositionSeconds: Double { get }
     var currentItemIndex: Int { get }
+    var programDurationSeconds: Double { get }
     func load(program: [ResolvedItem], startAt index: Int)
     func play()
     func pause()
@@ -87,6 +88,14 @@ enum PlaybackEngineError: Error, Equatable {
 /// `currentItemIndex == incoming` during the transition (the Task 4 contract).
 /// Transitions apply track-to-track only: joins into or out of silence, across
 /// a segment boundary, or after the last item are butt joins.
+///
+/// Real-time mode renders each join on a serial background queue; scheduling
+/// stops at a join until its buffer is ready, so `load()` never decodes the
+/// whole program on the caller thread. A buffer that lands after the playhead
+/// reaches the join can only cause a brief gap, never reordering; a render
+/// failure degrades to a butt join and the incoming item still reports a
+/// genuinely missing file. Manual-render (test) mode renders synchronously so
+/// the offline harness stays deterministic.
 final class PlaybackEngine: PlaybackControlling {
     var onInterruption: ((Interruption) -> Void)?
 
@@ -107,6 +116,7 @@ final class PlaybackEngine: PlaybackControlling {
         let bakedGain: Bool
         let fadeInSeconds: Double
         let fadeOutSeconds: Double
+        let fadeOutEndGain: Double
         let appliesFades: Bool
     }
 
@@ -127,12 +137,20 @@ final class PlaybackEngine: PlaybackControlling {
     // Sequential scheduler state. `pendingIndex` is the next item to enqueue;
     // `awaitingItemCompletion` is true while a chunked item is still streaming
     // its remaining chunks onto the player node. `pendingIncomingOverlapSeconds`
-    // is the head already emitted into the previous join's overlap buffer, and
-    // `deferredOverlap` holds a rendered overlap buffer that must be appended
-    // only after a chunked outgoing item is fully scheduled.
+    // is the head already emitted into the previous join's overlap buffer.
     private var pendingIndex = 0
     private var pendingSeekSeconds: Double = 0
     private var pendingIncomingOverlapSeconds: Double = 0
+    // Overlap buffers are rendered on a serial background queue in real-time
+    // mode so `load()` never decodes every join on the caller thread. The
+    // scheduler chain stops at a join until its buffer is ready; manual-render
+    // (test) mode renders synchronously for determinism.
+    private let overlapRenderQueue = DispatchQueue(label: "PlaybackEngine.OverlapRender")
+    private var preparedOverlapIndex: Int?
+    private var preparedOverlapBuffer: AVAudioPCMBuffer?
+    private var overlapRenderIndex: Int?
+    // A prepared buffer held until a chunked outgoing body is fully scheduled,
+    // so its join can never be appended after a later item.
     private var deferredOverlap: (buffer: AVAudioPCMBuffer, seconds: Double, incomingIndex: Int)?
     private var awaitingItemCompletion = false
     private var scheduleGeneration: UInt64 = 0
@@ -188,7 +206,7 @@ final class PlaybackEngine: PlaybackControlling {
             scheduledFiles.removeAll()
             scheduledFromIndex = 0
             pendingIncomingOverlapSeconds = 0
-            deferredOverlap = nil
+            resetOverlapPreparation()
             lastObservedPlayerSeconds = 0
             return
         }
@@ -364,7 +382,7 @@ final class PlaybackEngine: PlaybackControlling {
         needsReschedule = false
         scheduleAborted = false
         awaitingItemCompletion = false
-        deferredOverlap = nil
+        resetOverlapPreparation()
         pendingIncomingOverlapSeconds = 0
         scheduleGeneration &+= 1
         scheduledFromIndex = startIndex
@@ -382,9 +400,42 @@ final class PlaybackEngine: PlaybackControlling {
         awaitingItemCompletion = false
     }
 
+    private func resetOverlapPreparation() {
+        preparedOverlapIndex = nil
+        preparedOverlapBuffer = nil
+        overlapRenderIndex = nil
+        deferredOverlap = nil
+    }
+
     private func scheduleNextItem() {
         while pendingIndex < programItems.count, !scheduleAborted {
             let index = pendingIndex
+            let requestedOverlap = outgoingOverlapSeconds(at: index)
+            var overlapBuffer: AVAudioPCMBuffer?
+            if requestedOverlap > 0 {
+                if manualRendering {
+                    // Deterministic harness path: no async join is ever pending.
+                    overlapBuffer = renderOverlapBuffer(
+                        outgoing: programItems[index],
+                        incoming: programItems[index + 1],
+                        seconds: requestedOverlap
+                    )
+                } else if preparedOverlapIndex == index {
+                    overlapBuffer = preparedOverlapBuffer
+                    preparedOverlapIndex = nil
+                    preparedOverlapBuffer = nil
+                } else if overlapRenderIndex == index {
+                    // A join render is in flight; the chain resumes on main when
+                    // it lands. Queueing stops with the preceding body already
+                    // scheduled, so a late buffer can only cause a brief gap,
+                    // never reordering (documented bounded risk).
+                    return
+                } else {
+                    startOverlapRender(at: index, seconds: requestedOverlap)
+                    return
+                }
+            }
+            let appliedOutgoingOverlap = overlapBuffer == nil ? 0 : requestedOverlap
             let seekSeconds = pendingSeekSeconds
             let incomingOverlapSeconds = pendingIncomingOverlapSeconds
             pendingSeekSeconds = 0
@@ -393,7 +444,9 @@ final class PlaybackEngine: PlaybackControlling {
             if enqueueItem(
                 at: index,
                 seekSeconds: seekSeconds,
-                incomingOverlapSeconds: incomingOverlapSeconds
+                incomingOverlapSeconds: incomingOverlapSeconds,
+                overlapBuffer: overlapBuffer,
+                outgoingOverlapSeconds: appliedOutgoingOverlap
             ) == .deferred {
                 awaitingItemCompletion = true
                 return
@@ -401,23 +454,36 @@ final class PlaybackEngine: PlaybackControlling {
         }
     }
 
+    /// Renders one join off the scheduling path. The two resolved items are
+    /// snapshotted on main first, so the background pass never reads mutable
+    /// engine state; a stale result is discarded by the generation guard.
+    private func startOverlapRender(at index: Int, seconds: Double) {
+        guard index + 1 < programItems.count else { return }
+        let outgoing = programItems[index]
+        let incoming = programItems[index + 1]
+        let generation = scheduleGeneration
+        overlapRenderIndex = index
+        overlapRenderQueue.async { [weak self] in
+            let buffer = self?.renderOverlapBuffer(outgoing: outgoing, incoming: incoming, seconds: seconds)
+            DispatchQueue.main.async {
+                guard let self, self.scheduleGeneration == generation else { return }
+                self.overlapRenderIndex = nil
+                self.preparedOverlapIndex = index
+                self.preparedOverlapBuffer = buffer
+                self.scheduleNextItem()
+            }
+        }
+    }
+
     private func enqueueItem(
         at index: Int,
         seekSeconds: Double,
-        incomingOverlapSeconds: Double
+        incomingOverlapSeconds: Double,
+        overlapBuffer: AVAudioPCMBuffer?,
+        outgoingOverlapSeconds: Double
     ) -> EnqueueOutcome {
         let item = programItems[index]
-
-        // Render the join before scheduling the body: the outgoing body must
-        // omit exactly the tail the overlap buffer consumes. A rendering
-        // failure degrades to a butt join; the incoming item's own enqueue then
-        // reports a genuinely missing file.
-        let requestedOutgoingOverlap = outgoingOverlapSeconds(at: index)
-        var overlapBuffer: AVAudioPCMBuffer?
-        if requestedOutgoingOverlap > 0 {
-            overlapBuffer = renderOverlapBuffer(outgoingIndex: index, seconds: requestedOutgoingOverlap)
-        }
-        let appliedOutgoingOverlap = overlapBuffer == nil ? 0 : requestedOutgoingOverlap
+        let appliedOutgoingOverlap = overlapBuffer == nil ? 0 : outgoingOverlapSeconds
 
         if item.isSilence {
             let seek = min(max(seekSeconds, 0), item.durationSeconds)
@@ -632,6 +698,7 @@ final class PlaybackEngine: PlaybackControlling {
             bakedGain: true,
             fadeInSeconds: 0,
             fadeOutSeconds: 0,
+            fadeOutEndGain: 0,
             appliesFades: false
         ))
         return actual
@@ -645,6 +712,7 @@ final class PlaybackEngine: PlaybackControlling {
         let outgoing = programItems[index]
         let incoming = programItems[index + 1]
         guard !outgoing.isSilence, !incoming.isSilence,
+              outgoing.segmentID == nil, incoming.segmentID == nil,
               outgoing.url != nil, incoming.url != nil,
               outgoing.transitionOutSeconds > 0 else { return 0 }
         let clamped = CutGeometry.clampTransition(
@@ -656,14 +724,20 @@ final class PlaybackEngine: PlaybackControlling {
         return max(frames, 0) / graphFormat.sampleRate
     }
 
-    /// Linear complementary ramps: outgoing `1 - t/T`, incoming `t/T`, each
-    /// scaled by that item's own gain (positive gain is baked here just as the
-    /// body path bakes it). The result is one graph-format buffer holding both
-    /// sides, scheduled atomically between the two bodies.
-    private func renderOverlapBuffer(outgoingIndex: Int, seconds: Double) -> AVAudioPCMBuffer? {
-        guard outgoingIndex + 1 < programItems.count else { return nil }
-        let outgoing = programItems[outgoingIndex]
-        let incoming = programItems[outgoingIndex + 1]
+    /// Renders one join into a graph-format buffer. Gain law is
+    /// `ramp × stored-fade` composed, not replaced:
+    /// - outgoing `(1 - t/T) × fadeOutGain(remaining = T - t)`
+    /// - incoming `(t/T) × fadeInGain(local = t)`
+    /// where a stored fade gain is `min(remaining / fadeDuration, 1)`. The
+    /// corresponding body entries use the same envelope (incoming through its
+    /// local seek, outgoing through the fade span/end-gain pair), so the stored
+    /// fades stay continuous across the join. Linear complementary ramps;
+    /// positive per-item gain is baked here as on the body path.
+    private func renderOverlapBuffer(
+        outgoing: ResolvedItem,
+        incoming: ResolvedItem,
+        seconds: Double
+    ) -> AVAudioPCMBuffer? {
         guard !outgoing.isSilence, !incoming.isSilence,
               let outgoingURL = outgoing.url, let incomingURL = incoming.url else { return nil }
         guard let outgoingFile = try? AVAudioFile(forReading: outgoingURL),
@@ -672,7 +746,7 @@ final class PlaybackEngine: PlaybackControlling {
         let graphFrames = AVAudioFrameCount(max((seconds * graphFormat.sampleRate).rounded(), 1))
         let outgoingRate = outgoingFile.processingFormat.sampleRate
         let incomingRate = incomingFile.processingFormat.sampleRate
-        guard outgoingRate > 0, incomingRate > 0 else { return nil }
+        guard outgoingRate > 0, incomingRate > 0, seconds > 0 else { return nil }
         let tailFrames = Int64(max((seconds * outgoingRate).rounded(), 1))
         let headFrames = Int64(max((seconds * incomingRate).rounded(), 1))
         let tailStart = max(min(outgoing.outFrame, outgoingFile.length) - tailFrames, outgoing.inFrame)
@@ -699,12 +773,24 @@ final class PlaybackEngine: PlaybackControlling {
         let count = Int(graphFrames)
         let outgoingGain = Float(pow(10, outgoing.gainDB / 20))
         let incomingGain = Float(pow(10, incoming.gainDB / 20))
-        let denominator = Float(max(count - 1, 1))
+        let transition = seconds
+        let outgoingFade = outgoing.fadeOutSeconds
+        let incomingFade = incoming.fadeInSeconds
         for channel in 0..<Int(graphFormat.channelCount) {
             for frame in 0..<count {
-                let progress = Float(frame) / denominator
-                let value = tailChannels[channel][frame] * outgoingGain * (1 - progress)
-                    + headChannels[channel][frame] * incomingGain * progress
+                let local = Double(frame) / graphFormat.sampleRate
+                let rampOut = min(max(1 - local / transition, 0), 1)
+                let rampIn = min(max(local / transition, 0), 1)
+                let fadeOutGain = outgoingFade > 0
+                    ? min(max((transition - local) / outgoingFade, 0), 1)
+                    : 1
+                let fadeInGain = incomingFade > 0
+                    ? min(max(local / incomingFade, 0), 1)
+                    : 1
+                let value = tailChannels[channel][frame] * outgoingGain
+                        * Float(rampOut * fadeOutGain)
+                    + headChannels[channel][frame] * incomingGain
+                        * Float(rampIn * fadeInGain)
                 outputChannels[channel][frame] = value
             }
         }
@@ -798,8 +884,27 @@ final class PlaybackEngine: PlaybackControlling {
     ) {
         let start = timeline.last.map { $0.startSeconds + $0.durationSeconds } ?? 0
         let appliesFades = !item.isSilence
-        let fadeIn = (appliesFades && incomingOverlapSeconds <= 0) ? item.fadeInSeconds : 0
-        let fadeOut = (appliesFades && outgoingOverlapSeconds <= 0) ? item.fadeOutSeconds : 0
+        // Incoming stored fade-in is evaluated against item-local time, which
+        // the body seek already advances past the overlap, so it continues the
+        // overlap's composed envelope instead of restarting.
+        let fadeIn = appliesFades ? item.fadeInSeconds : 0
+        // Outgoing stored fade-out continues through the body up to the
+        // overlap's start; if it is longer than the overlap, the remainder
+        // ramps to `overlap/fadeOut` instead of dipping to silence.
+        let fadeOut: Double
+        let fadeOutEndGain: Double
+        if appliesFades, outgoingOverlapSeconds > 0 {
+            if item.fadeOutSeconds > outgoingOverlapSeconds {
+                fadeOut = item.fadeOutSeconds - outgoingOverlapSeconds
+                fadeOutEndGain = outgoingOverlapSeconds / item.fadeOutSeconds
+            } else {
+                fadeOut = 0
+                fadeOutEndGain = 0
+            }
+        } else {
+            fadeOut = appliesFades ? item.fadeOutSeconds : 0
+            fadeOutEndGain = 0
+        }
         timeline.append(TimelineEntry(
             index: index,
             startSeconds: start,
@@ -809,6 +914,7 @@ final class PlaybackEngine: PlaybackControlling {
             bakedGain: bakedGain,
             fadeInSeconds: fadeIn,
             fadeOutSeconds: fadeOut,
+            fadeOutEndGain: fadeOutEndGain,
             appliesFades: appliesFades
         ))
     }
@@ -819,7 +925,7 @@ final class PlaybackEngine: PlaybackControlling {
         scheduleAborted = true
         scheduleGeneration &+= 1
         awaitingItemCompletion = false
-        deferredOverlap = nil
+        resetOverlapPreparation()
         pendingIncomingOverlapSeconds = 0
         for stream in crossRateStreams { stream.cancel() }
         player.stop()
@@ -876,8 +982,10 @@ final class PlaybackEngine: PlaybackControlling {
             if entry.fadeInSeconds > 0, elapsedInItem < entry.fadeInSeconds {
                 fadeAmplitude *= max(elapsedInItem / entry.fadeInSeconds, 0)
             }
-            if entry.fadeOutSeconds > 0, remaining < entry.fadeOutSeconds {
-                fadeAmplitude *= max(remaining / entry.fadeOutSeconds, 0)
+            if entry.fadeOutSeconds > 0 {
+                let progress = min(max(remaining / entry.fadeOutSeconds, 0), 1)
+                fadeAmplitude *= entry.fadeOutEndGain
+                    + (1 - entry.fadeOutEndGain) * progress
             }
         }
 

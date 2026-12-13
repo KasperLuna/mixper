@@ -85,7 +85,7 @@ final class SchedulerTests: XCTestCase {
         )
     }
 
-    private func entry(_ item: PlaylistItem, _ track: Track) -> PlaylistEntry {
+    private func entry(_ item: PlaylistItem, _ track: Track?) -> PlaylistEntry {
         PlaylistEntry(item: item, track: track)
     }
 
@@ -122,7 +122,7 @@ final class SchedulerTests: XCTestCase {
         let resolved = PlaylistScheduler.resolve(
             playlist: playlist,
             items: [
-                entry(segmentItem, first), // placeholder track, never used for the container
+                entry(segmentItem, nil),
                 entry(firstItem, first),
                 entry(secondItem, second),
                 entry(afterItem, after)
@@ -171,7 +171,7 @@ final class SchedulerTests: XCTestCase {
 
         let truncated = PlaylistScheduler.resolve(
             playlist: playlist,
-            items: [entry(segment, longTrack), entry(child, longTrack)],
+            items: [entry(segment, nil), entry(child, longTrack)],
             cuts: cuts,
             analyses: [:]
         )
@@ -185,7 +185,8 @@ final class SchedulerTests: XCTestCase {
         XCTAssertEqual(cuts[cut.id], cut)
         XCTAssertEqual(cuts[cut.id]?.outFrame, 90_000)
 
-        // Extending the segment restores the full 90 s of audio.
+        // Extending the segment restores the full 90 s of audio and leaves a
+        // 30 s silence remainder (120 s container, 90 s of audio).
         let extended = makeItem(
             playlistID: playlist.id,
             position: 0,
@@ -193,13 +194,16 @@ final class SchedulerTests: XCTestCase {
         )
         let restored = PlaylistScheduler.resolve(
             playlist: playlist,
-            items: [entry(extended, longTrack), entry(child, longTrack)],
+            items: [entry(extended, nil), entry(child, longTrack)],
             cuts: cuts,
             analyses: [:]
         )
-        XCTAssertEqual(restored.count, 1)
+        XCTAssertEqual(restored.count, 2)
         XCTAssertEqual(restored[0].durationSeconds, 90, accuracy: 0.001)
         XCTAssertEqual(restored[0].outFrame, 90_000)
+        XCTAssertTrue(restored[1].isSilence)
+        XCTAssertEqual(restored[1].durationSeconds, 30, accuracy: 0.001)
+        XCTAssertEqual(restored[1].segmentID, segmentID)
     }
 
     func testForkOnEditLeavesOtherPlaylistUntouched() {
@@ -336,5 +340,109 @@ final class SchedulerTests: XCTestCase {
         let removed = PlaylistScheduler.remove(itemID: b.id, from: [a, b, c])
         XCTAssertEqual(removed.map(\.id), [a.id, c.id])
         XCTAssertEqual(removed.map(\.position), [0, 1])
+    }
+
+    func testResolveDiagnosticsReportEveryInvalidRow() {
+        let playlist = makePlaylist()
+        let healthy = makeTrack(durationSeconds: 10)
+        let zero = makeTrack(durationSeconds: 0)
+        let invalidCutTrack = makeTrack(durationSeconds: 10)
+        let invalidCut = makeCut(inFrame: 500, outFrame: 500)
+
+        let duplicateID = UUID()
+        let duplicateFirst = makeItem(
+            playlistID: playlist.id,
+            position: 0,
+            kind: .track(trackID: healthy.id, cutID: nil, transitionOutSeconds: nil),
+            id: duplicateID
+        )
+        let duplicateSecond = makeItem(
+            playlistID: playlist.id,
+            position: 1,
+            kind: .track(trackID: invalidCutTrack.id, cutID: invalidCut.id, transitionOutSeconds: nil),
+            id: duplicateID
+        )
+        let invalidItem = makeItem(
+            playlistID: playlist.id,
+            position: 2,
+            kind: .track(trackID: invalidCutTrack.id, cutID: invalidCut.id, transitionOutSeconds: nil)
+        )
+        let zeroItem = makeItem(
+            playlistID: playlist.id,
+            position: 3,
+            kind: .track(trackID: zero.id, cutID: nil, transitionOutSeconds: nil)
+        )
+        let missingItem = makeItem(
+            playlistID: playlist.id,
+            position: 4,
+            kind: .track(trackID: UUID(), cutID: nil, transitionOutSeconds: nil)
+        )
+
+        let child = makeItem(
+            playlistID: playlist.id,
+            position: 6,
+            kind: .track(trackID: healthy.id, cutID: nil, transitionOutSeconds: nil)
+        )
+        let nestedID = UUID()
+        let nested = makeItem(
+            playlistID: playlist.id,
+            position: 7,
+            kind: .segment(id: nestedID, name: "Nested", durationSeconds: 5, childIDs: [])
+        )
+        let absentChildID = UUID()
+        let segmentID = UUID()
+        let segment = makeItem(
+            playlistID: playlist.id,
+            position: 5,
+            kind: .segment(
+                id: segmentID,
+                name: "Block",
+                durationSeconds: 20,
+                childIDs: [child.id, child.id, nested.id, absentChildID]
+            )
+        )
+
+        let result = PlaylistScheduler.resolveWithDiagnostics(
+            playlist: playlist,
+            items: [
+                entry(duplicateFirst, healthy),
+                entry(duplicateSecond, invalidCutTrack),
+                entry(invalidItem, invalidCutTrack),
+                entry(zeroItem, zero),
+                entry(missingItem, nil),
+                entry(segment, nil),
+                entry(child, healthy),
+                entry(nested, nil)
+            ],
+            cuts: [invalidCut.id: invalidCut],
+            analyses: [:]
+        )
+
+        let kinds = result.diagnostics.map(\.kind)
+        XCTAssertTrue(kinds.contains(.duplicateItemID(duplicateID)))
+        XCTAssertTrue(kinds.contains(.invalidCut(itemID: invalidItem.id)))
+        XCTAssertTrue(kinds.contains(.zeroFrameTrack(itemID: zeroItem.id)))
+        XCTAssertTrue(kinds.contains(.missingTrack(itemID: missingItem.id)))
+        XCTAssertTrue(kinds.contains(.missingTrack(itemID: absentChildID)))
+        XCTAssertTrue(kinds.contains(.duplicateChildID(segmentID: segmentID, childID: child.id)))
+        XCTAssertTrue(kinds.contains(.nestedSegment(itemID: nested.id)))
+        XCTAssertTrue(result.diagnostics.allSatisfy { !$0.message.isEmpty })
+
+        // Duplicate id: first row wins (one item carrying the healthy track).
+        XCTAssertEqual(result.items.filter { $0.sourceItemID == duplicateID }.count, 1)
+        // Invalid cut: diagnosed but still plays the whole track.
+        let invalidResolved = result.items.first { $0.sourceItemID == invalidItem.id }
+        XCTAssertEqual(invalidResolved?.inFrame, 0)
+        XCTAssertEqual(invalidResolved?.outFrame, 10_000)
+        XCTAssertEqual(invalidResolved?.durationSeconds ?? 0, 10, accuracy: 0.001)
+        // Zero-frame/missing tracks produce no audio item.
+        XCTAssertFalse(result.items.contains { $0.sourceItemID == zeroItem.id })
+        XCTAssertFalse(result.items.contains { $0.sourceItemID == missingItem.id })
+        // Only the first child survives; the segment fills 10 s and leaves 10 s silence.
+        XCTAssertEqual(result.items.filter { $0.sourceItemID == child.id }.count, 1)
+        let silence = result.items.last
+        XCTAssertTrue(silence?.isSilence ?? false)
+        XCTAssertEqual(silence?.durationSeconds ?? 0, 10, accuracy: 0.001)
+        XCTAssertEqual(silence?.segmentID, segmentID)
     }
 }

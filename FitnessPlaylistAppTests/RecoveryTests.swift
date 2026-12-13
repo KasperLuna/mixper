@@ -10,6 +10,7 @@ final class RecoveryTests: XCTestCase {
         var onInterruption: ((Interruption) -> Void)?
         var currentPositionSeconds: Double = 0
         var currentItemIndex: Int = 0
+        var programDurationSeconds: Double = 0
 
         var playCount = 0
         var pauseCount = 0

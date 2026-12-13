@@ -567,4 +567,87 @@ final class PlaybackEngineTests: XCTestCase {
         XCTAssertEqual(rms(output, range: 50_000..<94_000), 0.25, accuracy: 0.01)
         XCTAssertEqual(engine.currentItemIndex, 1)
     }
+
+    func testOverlapComposesStoredFadeWithRamp() throws {
+        let directory = try makeFixtureDirectory()
+        let silence = try constantWAV(
+            in: directory,
+            name: "fade-silence.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 96_000,
+            value: 0
+        )
+        let incoming = try constantWAV(
+            in: directory,
+            name: "fade-incoming.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 96_000,
+            value: 0.25
+        )
+
+        func renderedIncomingRMS(fadeIn: Double) throws -> Double {
+            let engine = try makeEngine()
+            engine.load(
+                program: [
+                    item(url: silence, durationSeconds: 2, inFrame: 0, outFrame: 96_000, transitionOutSeconds: 1),
+                    item(
+                        url: incoming,
+                        durationSeconds: 2,
+                        inFrame: 0,
+                        outFrame: 96_000,
+                        fadeInSeconds: fadeIn,
+                        transitionOutSeconds: 0
+                    )
+                ],
+                startAt: 0
+            )
+            engine.play()
+            let output = try render(engine, frames: 74_400)
+            // 1.45–1.55 s: mid-overlap of the 1 s transition.
+            return rms(output, range: 69_600..<74_400)
+        }
+
+        let rampOnly = try renderedIncomingRMS(fadeIn: 0)
+        let composed = try renderedIncomingRMS(fadeIn: 2)
+
+        // Ramp-only mid-overlap: 0.25 × 0.5 ramp ≈ 0.088 RMS.
+        XCTAssertGreaterThan(rampOnly, 0.06)
+        // Stored 2 s fade × 0.5 ramp = 0.25 gain factor → ~0.022 RMS.
+        XCTAssertGreaterThan(composed, 0.005)
+        XCTAssertLessThan(composed, rampOnly * 0.5, "stored fade-in must compose with the ramp")
+    }
+
+    func testEngineDoesNotCrossfadeWithinSegments() throws {
+        let directory = try makeFixtureDirectory()
+        let first = try constantWAV(
+            in: directory,
+            name: "segment-first.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 96_000,
+            value: 0.5
+        )
+        let second = try constantWAV(
+            in: directory,
+            name: "segment-second.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 96_000,
+            value: 0.25
+        )
+        let segmentID = UUID()
+
+        var firstItem = item(url: first, durationSeconds: 2, inFrame: 0, outFrame: 96_000, transitionOutSeconds: 1)
+        var secondItem = item(url: second, durationSeconds: 2, inFrame: 0, outFrame: 96_000)
+        firstItem.segmentID = segmentID
+        secondItem.segmentID = segmentID
+
+        let engine = try makeEngine()
+        engine.load(program: [firstItem, secondItem], startAt: 0)
+
+        // Segment children butt-join: the declared 1 s transition is ignored.
+        XCTAssertEqual(engine.programDurationSeconds, 4, accuracy: 0.001)
+    }
 }

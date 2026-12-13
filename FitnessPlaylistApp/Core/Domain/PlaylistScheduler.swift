@@ -2,10 +2,36 @@ import Foundation
 
 /// A playlist row joined with the track it points at. `PlaylistItem` stores
 /// only a `trackID`; resolving needs the track's frame domain and file URL, so
-/// Task 9 hands the scheduler these joined entries (one join query).
+/// Task 9 hands the scheduler these joined entries (one join query). Segment
+/// container rows have no track of their own: `track` is nil for them.
 struct PlaylistEntry: Equatable {
     var item: PlaylistItem
-    var track: Track
+    var track: Track?
+}
+
+/// A non-fatal resolution problem. `resolve` never hides bad rows silently:
+/// callers that need to surface (or block Go Live on) data problems use
+/// `resolveWithDiagnostics`, while the plain `resolve` keeps the same first-wins
+/// / whole-track-fallback behaviour for backward compatibility.
+struct ResolveDiagnostic: Equatable {
+    enum Kind: Equatable {
+        /// A stored cut failed `CutGeometry.validate`; the whole track is played
+        /// as a fallback (Task 9 preflight must block Go Live on this).
+        case invalidCut(itemID: UUID)
+        /// The joined track has no usable frame domain, so no audio is produced.
+        case zeroFrameTrack(itemID: UUID)
+        /// A track item (or segment child) has no joined track row.
+        case missingTrack(itemID: UUID)
+        /// A later playlist row reused an earlier row's id; the first wins.
+        case duplicateItemID(UUID)
+        /// A segment listed the same child id more than once; the first wins.
+        case duplicateChildID(segmentID: UUID, childID: UUID)
+        /// A segment child is itself a segment; nesting is rejected.
+        case nestedSegment(itemID: UUID)
+    }
+
+    let kind: Kind
+    let message: String
 }
 
 /// Pure program resolution for the playback engine.
@@ -21,7 +47,8 @@ struct PlaylistEntry: Equatable {
 ///   `childIDs` order; each item contributes its own duration (cut span ÷ track
 ///   sample rate, or the whole track when cutless). The sum fills the segment;
 ///   any shortfall becomes one explicit `isSilence` remainder item so Live
-///   countdowns stay honest. Nested segments are rejected by construction.
+///   countdowns stay honest. Nested segments are rejected (diagnosed and
+///   skipped), not silently flattened.
 /// - An overrunning child is truncated **ephemerally** at the segment end: only
 ///   the returned `ResolvedItem` is shortened; the stored `Cut` is never
 ///   mutated, so extending the segment restores the audio.
@@ -51,12 +78,42 @@ enum PlaylistScheduler {
         cuts: [UUID: Cut],
         analyses: [String: AudioAnalysis]
     ) -> [ResolvedItem] {
-        let entriesByID = Dictionary(items.map { ($0.item.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let childIDs = Set(items.flatMap { entry -> [UUID] in
+        resolveWithDiagnostics(
+            playlist: playlist,
+            items: items,
+            cuts: cuts,
+            analyses: analyses
+        ).items
+    }
+
+    static func resolveWithDiagnostics(
+        playlist: Playlist,
+        items: [PlaylistEntry],
+        cuts: [UUID: Cut],
+        analyses: [String: AudioAnalysis]
+    ) -> (items: [ResolvedItem], diagnostics: [ResolveDiagnostic]) {
+        var diagnostics: [ResolveDiagnostic] = []
+
+        // First row wins on a duplicate id; later rows are diagnosed and dropped.
+        var seenItemIDs = Set<UUID>()
+        var uniqueItems: [PlaylistEntry] = []
+        for entry in items {
+            guard seenItemIDs.insert(entry.item.id).inserted else {
+                diagnostics.append(ResolveDiagnostic(
+                    kind: .duplicateItemID(entry.item.id),
+                    message: "playlist item \(entry.item.id) appears more than once; keeping the first row"
+                ))
+                continue
+            }
+            uniqueItems.append(entry)
+        }
+
+        let entriesByID = Dictionary(uniqueItems.map { ($0.item.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let childIDs = Set(uniqueItems.flatMap { entry -> [UUID] in
             guard case let .segment(_, _, _, ids) = entry.item.kind else { return [] }
             return ids
         })
-        let topLevel = items
+        let topLevel = uniqueItems
             .filter { !childIDs.contains($0.item.id) }
             .sorted { $0.item.position < $1.item.position }
 
@@ -70,7 +127,8 @@ enum PlaylistScheduler {
                     transitionOut: transitionOut(of: entry.item),
                     cuts: cuts,
                     analyses: analyses,
-                    segmentID: nil
+                    segmentID: nil,
+                    diagnostics: &diagnostics
                 ) {
                     resolved.append(item)
                 }
@@ -81,13 +139,14 @@ enum PlaylistScheduler {
                     childIDs: segmentChildIDs,
                     entriesByID: entriesByID,
                     cuts: cuts,
-                    analyses: analyses
+                    analyses: analyses,
+                    diagnostics: &diagnostics
                 ))
             }
         }
 
         normalizeTransitions(&resolved)
-        return resolved
+        return (resolved, diagnostics)
     }
 
     private static func resolveSegment(
@@ -96,20 +155,40 @@ enum PlaylistScheduler {
         childIDs: [UUID],
         entriesByID: [UUID: PlaylistEntry],
         cuts: [UUID: Cut],
-        analyses: [String: AudioAnalysis]
+        analyses: [String: AudioAnalysis],
+        diagnostics: inout [ResolveDiagnostic]
     ) -> [ResolvedItem] {
         guard durationSeconds > 0 else { return [] }
         var result: [ResolvedItem] = []
         var filled = 0.0
+        var seenChildren = Set<UUID>()
 
         for childID in childIDs {
-            guard let entry = entriesByID[childID],
-                  case .track = entry.item.kind else {
-                // Missing child references and nested segments are invalid by
-                // construction; skip rather than silently turning them into
-                // audio of the wrong kind.
+            guard seenChildren.insert(childID).inserted else {
+                diagnostics.append(ResolveDiagnostic(
+                    kind: .duplicateChildID(segmentID: id, childID: childID),
+                    message: "segment \(id) lists child \(childID) more than once; keeping the first"
+                ))
                 continue
             }
+            guard let entry = entriesByID[childID] else {
+                diagnostics.append(ResolveDiagnostic(
+                    kind: .missingTrack(itemID: childID),
+                    message: "segment \(id) references missing child row \(childID)"
+                ))
+                continue
+            }
+            switch entry.item.kind {
+            case .segment:
+                diagnostics.append(ResolveDiagnostic(
+                    kind: .nestedSegment(itemID: childID),
+                    message: "segment child \(childID) is itself a segment; nested segments are rejected"
+                ))
+                continue
+            case .track:
+                break
+            }
+
             let remaining = durationSeconds - filled
             guard remaining > epsilon else { break }
             guard let item = resolveTrack(
@@ -118,19 +197,22 @@ enum PlaylistScheduler {
                 transitionOut: transitionOut(of: entry.item),
                 cuts: cuts,
                 analyses: analyses,
-                segmentID: id
+                segmentID: id,
+                diagnostics: &diagnostics
             ) else { continue }
 
             if item.durationSeconds <= remaining + epsilon {
                 result.append(item)
                 filled += item.durationSeconds
             } else {
-                let frames = Int64((remaining * entry.track.sampleRate).rounded())
+                let frameRate = entry.track?.sampleRate ?? 0
+                guard frameRate > 0 else { continue }
+                let frames = Int64((remaining * frameRate).rounded())
                 let truncatedOut = min(item.outFrame, item.inFrame + frames)
                 guard truncatedOut > item.inFrame else { break }
                 var truncated = item
                 truncated.outFrame = truncatedOut
-                truncated.durationSeconds = Double(truncatedOut - item.inFrame) / entry.track.sampleRate
+                truncated.durationSeconds = Double(truncatedOut - item.inFrame) / frameRate
                 truncated.transitionOutSeconds = 0
                 result.append(truncated)
                 filled = durationSeconds
@@ -164,12 +246,25 @@ enum PlaylistScheduler {
         transitionOut: Double?,
         cuts: [UUID: Cut],
         analyses: [String: AudioAnalysis],
-        segmentID: UUID?
+        segmentID: UUID?,
+        diagnostics: inout [ResolveDiagnostic]
     ) -> ResolvedItem? {
-        let track = entry.track
-        guard track.durationFrames > 0, track.sampleRate > 0 else { return nil }
+        guard let track = entry.track else {
+            diagnostics.append(ResolveDiagnostic(
+                kind: .missingTrack(itemID: entry.item.id),
+                message: "track item \(entry.item.id) has no joined track row"
+            ))
+            return nil
+        }
+        guard track.durationFrames > 0, track.sampleRate > 0 else {
+            diagnostics.append(ResolveDiagnostic(
+                kind: .zeroFrameTrack(itemID: entry.item.id),
+                message: "track \(track.id) has no usable frame domain (\(track.durationFrames) frames @ \(track.sampleRate) Hz)"
+            ))
+            return nil
+        }
         let cut = cutID.flatMap { cuts[$0] }
-        let range = frames(for: cut, track: track)
+        let range = frames(for: cut, track: track, itemID: entry.item.id, diagnostics: &diagnostics)
         let duration = Double(range.out - range.in) / track.sampleRate
         guard duration > 0 else { return nil }
 
@@ -189,16 +284,27 @@ enum PlaylistScheduler {
         )
     }
 
-    /// Defensive sanitisation for stored rows; `CutGeometry.validate` is the
-    /// editor gate. A cutless item is the whole track; an invalid stored range
-    /// falls back to the whole track rather than yielding silence.
-    private static func frames(for cut: Cut?, track: Track) -> (in: Int64, out: Int64) {
+    /// A cutless item is the whole track. A stored cut that fails validation is
+    /// diagnosed and falls back to the whole track — never to a range the user
+    /// did not select. Task 9 preflight blocks Go Live on `invalidCut`.
+    private static func frames(
+        for cut: Cut?,
+        track: Track,
+        itemID: UUID,
+        diagnostics: inout [ResolveDiagnostic]
+    ) -> (in: Int64, out: Int64) {
         let total = track.durationFrames
         guard let cut else { return (0, total) }
-        let start = min(max(cut.inFrame, 0), max(total - 1, 0))
-        let end = min(max(cut.outFrame, 0), total)
-        guard end > start else { return (0, total) }
-        return (start, end)
+        do {
+            try CutGeometry.validate(cut: cut, trackFrames: total)
+            return (cut.inFrame, cut.outFrame)
+        } catch {
+            diagnostics.append(ResolveDiagnostic(
+                kind: .invalidCut(itemID: itemID),
+                message: "cut \(cut.id) is invalid (\(error)); playing the whole track"
+            ))
+            return (0, total)
+        }
     }
 
     private static func url(for track: Track) -> URL {
