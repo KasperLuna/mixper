@@ -9,5 +9,13 @@ struct FitnessPlaylistApp: App {
             AppShellView(shell: shell)
         }
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Toggle("Freeze Updates", isOn: Binding(
+                    get: { shell.updatesFrozen },
+                    set: { shell.setUpdatesFrozen($0) }
+                ))
+            }
+        }
     }
 }

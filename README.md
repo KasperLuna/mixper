@@ -40,3 +40,96 @@ on every open and stamp `library_setting.schema_version`. Backups use `VACUUM IN
 (never copy a live WAL). Schema tables: `track`, `audio_analysis`, `waveform_peaks`,
 `beat`, `playlist`, `playlist_item`, `cut`, `edit_event`, `import_source`, `library_setting`,
 `playback_state`.
+
+## Gatekeeper (first launch on each Mac)
+
+The app is ad-hoc signed and **not notarized** (free distribution, no paid Apple
+Developer ID), delivered as a zip from a public GitHub Release. On a new Mac the
+first launch is blocked once:
+
+1. Unzip and move `FitnessPlaylistApp.app` to `/Applications` (or wherever it will live).
+2. Try to open it once. macOS reports that it cannot verify the app.
+3. Open System Settings → Privacy & Security, scroll to the blocked-app notice,
+   click **Open Anyway**, authenticate.
+4. Confirm **Open** in the follow-up dialog.
+
+This is one-time per Mac. Do not add a Gatekeeper bypass: the app is never
+quarantine-stripped for the user.
+
+## Update mechanism
+
+v1 ships the **small custom updater** in `Core/Updates/AppUpdater.swift`: explicit
+in-app check only, GitHub Releases feed, mandatory checksum + Ed25519
+verification, previous `.app` retained, rollback, persisted freeze toggle.
+Nothing is automatic; a frozen app makes zero network calls for prompts, while a
+manual check still runs.
+
+**Sparkle was not adopted now.** The Mac step must run the deferred spike before
+switching, because a wrong choice strands updates. Switch-to-Sparkle criteria:
+Sparkle verifies EdDSA signatures across two consecutive ad-hoc-signed updates
+with no signature-continuity break, app-delivered updates survive quarantine
+without extra user steps beyond the documented one-time Gatekeeper open, and a
+Sparkle rollback restores a working bundle. Spike checklist (Mac, expected branch
+`spike/updater-mac`, not yet created — the Linux host cannot run it):
+
+- signature continuity under ad-hoc signing across consecutive updates;
+- quarantine behaviour of app-delivered updates (downloaded zip/app xattrs,
+  first-launch prompts);
+- rollback swap of the running bundle.
+
+No Sparkle dependency is added until that spike passes.
+
+**Placeholders to fill at Mac release setup:** `GitHubReleaseFeedProvider.owner` /
+`.repo` and `AppUpdater.productionPublicKey` are clearly marked placeholders.
+Never guess a real repo. Generate the Ed25519 keypair at release setup, embed only
+the base64 public key, and keep the private key outside the repository.
+
+### Feed format (exact)
+
+`appcast.json` is an asset attached to the latest GitHub Release:
+
+```json
+{
+  "version": "1.2.0",
+  "zipURL": "https://github.com/<owner>/<repo>/releases/download/v1.2.0/FitnessPlaylistApp-1.2.0.zip",
+  "sha256": "<lowercase hex SHA-256 of the zip bytes>",
+  "signature": "<base64 Ed25519 signature over the zip bytes>"
+}
+```
+
+The provider does `GET https://api.github.com/repos/<owner>/<repo>/releases/latest`,
+finds the asset named `appcast.json`, fetches its `browser_download_url`, and
+decodes the JSON above. The zip is downloaded from `zipURL`. Install proceeds
+only when **both** the SHA-256 matches **and** the Ed25519 signature verifies
+(CryptoKit `Curve25519.Signing`); a placeholder or wrong-length public key fails
+closed with `.unconfiguredKey`. Extraction uses `/usr/bin/ditto -x -k`.
+
+Swap/rollback: the new bundle is staged beside the running app; the current
+`.app` moves to `../PreviousVersions/FitnessPlaylistApp-<version>.app` (collision
+is a named error, never an overwrite), then the staged bundle moves in. Any
+failure before the swap leaves the running bundle untouched. Relaunch activates
+the new bundle and terminates the old process after 0.5 s. Rollback swaps the
+newest retained previous bundle back in, displacing the current one as
+`...-failed.app`. Moving a running `.app` must be verified on the Mac (⚠️
+Mac-verify).
+
+## Diagnostics
+
+`DiagnosticsExport.makeRedactedLog()` writes a local file with the app version,
+schema version, distinct analyzer versions present in the database, and
+track/playlist counts. No paths or usernames, no audio, no telemetry, no network.
+
+## Release checklist
+
+1. Build the app, then ad-hoc sign it:
+   `codesign --force --deep --sign - FitnessPlaylistApp.app`.
+2. Zip the bundle with its parent:
+   `ditto -c -k --keepParent FitnessPlaylistApp.app FitnessPlaylistApp-<version>.zip`.
+3. Hash the zip: `shasum -a 256 FitnessPlaylistApp-<version>.zip`.
+4. Sign the zip bytes with the release Ed25519 private key (held outside the
+   repo), base64 the signature, and write `appcast.json` with the four fields.
+5. Create the GitHub Release on the public repo tagged `v<version>`; attach the
+   zip and `appcast.json`.
+6. Previous-version retention: the install move keeps the prior `.app` in
+   `PreviousVersions/`; update the version in Xcode for each release.
+7. Re-check the Gatekeeper instructions above; they ship with the release.

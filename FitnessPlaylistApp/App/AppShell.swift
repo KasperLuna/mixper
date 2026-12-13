@@ -17,21 +17,33 @@ final class AppShell: ObservableObject {
     @Published private(set) var screen: Screen = .build
     @Published private(set) var errorMessage: String?
     @Published private(set) var live: LiveViewModel?
+    @Published private(set) var updatesFrozen: Bool
 
     private(set) var library: LibraryViewModel?
     private(set) var builder: PlaylistBuilderViewModel?
 
+    private let updater: AppUpdater
     private var analysisQueue: AnalysisQueue?
     private var engine: PlaybackEngine?
     private var recovery: RecoveryController?
     private var journal: PlaybackJournal?
 
     init() {
+        let updater = AppUpdater()
+        self.updater = updater
+        self.updatesFrozen = updater.freezeUpdates
         do {
             try setUp()
         } catch {
             errorMessage = "Could not start Fitness Playlist: \(error)"
         }
+    }
+
+    /// Persisted freeze toggle. Frozen update prompts make zero network calls;
+    /// a manual check still proceeds (no UI for a check is wired in v1).
+    func setUpdatesFrozen(_ frozen: Bool) {
+        updater.freezeUpdates = frozen
+        updatesFrozen = frozen
     }
 
     // MARK: - Composition
