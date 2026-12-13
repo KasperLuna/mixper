@@ -135,7 +135,7 @@ final class BPMTests: XCTestCase {
 
     // MARK: - Step 1 tests
 
-    func testClickTrack128DetectedWithin2BPM() throws {
+    func testClickTrack128PostProcessingWithin2BPM() throws {
         let grid = clickGrid(bpm: 128, beats: 24)
         let buffers = try synthesizeClicks(
             at: grid.map(\.timeSeconds),
@@ -181,16 +181,25 @@ final class BPMTests: XCTestCase {
 
     func testNoBPMStateExcludesFromFixedBandFilter() {
         var stored = analysis(detected: 128, effective: 128)
-        XCTAssertTrue(BeatGrid.matchesFixedBand(stored, targetBPM: 128))
+        XCTAssertEqual(BeatGrid.fixedBandMatch(stored, targetBPM: 128), .exact)
 
         BeatGrid.markNoBPM(&stored)
         XCTAssertEqual(stored.bpmState, .noBPM)
         XCTAssertNil(stored.bpmEffective)
         XCTAssertFalse(BeatGrid.matchesFixedBand(stored, targetBPM: 128))
+        XCTAssertNil(BeatGrid.fixedBandMatch(stored, targetBPM: 128))
 
-        // Octave equivalents are flagged as matches for a measured track.
+        // Octave equivalents match but are surfaced as such, not as exact.
         let half = analysis(detected: 64, effective: 64)
-        XCTAssertTrue(BeatGrid.matchesFixedBand(half, targetBPM: 128))
+        XCTAssertEqual(BeatGrid.fixedBandMatch(half, targetBPM: 128), .doubled)
+        let double = analysis(detected: 256, effective: 256)
+        XCTAssertEqual(BeatGrid.fixedBandMatch(double, targetBPM: 128), .halved)
+    }
+
+    func testStaleUnmeasuredRowWithDetectedValueDoesNotMatch() {
+        let stale = analysis(detected: 128, effective: 128, state: .unmeasured)
+        XCTAssertNil(BeatGrid.fixedBandMatch(stale, targetBPM: 128))
+        XCTAssertFalse(BeatGrid.matchesFixedBand(stale, targetBPM: 128))
     }
 
     func testSnapAndQuantize() {
@@ -270,6 +279,15 @@ final class BPMTests: XCTestCase {
         XCTAssertEqual(stored.bpmState, .noBPM)
         XCTAssertNil(stored.bpmEffective)
         XCTAssertEqual(stored.bpmDetected, 128)
+    }
+
+    func testApplyOctaveShiftRejectsArbitraryFactor() {
+        var stored = analysis(detected: 128, effective: 128)
+        stored.octaveAmbiguous = true
+        BeatGrid.applyOctaveShift(&stored, factor: 3)
+        XCTAssertEqual(stored.bpmEffective ?? 0, 128, accuracy: 1e-9)
+        XCTAssertEqual(stored.bpmDetected, 128, accuracy: 1e-9)
+        XCTAssertTrue(stored.octaveAmbiguous, "a rejected shift must not clear ambiguity")
     }
 
     func testLockEffectiveBPMOverridesNoBPM() {

@@ -50,6 +50,11 @@ enum BPMDetectorError: Error, Equatable {
 /// of audio (~53 MB for a 5-minute track). The queue decodes one track at a
 /// time, so this is bounded per track and released when the detector is.
 final class BeatThisBPMDetector: BPMDetecting {
+    /// Pinned model identity. The runtime token stays `TBD-at-Mac-step` until
+    /// the ONNX Runtime build is vendored and its version recorded; the queue
+    /// persists this per result row so a later model/runtime pin reanalyzes.
+    var analyzerVersion: String { "beatthis-small0-ort-TBD-at-Mac-step" }
+
     private let engine: BeatInferenceEngine
     private let usesFinalOnLowConfidence: Bool
 

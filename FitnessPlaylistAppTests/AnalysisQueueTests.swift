@@ -100,6 +100,7 @@ final class AnalysisQueueTests: XCTestCase {
         let recorder: CallRecorder
         let failOnConsume: Bool
         let failOnFinish: Bool
+        var analyzerVersion: String = "fixture-bpm-v1"
 
         func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {
             recorder.recordBPM()
@@ -119,6 +120,7 @@ final class AnalysisQueueTests: XCTestCase {
 
     private struct FixtureLoudnessMeasurer: LoudnessMeasuring {
         let recorder: CallRecorder
+        var analyzerVersion: String = "fixture-loudness-v1"
 
         func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {
             recorder.recordLoudness()
@@ -134,7 +136,8 @@ final class AnalysisQueueTests: XCTestCase {
         recorder: CallRecorder,
         failBPM: Bool = false,
         failFinish: Bool = false,
-        analyzerVersion: String = "v1"
+        analyzerVersion: String? = "v1",
+        bpmAnalyzerVersion: String = "fixture-bpm-v1"
     ) -> AnalysisQueue {
         AnalysisQueue(
             store: environment.store,
@@ -144,7 +147,8 @@ final class AnalysisQueueTests: XCTestCase {
                 FixtureBPMDetector(
                     recorder: recorder,
                     failOnConsume: failBPM,
-                    failOnFinish: failFinish
+                    failOnFinish: failFinish,
+                    analyzerVersion: bpmAnalyzerVersion
                 )
             },
             loudnessMeasurerFactory: {
@@ -384,5 +388,43 @@ final class AnalysisQueueTests: XCTestCase {
         XCTAssertGreaterThan(callsAfterV1, 0)
         XCTAssertGreaterThan(second.bpmCalls, 0, "a new analyzer version invalidates the cache key")
         XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 2)
+    }
+
+    func testComposedAnalyzerVersionFromDetectorsKeysResults() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        let recorder = CallRecorder()
+
+        // No explicit override: the queue composes both detectors' versions.
+        let queue = makeQueue(environment, recorder: recorder, analyzerVersion: nil)
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+
+        let storedVersion: String? = try environment.store.dbWriter.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT analyzer_version FROM audio_analysis WHERE content_sha256 = ?",
+                arguments: [track.contentSHA256]
+            )
+        }
+        XCTAssertEqual(storedVersion, "fixture-bpm-v1+fixture-loudness-v1")
+
+        // A changed model token changes the composed key, so analysis reruns.
+        let callsBefore = recorder.bpmCalls
+        let changed = makeQueue(
+            environment,
+            recorder: recorder,
+            analyzerVersion: nil,
+            bpmAnalyzerVersion: "fixture-bpm-v2"
+        )
+        changed.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        changed.waitUntilIdle()
+
+        XCTAssertGreaterThan(recorder.bpmCalls, callsBefore)
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 2)
+        let versions: [String] = try environment.store.dbWriter.read { db in
+            try String.fetchAll(db, sql: "SELECT analyzer_version FROM audio_analysis")
+        }
+        XCTAssertTrue(versions.contains("fixture-bpm-v2+fixture-loudness-v1"))
     }
 }

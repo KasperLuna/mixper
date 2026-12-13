@@ -72,11 +72,12 @@ enum BeatGrid {
 
     // MARK: - Manual operations (explicit, visible, never silent)
 
-    /// Explicit x2 / /2 correction. Moves `bpmEffective` only; `bpmDetected`
-    /// stays as measured. A `.noBPM` track is immune — marking it no-BPM was an
-    /// explicit user decision that an octave shift must not quietly undo.
+    /// Explicit x2 / ÷2 correction (only those two factors — the spec forbids
+    /// arbitrary scaling). Moves `bpmEffective` only; `bpmDetected` stays as
+    /// measured. A `.noBPM` track is immune — marking it no-BPM was an explicit
+    /// user decision that an octave shift must not quietly undo.
     static func applyOctaveShift(_ analysis: inout AudioAnalysis, factor: Double) {
-        guard factor > 0, analysis.bpmState != .noBPM else { return }
+        guard factor == 2.0 || factor == 0.5, analysis.bpmState != .noBPM else { return }
         guard let base = analysis.bpmEffective ?? analysis.bpmDetected else { return }
         analysis.bpmEffective = base * factor
         analysis.octaveAmbiguous = false
@@ -106,22 +107,44 @@ enum BeatGrid {
         analysis.octaveAmbiguous = false
     }
 
+    enum FixedBandMatch: Equatable {
+        /// Effective BPM is inside the band.
+        case exact
+        /// Effective BPM must be halved (÷2) to land in the band.
+        case halved
+        /// Effective BPM must be doubled (×2) to land in the band.
+        case doubled
+    }
+
     /// Fixed-BPM band membership (`targetBPM ± tolerance`) for the class
-    /// builder. `.noBPM` and unmeasured tracks never match. A measured track
-    /// matches at its effective value, and a metrical octave (x2 or /2) landing
-    /// in the band also matches — the spec calls for octave-equivalents to be
-    /// surfaced as matches (the UI flags them as such), not hidden.
+    /// builder, with the metrical relationship made explicit so the UI can flag
+    /// an octave-equivalent instead of presenting it as an exact match.
+    ///
+    /// `.unmeasured` and `.noBPM` tracks never match — even if a stale row still
+    /// carries a detected value. A measured track matches at its effective
+    /// value, or at a metrical octave (×2/÷2) per the spec.
+    static func fixedBandMatch(
+        _ analysis: AudioAnalysis,
+        targetBPM: Double,
+        tolerance: Double = 2
+    ) -> FixedBandMatch? {
+        guard analysis.bpmState != .noBPM, analysis.bpmState != .unmeasured,
+              let effective = analysis.bpmEffective ?? analysis.bpmDetected,
+              effective > 0
+        else { return nil }
+
+        if abs(effective - targetBPM) <= tolerance { return .exact }
+        if abs(effective * 2 - targetBPM) <= tolerance { return .doubled }
+        if abs(effective / 2 - targetBPM) <= tolerance { return .halved }
+        return nil
+    }
+
+    /// Boolean convenience wrapper over `fixedBandMatch`.
     static func matchesFixedBand(
         _ analysis: AudioAnalysis,
         targetBPM: Double,
         tolerance: Double = 2
     ) -> Bool {
-        guard analysis.bpmState != .noBPM,
-              let effective = analysis.bpmEffective ?? analysis.bpmDetected,
-              effective > 0
-        else { return false }
-
-        let candidates = [effective, effective * 2, effective / 2]
-        return candidates.contains { abs($0 - targetBPM) <= tolerance }
+        fixedBandMatch(analysis, targetBPM: targetBPM, tolerance: tolerance) != nil
     }
 }

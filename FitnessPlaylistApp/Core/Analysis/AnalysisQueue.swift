@@ -29,11 +29,16 @@ struct LoudnessResult: Equatable {
 /// return the complete result from `finish`; they may require at least one
 /// chunk. A throwing `consume` or `finish` aborts the track without persisting.
 protocol BPMDetecting {
+    /// Pinned model + runtime identity, recorded per result row. Composed with
+    /// the loudness measurer's version by `AnalysisQueue` unless an explicit
+    /// analyzer version is injected.
+    var analyzerVersion: String { get }
     func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws
     func finish() throws -> BPMResult
 }
 
 protocol LoudnessMeasuring {
+    var analyzerVersion: String { get }
     func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws
     func finish() throws -> LoudnessResult
 }
@@ -63,6 +68,12 @@ private struct PausedForLive: Error {}
 /// the active analyzer version. Per-track analysis and waveform rows are written
 /// together in one transaction only after both detectors succeed; on failure the
 /// transaction never runs and the track stays unmeasured.
+///
+/// ## Analyzer version
+/// Each detector exposes its own pinned model/runtime version. Unless a caller
+/// injects an explicit override, the queue composes them as
+/// `"<bpm>+<loudness>"` so a model or runtime change invalidates the cache key
+/// and reanalyzes. An explicit override always wins (tests and migrations).
 ///
 /// ## Live pause
 /// `setLiveActive(true)` prevents new tracks from starting and aborts the
@@ -117,17 +128,19 @@ final class AnalysisQueue {
     init(
         store: LibraryStore,
         libraryRoot: URL,
-        analyzerVersion: String = "v1",
+        analyzerVersion: String? = nil,
         peaksPerSecond: Int = WaveformPeaks.defaultPeaksPerSecond,
         bpmDetectorFactory: @escaping () -> BPMDetecting,
         loudnessMeasurerFactory: @escaping () -> LoudnessMeasuring
     ) {
         self.store = store
         self.libraryRoot = libraryRoot
-        self.analyzerVersion = analyzerVersion
         self.peaksPerSecond = WaveformPeaks.cappedResolution(peaksPerSecond)
         self.makeBPMDetector = bpmDetectorFactory
         self.makeLoudnessMeasurer = loudnessMeasurerFactory
+        self.analyzerVersion = analyzerVersion ?? (
+            bpmDetectorFactory().analyzerVersion + "+" + loudnessMeasurerFactory().analyzerVersion
+        )
 
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
