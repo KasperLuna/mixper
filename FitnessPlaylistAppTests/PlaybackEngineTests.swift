@@ -206,56 +206,76 @@ final class PlaybackEngineTests: XCTestCase {
 
     func testGaplessJoinIsSampleAccurateAcrossSampleRates() throws {
         let directory = try makeFixtureDirectory()
-        let first = try constantWAV(
-            in: directory,
-            name: "first-44k.wav",
+
+        // >4 x 8192 source frames, so the chunked stream must refill several
+        // times. First half 0.5, second half 0.25, so ordering bugs that push
+        // the rest of this item after the next item are visible in RMS.
+        let firstFrames: AVAudioFrameCount = 132_300 // 3 s at 44.1k
+        let firstHalfFrames: Int = 66_150
+        let firstURL = directory.appendingPathComponent("long-44k.wav")
+        try writeWAV(
+            at: firstURL,
             sampleRate: 44_100,
             channels: 2,
-            frames: 4_410,
-            value: 0.5
-        )
+            frames: firstFrames
+        ) { frame in
+            frame < firstHalfFrames ? 0.5 : 0.25
+        }
+
         let second = try constantWAV(
             in: directory,
             name: "second-48k.wav",
             sampleRate: 48_000,
             channels: 2,
-            frames: 4_800,
-            value: 0.25
+            frames: 24_000,
+            value: 0.125
         )
 
         let engine = try makeEngine()
         engine.load(
             program: [
-                item(url: first, durationSeconds: 0.1, inFrame: 0, outFrame: 4_410),
-                item(url: second, durationSeconds: 0.1, inFrame: 0, outFrame: 4_800)
+                item(url: firstURL, durationSeconds: 3.0, inFrame: 0, outFrame: Int64(firstFrames)),
+                item(url: second, durationSeconds: 0.5, inFrame: 0, outFrame: 24_000)
             ],
             startAt: 0
         )
         engine.play()
 
-        let output = try render(engine, frames: 16_384)
+        // 3.5 s of program at the 48k graph rate, plus margin.
+        let output = try render(engine, frames: 180_000)
         let samples = output.floatChannelData![0]
 
-        // The 44.1k item is 4800 output frames at 48k; the 48k item starts there.
-        let expectedJoin = 4_800
-        XCTAssertEqual(rms(output, range: 100..<4_700), 0.5, accuracy: 0.01)
-        XCTAssertEqual(rms(output, range: 4_900..<9_500), 0.25, accuracy: 0.01)
+        // 44.1k half boundary at 72,000 output frames; full item ends at 144,000.
+        let halfJoin = 72_000
+        let itemJoin = 144_000
+        XCTAssertEqual(rms(output, range: 1_000..<70_000), 0.5, accuracy: 0.01)
+        XCTAssertEqual(rms(output, range: 74_000..<142_000), 0.25, accuracy: 0.01)
+        XCTAssertEqual(rms(output, range: 146_000..<166_000), 0.125, accuracy: 0.01)
 
-        // Zero-gap: no near-silent run between the two items.
-        for frame in 4_700..<4_900 {
-            XCTAssertGreaterThan(abs(Double(samples[frame])), 0.05, "silent gap at frame \(frame)")
-        }
-
-        // Frame-exact join: the amplitude step from 0.5 to 0.25 lands on 4800.
-        var joinFrame = -1
-        for frame in 1..<10_000 where samples[frame] < 0.4 {
-            joinFrame = frame
+        // Sequence: 44.1k first half -> 44.1k second half -> 48k item.
+        var observedHalf = -1
+        for frame in 69_000..<76_000 where samples[frame] < 0.4 {
+            observedHalf = frame
             break
         }
-        XCTAssertGreaterThanOrEqual(joinFrame, 0, "no join step found")
-        // The 44.1k item goes through AVAudioConverter, whose resampler filter
-        // delay is not exactly zero; allow a small boundary drift.
-        XCTAssertLessThanOrEqual(abs(joinFrame - expectedJoin), 8, "join landed at \(joinFrame), expected \(expectedJoin)")
+        XCTAssertGreaterThanOrEqual(observedHalf, 0, "no 44.1k half boundary found")
+        XCTAssertLessThanOrEqual(abs(observedHalf - halfJoin), 32, "half boundary at \(observedHalf)")
+
+        var observedItemJoin = -1
+        for frame in 142_000..<148_000 where samples[frame] < 0.2 {
+            observedItemJoin = frame
+            break
+        }
+        XCTAssertGreaterThanOrEqual(observedItemJoin, 0, "no 48k item boundary found")
+        XCTAssertLessThanOrEqual(abs(observedItemJoin - itemJoin), 32, "item boundary at \(observedItemJoin)")
+
+        // Zero-gap at both joins: no near-silent run between items.
+        for frame in 71_000..<73_000 {
+            XCTAssertGreaterThan(abs(Double(samples[frame])), 0.05, "silent gap at frame \(frame)")
+        }
+        for frame in 143_000..<145_000 {
+            XCTAssertGreaterThan(abs(Double(samples[frame])), 0.05, "silent gap at frame \(frame)")
+        }
     }
 
     func testScheduleSegmentHonorsCutFrames() throws {
@@ -313,6 +333,36 @@ final class PlaybackEngineTests: XCTestCase {
         let quietRMS = rms(quietOutput, range: 500..<4_300)
         XCTAssertGreaterThan(unityRMS, 0.01)
         XCTAssertEqual(quietRMS / unityRMS, 0.5, accuracy: 0.02)
+    }
+
+    func testPerTrackGainNodeAppliedPositive() throws {
+        let directory = try makeFixtureDirectory()
+        // Low peak so +6 dB stays well below full scale; Task 7's true-peak
+        // ceiling is what makes positive gain safe in production.
+        let url = try constantWAV(
+            in: directory,
+            name: "quiet-48k.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 4_800,
+            value: 0.1
+        )
+
+        let unity = try makeEngine()
+        unity.load(program: [item(url: url, durationSeconds: 0.1, inFrame: 0, outFrame: 4_800, gainDB: 0)], startAt: 0)
+        unity.play()
+        let unityOutput = try render(unity, frames: 8_192)
+
+        let boosted = try makeEngine()
+        // +6.0206 dB is exactly double amplitude, baked into the PCM.
+        boosted.load(program: [item(url: url, durationSeconds: 0.1, inFrame: 0, outFrame: 4_800, gainDB: 6.0206)], startAt: 0)
+        boosted.play()
+        let boostedOutput = try render(boosted, frames: 8_192)
+
+        let unityRMS = rms(unityOutput, range: 500..<4_300)
+        let boostedRMS = rms(boostedOutput, range: 500..<4_300)
+        XCTAssertGreaterThan(unityRMS, 0.01)
+        XCTAssertEqual(boostedRMS / unityRMS, 2.0, accuracy: 0.04)
     }
 
     func testStartAtRestoresPausedPositionHonoringCutInFrame() throws {
