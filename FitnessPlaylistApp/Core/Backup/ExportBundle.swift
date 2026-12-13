@@ -1,0 +1,536 @@
+import Foundation
+import GRDB
+
+// MARK: - Errors
+
+enum ExportBundleError: Error, Equatable {
+    case destinationExists(URL)
+    case notADirectory(URL)
+    case manifestMissing(URL)
+    case manifestUnreadable(URL, reason: String)
+    case databaseMissing(URL)
+    case databaseUnreadable(URL, reason: String)
+    case unsupportedSchemaVersion(found: Int, current: Int)
+}
+
+// MARK: - Reports
+
+struct MissingFile: Equatable {
+    enum Mode: String, Equatable {
+        case managedCopy
+        case reference
+    }
+
+    var trackID: UUID
+    var title: String
+    var storageMode: Mode
+    var path: URL
+}
+
+struct ExportSummary: Equatable {
+    var bundleURL: URL
+    var exportedTrackCount: Int
+    var copiedManagedFileCount: Int
+    var copiedArtworkCount: Int
+    var missingReport: [MissingFile]
+}
+
+struct ManagedAudioFailure: Equatable {
+    var trackID: UUID
+    var relativePath: String
+    var expectedSHA256: String
+    var actualSHA256: String?
+}
+
+struct ImportSummary: Equatable {
+    var bundleURL: URL
+    var databaseURL: URL?
+    var databaseInstalled: Bool
+    var restoredTrackCount: Int
+    var restoredPlaylistCount: Int
+    var restoredCutCount: Int
+    var restoredAnalysisCount: Int
+    var restoredBeatCount: Int
+    var copiedManagedFileCount: Int
+    var missingReport: [MissingFile]
+    var managedAudioFailures: [ManagedAudioFailure]
+}
+
+// MARK: - Manifest (index/report only; the database stays authoritative)
+
+struct ManifestTrack: Codable, Equatable {
+    enum Storage: String, Codable, Equatable {
+        case managedCopy
+        case reference
+    }
+
+    var id: UUID
+    var contentSHA256: String
+    var storageMode: Storage
+    var relativePath: String?
+    var sourcePath: String?
+    var title: String
+    var artist: String
+    var album: String?
+    var year: Int?
+    var genre: String?
+    var durationFrames: Int64
+    var sampleRate: Double
+    var channelCount: Int
+}
+
+struct ExportManifest: Codable, Equatable {
+    var schemaVersion: Int
+    var appVersion: String?
+    var exportedAt: Date
+    var tracks: [ManifestTrack]
+
+    static let fileName = "manifest.json"
+
+    static func load(from url: URL) throws -> ExportManifest {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw ExportBundleError.manifestMissing(url)
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            return try makeDecoder().decode(ExportManifest.self, from: data)
+        } catch {
+            throw ExportBundleError.manifestUnreadable(url, reason: error.localizedDescription)
+        }
+    }
+
+    func write(to url: URL) throws {
+        let data = try Self.makeEncoder().encode(self)
+        try data.write(to: url, options: .atomic)
+    }
+
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+}
+
+// MARK: - Export / import
+
+/// Portable library bundle: a `VACUUM INTO` database snapshot, the managed
+/// audio and cached artwork, plus a manifest index. The database is the source
+/// of truth for playlists, cuts, analyses and beats, so an import restores them
+/// verbatim with zero re-analysis. Reference-mode tracks travel as manifest
+/// entries only; their bytes are never copied.
+struct ExportBundle {
+    static let bundleExtension = "fitnesslibrary"
+    static let databaseFileName = "library.sqlite"
+    static let audioSubdirectory = "Audio"
+    static let artworkSubdirectory = "Artwork"
+    static let targetDatabaseFileName = "Library.sqlite"
+
+    let store: LibraryStore
+    let libraryRoot: URL
+
+    init(store: LibraryStore, libraryRoot: URL) {
+        self.store = store
+        self.libraryRoot = libraryRoot
+    }
+
+    // MARK: - Export
+
+    @discardableResult
+    func export(to bundleURL: URL) throws -> ExportSummary {
+        let fileManager = FileManager.default
+        let parent = bundleURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        guard !fileManager.fileExists(atPath: bundleURL.path) else {
+            throw ExportBundleError.destinationExists(bundleURL)
+        }
+
+        let staging = parent.appendingPathComponent(
+            ".\(bundleURL.lastPathComponent).staging-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: staging) }
+
+        let tracks = try loadTrackRows()
+        var summary = ExportSummary(
+            bundleURL: bundleURL,
+            exportedTrackCount: tracks.count,
+            copiedManagedFileCount: 0,
+            copiedArtworkCount: 0,
+            missingReport: []
+        )
+        var manifestTracks: [ManifestTrack] = []
+
+        for track in tracks {
+            let isManaged = track.storageMode == "copy"
+            manifestTracks.append(
+                ManifestTrack(
+                    id: track.id,
+                    contentSHA256: track.contentSHA256,
+                    storageMode: isManaged ? .managedCopy : .reference,
+                    relativePath: isManaged ? track.fileRelPath : nil,
+                    sourcePath: track.sourcePath,
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    year: track.year,
+                    genre: track.genre,
+                    durationFrames: track.durationFrames,
+                    sampleRate: track.sampleRate,
+                    channelCount: track.channelCount
+                )
+            )
+
+            if isManaged {
+                let relativePath = track.fileRelPath
+                let sourceURL = relativePath.map { libraryRoot.appendingPathComponent($0) }
+                if let relativePath, let sourceURL,
+                   fileManager.fileExists(atPath: sourceURL.path) {
+                    let destination = staging.appendingPathComponent(relativePath)
+                    try fileManager.createDirectory(
+                        at: destination.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try fileManager.copyItem(at: sourceURL, to: destination)
+                    summary.copiedManagedFileCount += 1
+                } else {
+                    summary.missingReport.append(
+                        MissingFile(
+                            trackID: track.id,
+                            title: track.title,
+                            storageMode: .managedCopy,
+                            path: sourceURL ?? URL(fileURLWithPath: track.sourcePath)
+                        )
+                    )
+                }
+            } else {
+                let sourceURL = URL(fileURLWithPath: track.sourcePath)
+                if !fileManager.fileExists(atPath: sourceURL.path) {
+                    summary.missingReport.append(
+                        MissingFile(
+                            trackID: track.id,
+                            title: track.title,
+                            storageMode: .reference,
+                            path: sourceURL
+                        )
+                    )
+                }
+            }
+        }
+
+        let artworkCache = ArtworkCache(libraryRoot: libraryRoot)
+        let artworkRoot = staging.appendingPathComponent(Self.artworkSubdirectory, isDirectory: true)
+        var seenHashes = Set<String>()
+        for track in tracks where seenHashes.insert(track.contentSHA256).inserted {
+            guard let cached = artworkCache.cachedURL(contentSHA256: track.contentSHA256) else {
+                continue
+            }
+            try fileManager.createDirectory(at: artworkRoot, withIntermediateDirectories: true)
+            let destination = artworkRoot.appendingPathComponent(cached.lastPathComponent)
+            guard !fileManager.fileExists(atPath: destination.path) else { continue }
+            try fileManager.copyItem(at: cached, to: destination)
+            summary.copiedArtworkCount += 1
+        }
+
+        try store.backup(to: staging.appendingPathComponent(Self.databaseFileName))
+
+        let manifest = ExportManifest(
+            schemaVersion: LibraryStore.schemaVersion,
+            appVersion: Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleShortVersionString"
+            ) as? String,
+            exportedAt: Date(),
+            tracks: manifestTracks
+        )
+        try manifest.write(to: staging.appendingPathComponent(ExportManifest.fileName))
+
+        try fileManager.moveItem(at: staging, to: bundleURL)
+        return summary
+    }
+
+    // MARK: - Import
+
+    @discardableResult
+    static func importBundle(at bundleURL: URL, into libraryRoot: URL) throws -> ImportSummary {
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: bundleURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw ExportBundleError.notADirectory(bundleURL)
+        }
+
+        let manifest = try ExportManifest.load(
+            from: bundleURL.appendingPathComponent(ExportManifest.fileName)
+        )
+        let currentVersion = LibraryStore.schemaVersion
+        guard manifest.schemaVersion <= currentVersion else {
+            throw ExportBundleError.unsupportedSchemaVersion(
+                found: manifest.schemaVersion,
+                current: currentVersion
+            )
+        }
+
+        let bundleDatabaseURL = bundleURL.appendingPathComponent(databaseFileName)
+        guard fileManager.fileExists(atPath: bundleDatabaseURL.path) else {
+            throw ExportBundleError.databaseMissing(bundleDatabaseURL)
+        }
+
+        try fileManager.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
+        let staging = libraryRoot.appendingPathComponent(
+            ".import-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: staging) }
+
+        // Read the bundle database from a staged copy with a normal connection:
+        // a read-only connection cannot open a WAL-mode file without its sidecars,
+        // and the bundle itself must never be touched.
+        let stagedDatabase = staging.appendingPathComponent("imported.sqlite")
+        do {
+            try fileManager.copyItem(at: bundleDatabaseURL, to: stagedDatabase)
+        } catch {
+            throw ExportBundleError.databaseUnreadable(
+                bundleDatabaseURL,
+                reason: error.localizedDescription
+            )
+        }
+        let databaseSummary = try readDatabaseSummary(
+            at: stagedDatabase,
+            currentSchemaVersion: currentVersion
+        )
+
+        var summary = ImportSummary(
+            bundleURL: bundleURL,
+            databaseURL: nil,
+            databaseInstalled: false,
+            restoredTrackCount: 0,
+            restoredPlaylistCount: 0,
+            restoredCutCount: 0,
+            restoredAnalysisCount: 0,
+            restoredBeatCount: 0,
+            copiedManagedFileCount: 0,
+            missingReport: [],
+            managedAudioFailures: []
+        )
+        var stagedFiles: [(source: URL, destination: URL)] = []
+
+        for track in manifest.tracks {
+            switch track.storageMode {
+            case .managedCopy:
+                let relativePath = track.relativePath ?? ""
+                var actualHash: String?
+                if !relativePath.isEmpty, isSafeRelativePath(relativePath) {
+                    let source = bundleURL.appendingPathComponent(relativePath)
+                    let staged = staging.appendingPathComponent(relativePath)
+                    if fileManager.fileExists(atPath: source.path) {
+                        try fileManager.createDirectory(
+                            at: staged.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        do {
+                            try fileManager.copyItem(at: source, to: staged)
+                            actualHash = try FileIdentity.hashContents(of: staged)
+                        } catch {
+                            actualHash = nil
+                        }
+                    }
+                    if actualHash == track.contentSHA256 {
+                        summary.copiedManagedFileCount += 1
+                        stagedFiles.append((
+                            source: staged,
+                            destination: libraryRoot.appendingPathComponent(relativePath)
+                        ))
+                    }
+                }
+                if actualHash != track.contentSHA256 {
+                    summary.managedAudioFailures.append(
+                        ManagedAudioFailure(
+                            trackID: track.id,
+                            relativePath: relativePath,
+                            expectedSHA256: track.contentSHA256,
+                            actualSHA256: actualHash
+                        )
+                    )
+                }
+
+            case .reference:
+                let sourcePath = track.sourcePath ?? ""
+                let sourceURL = URL(fileURLWithPath: sourcePath)
+                if sourcePath.isEmpty || !fileManager.fileExists(atPath: sourceURL.path) {
+                    summary.missingReport.append(
+                        MissingFile(
+                            trackID: track.id,
+                            title: track.title,
+                            storageMode: .reference,
+                            path: sourceURL
+                        )
+                    )
+                }
+            }
+        }
+
+        let bundleArtwork = bundleURL.appendingPathComponent(
+            artworkSubdirectory,
+            isDirectory: true
+        )
+        if fileManager.fileExists(atPath: bundleArtwork.path) {
+            let artworkFiles = (try? fileManager.contentsOfDirectory(
+                at: bundleArtwork,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            for file in artworkFiles where file.pathExtension.lowercased() == "jpg" {
+                let staged = staging
+                    .appendingPathComponent(artworkSubdirectory, isDirectory: true)
+                    .appendingPathComponent(file.lastPathComponent)
+                try fileManager.createDirectory(
+                    at: staged.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try fileManager.copyItem(at: file, to: staged)
+                stagedFiles.append((
+                    source: staged,
+                    destination: libraryRoot
+                        .appendingPathComponent(artworkSubdirectory, isDirectory: true)
+                        .appendingPathComponent(file.lastPathComponent)
+                ))
+            }
+        }
+
+        // No half-restored library: any managed-file mismatch aborts the install.
+        guard summary.managedAudioFailures.isEmpty else {
+            return summary
+        }
+
+        for file in stagedFiles {
+            try fileManager.createDirectory(
+                at: file.destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if fileManager.fileExists(atPath: file.destination.path) {
+                try fileManager.removeItem(at: file.destination)
+            }
+            try fileManager.moveItem(at: file.source, to: file.destination)
+        }
+
+        let databaseURL = libraryRoot.appendingPathComponent(targetDatabaseFileName)
+        if fileManager.fileExists(atPath: databaseURL.path) {
+            try fileManager.removeItem(at: databaseURL)
+        }
+        try fileManager.moveItem(at: stagedDatabase, to: databaseURL)
+
+        summary.databaseURL = databaseURL
+        summary.databaseInstalled = true
+        summary.restoredTrackCount = databaseSummary.tracks
+        summary.restoredPlaylistCount = databaseSummary.playlists
+        summary.restoredCutCount = databaseSummary.cuts
+        summary.restoredAnalysisCount = databaseSummary.analyses
+        summary.restoredBeatCount = databaseSummary.beats
+        return summary
+    }
+
+    // MARK: - Database inspection
+
+    /// Bundle contents are untrusted input: only relative paths that stay
+    /// inside the staging directory may be written.
+    private static func isSafeRelativePath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("/") else { return false }
+        return !path.split(separator: "/", omittingEmptySubsequences: false)
+            .contains("..")
+    }
+
+    private struct DatabaseSummary {
+        var tracks: Int
+        var playlists: Int
+        var cuts: Int
+        var analyses: Int
+        var beats: Int
+    }
+
+    private static func readDatabaseSummary(
+        at url: URL,
+        currentSchemaVersion: Int
+    ) throws -> DatabaseSummary {
+        let queue: DatabaseQueue
+        do {
+            queue = try DatabaseQueue(path: url.path)
+        } catch {
+            throw ExportBundleError.databaseUnreadable(url, reason: error.localizedDescription)
+        }
+
+        return try queue.read { db in
+            let storedVersion = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM library_setting WHERE key = 'schema_version'"
+            ).flatMap(Int.init)
+            if let storedVersion, storedVersion > currentSchemaVersion {
+                throw ExportBundleError.unsupportedSchemaVersion(
+                    found: storedVersion,
+                    current: currentSchemaVersion
+                )
+            }
+            func count(_ table: String) -> Int {
+                (try? Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)")) ?? 0
+            }
+            return DatabaseSummary(
+                tracks: count("track"),
+                playlists: count("playlist"),
+                cuts: count("cut"),
+                analyses: count("audio_analysis"),
+                beats: count("beat")
+            )
+        }
+    }
+
+    // MARK: - Source rows
+
+    private struct TrackRow {
+        var id: UUID
+        var contentSHA256: String
+        var title: String
+        var artist: String
+        var album: String?
+        var year: Int?
+        var genre: String?
+        var durationFrames: Int64
+        var sampleRate: Double
+        var channelCount: Int
+        var storageMode: String
+        var sourcePath: String
+        var fileRelPath: String?
+    }
+
+    private func loadTrackRows() throws -> [TrackRow] {
+        try store.dbWriter.read { db in
+            try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM track ORDER BY imported_at, id"
+            ).compactMap { row in
+                guard let id = UUID(uuidString: row["id"]) else { return nil }
+                return TrackRow(
+                    id: id,
+                    contentSHA256: row["content_sha256"],
+                    title: row["title"],
+                    artist: row["artist"],
+                    album: row["album"],
+                    year: row["year"],
+                    genre: row["genre"],
+                    durationFrames: row["duration_frames"],
+                    sampleRate: row["sample_rate"],
+                    channelCount: row["channel_count"],
+                    storageMode: row["storage_mode"],
+                    sourcePath: row["source_path"],
+                    fileRelPath: row["file_rel_path"]
+                )
+            }
+        }
+    }
+}
