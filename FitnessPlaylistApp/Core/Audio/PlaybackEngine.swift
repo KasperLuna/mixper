@@ -12,12 +12,15 @@ enum Interruption: Equatable {
 
 protocol PlaybackControlling: AnyObject {
     var onInterruption: ((Interruption) -> Void)? { get set }
+    var currentPositionSeconds: Double { get }
+    var currentItemIndex: Int { get }
     func load(program: [ResolvedItem], startAt index: Int)
     func play()
     func pause()
     func duck(_ on: Bool)
     func jumpToItem(_ index: Int)
     func restartCurrentItem()
+    func startAt(itemIndex: Int, positionSeconds: Double)
 }
 
 /// One scheduled playback unit produced by the Task 8 scheduler: a cut of a
@@ -44,28 +47,37 @@ enum PlaybackEngineError: Error, Equatable {
 
 /// Sample-accurate playback over AVAudioEngine.
 ///
-/// Graph: player node -> per-item gain (EQ globalGain) -> master gain (EQ
-/// globalGain) -> main mixer. Item gain, master gain, and the -12 dB duck are
-/// all dB values, so they compose additively in dB (multiplicatively in linear
-/// gain) without double-normalizing: itemGainDB + masterDB + (duck ? -12 : 0).
+/// Graph: player node -> per-item gain mixer -> master gain mixer -> main
+/// mixer. Every node on the path is a plain mixer, which is a zero-latency,
+/// sample-transparent path (asserted by `testGraphLatencyIsZero`). Gains are
+/// linear mixer volumes: itemGain linear(per-item dB) * fade envelope, master
+/// linear(master dB + duck offset). They compose multiplicatively in linear
+/// gain (additively in dB).
 ///
-/// Track items schedule `scheduleSegment` against the file's frame domain, so
-/// cuts and back-to-back joins stay frame-exact; AVAudioPlayerNode converts each
-/// file's format/sample rate into the graph format. Silence items schedule a
-/// zero-filled buffer of the requested duration, keeping the player timeline
-/// continuous so `currentItemIndex` advances through them.
+/// ⚠️ `AVAudioMixerNode.outputVolume` is documented as 0.0...1.0, so linear
+/// gains above unity cannot be represented on this path. Per-item positive
+/// loudness boosts are therefore clamped to 0 dB by `dbToLinear`; this is an
+/// explicit ceiling, not a silent limiter. Supporting +dB boost needs a
+/// separate boost stage (deferred to the final triage/Mac step).
 ///
-/// Fades are applied as gain envelopes on the per-item gain node, updated per
-/// render block (or by a 20 ms timer in real time). `transitionOutSeconds` is
-/// currently folded into the item's fade-out: a dip to silence at the join.
-/// honey: true overlapped two-node crossfades wait for Task 8's pre-rendered
-/// transition buffers; switch to a second player node then.
+/// Equal-rate, equal-channel items schedule `scheduleSegment` against the
+/// file's frame domain, so cuts and back-to-back joins stay frame-exact.
+/// Mismatched items stream through `AVAudioConverter` in bounded chunks
+/// (≤8192 source frames) scheduled back-to-back on the same player; conversion
+/// never buffers a whole item. Silence items schedule a zero-filled buffer of
+/// the requested duration, keeping the player timeline continuous so
+/// `currentItemIndex` advances through them.
+///
+/// Fades are applied as linear gain envelopes on the per-item mixer, updated
+/// per render block (or by a 20 ms timer in real time). `transitionOutSeconds`
+/// is currently folded into the item's fade-out: a dip to silence at the join.
+/// honey: true overlapped two-node crossfades are owned by Task 8
+/// (pre-rendered transition buffers); the dip is interim and must be replaced
+/// when Task 8 lands.
 final class PlaybackEngine: PlaybackControlling {
     var onInterruption: ((Interruption) -> Void)?
 
     private static let duckGainDB: Double = -12
-    private static let minGainDB: Double = -96
-    private static let maxGainDB: Double = 24
     private static let joinEpsilonSeconds: Double = 0.000_001
 
     private struct TimelineEntry {
@@ -82,13 +94,14 @@ final class PlaybackEngine: PlaybackControlling {
     private let graphFormat: AVAudioFormat
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    private let itemGain = AVAudioUnitEQ(numberOfBands: 1)
-    private let masterGain = AVAudioUnitEQ(numberOfBands: 1)
+    private let itemGain = AVAudioMixerNode()
+    private let masterGain = AVAudioMixerNode()
 
     private var programItems: [ResolvedItem] = []
     private var timeline: [TimelineEntry] = []
     private var scheduledSilenceBuffers: [AVAudioPCMBuffer] = []
     private var scheduledFiles: [AVAudioFile] = []
+    private var crossRateStreams: [CrossRateStream] = []
     private var scheduledFromIndex = 0
     private var masterGainDB: Double = 0
     private var duckHeld = false
@@ -112,8 +125,8 @@ final class PlaybackEngine: PlaybackControlling {
         engine.connect(itemGain, to: masterGain, format: graphFormat)
         engine.connect(masterGain, to: engine.mainMixerNode, format: graphFormat)
 
-        itemGain.globalGain = 0
-        masterGain.globalGain = 0
+        itemGain.outputVolume = 1
+        masterGain.outputVolume = 1
         observeInterruptions()
     }
 
@@ -133,6 +146,8 @@ final class PlaybackEngine: PlaybackControlling {
         programItems = program
         guard !program.isEmpty else {
             player.stop()
+            for stream in crossRateStreams { stream.cancel() }
+            crossRateStreams.removeAll()
             timeline.removeAll()
             scheduledSilenceBuffers.removeAll()
             scheduledFiles.removeAll()
@@ -197,6 +212,16 @@ final class PlaybackEngine: PlaybackControlling {
     }
 
     // MARK: - Transport extensions
+
+    /// Sum of every node's latency in the connected graph. Frame-exact cuts
+    /// require this to be zero; the test harness asserts it.
+    var graphLatencySeconds: TimeInterval {
+        player.latency
+            + itemGain.latency
+            + masterGain.latency
+            + engine.mainMixerNode.latency
+            + engine.outputNode.latency
+    }
 
     /// Paused-position and item progression consumed by Task 4 and the Live UI.
     var currentPositionSeconds: Double {
@@ -263,6 +288,8 @@ final class PlaybackEngine: PlaybackControlling {
 
     private func schedule(from startIndex: Int, offsetSeconds: Double) {
         player.stop()
+        for stream in crossRateStreams { stream.cancel() }
+        crossRateStreams.removeAll()
         timeline.removeAll()
         scheduledSilenceBuffers.removeAll()
         scheduledFiles.removeAll()
@@ -341,13 +368,43 @@ final class PlaybackEngine: PlaybackControlling {
 
             scheduledFiles.append(file)
             let frameCount = AVAudioFrameCount(min(spanFrames, Int64(AVAudioFrameCount.max)))
-            player.scheduleSegment(
-                file,
-                startingFrame: startFrame,
-                frameCount: frameCount,
-                at: nil,
-                completionHandler: nil
-            )
+            let fileRate = file.processingFormat.sampleRate
+            let needsConversion = fileRate != graphFormat.sampleRate
+                || file.processingFormat.channelCount != graphFormat.channelCount
+
+            if needsConversion {
+                guard let converter = AVAudioConverter(
+                    from: file.processingFormat,
+                    to: graphFormat
+                ) else {
+                    handleMissing(trackID: item.trackID)
+                    return
+                }
+                // .none avoids extra priming frames so the item's frame span and
+                // journaled position stay aligned; the tail is flushed with an
+                // explicit end-of-stream call in CrossRateStream.
+                converter.primeMethod = .none
+                let stream = CrossRateStream(
+                    player: player,
+                    file: file,
+                    converter: converter,
+                    sourceFormat: file.processingFormat,
+                    outputFormat: graphFormat,
+                    startFrame: startFrame,
+                    frameCount: Int64(frameCount),
+                    onError: { [weak self] in self?.handleStreamError(trackID: item.trackID) }
+                )
+                crossRateStreams.append(stream)
+                stream.start()
+            } else {
+                player.scheduleSegment(
+                    file,
+                    startingFrame: startFrame,
+                    frameCount: frameCount,
+                    at: nil,
+                    completionHandler: nil
+                )
+            }
 
             let duration = Double(frameCount) / sampleRate
             timeline.append(TimelineEntry(
@@ -372,6 +429,10 @@ final class PlaybackEngine: PlaybackControlling {
         stopGainTimer()
         endActivity()
         onInterruption?(trackID.map { .fileMissing(trackID: $0) } ?? .engineStopped)
+    }
+
+    private func handleStreamError(trackID: UUID?) {
+        handleMissing(trackID: trackID)
     }
 
     // MARK: - Clock
@@ -404,34 +465,37 @@ final class PlaybackEngine: PlaybackControlling {
 
     private func updateGains(at seconds: Double) {
         guard let entry = entry(at: seconds) else {
-            itemGain.globalGain = 0
+            itemGain.outputVolume = 1
             applyMasterGain()
             return
         }
 
-        var gainDB = entry.gainDB
+        var fadeAmplitude = 1.0
         if entry.appliesFades {
             let elapsed = max(0, seconds - entry.startSeconds)
             let elapsedInItem = entry.seekSeconds + elapsed
             let remaining = max(entry.durationSeconds - elapsed, 0)
             if entry.fadeInSeconds > 0, elapsedInItem < entry.fadeInSeconds {
-                gainDB += Self.linearToDB(elapsedInItem / entry.fadeInSeconds)
+                fadeAmplitude *= max(elapsedInItem / entry.fadeInSeconds, 0)
             }
             if entry.fadeOutSeconds > 0, remaining < entry.fadeOutSeconds {
-                gainDB += Self.linearToDB(remaining / entry.fadeOutSeconds)
+                fadeAmplitude *= max(remaining / entry.fadeOutSeconds, 0)
             }
         }
-        itemGain.globalGain = Float(min(max(gainDB, Self.minGainDB), Self.maxGainDB))
+        itemGain.outputVolume = Self.dbToLinear(entry.gainDB) * Float(fadeAmplitude)
         applyMasterGain()
     }
 
     private func applyMasterGain() {
         let db = masterGainDB + (duckHeld ? Self.duckGainDB : 0)
-        masterGain.globalGain = Float(min(max(db, Self.minGainDB), Self.maxGainDB))
+        masterGain.outputVolume = Self.dbToLinear(db)
     }
 
-    private static func linearToDB(_ linear: Double) -> Double {
-        20 * log10(max(linear, 0.000_1))
+    /// Linear mixer gain for a dB value. `AVAudioMixerNode.outputVolume` is
+    /// documented as 0.0...1.0, so positive dB clamps to unity (see the class
+    /// doc's ⚠️). Attenuation is exact down to the mixer's -inf floor.
+    private static func dbToLinear(_ db: Double) -> Float {
+        Float(min(1.0, max(0.0, pow(10, db / 20))))
     }
 
     private func startGainTimer() {
@@ -504,5 +568,190 @@ final class PlaybackEngine: PlaybackControlling {
         stopGainTimer()
         endActivity()
         onInterruption?(interruption)
+    }
+}
+
+/// Streams one item through `AVAudioConverter` in bounded source chunks and
+/// schedules each converted graph-format buffer back-to-back on the player.
+///
+/// Only `maxQueuedChunks` chunks are ever retained/queued at once; subsequent
+/// chunks are read and converted when `.dataRendered` fires, so a miss-matched
+/// item is never materialized as one whole-item PCM buffer.
+///
+/// ⚠️ Converter delay: the resampler's internal filter latency is not zero.
+/// `primeMethod = .none` avoids extra leading frames and the tail is flushed
+/// with `.endOfStream`, but the total converted length can differ from the
+/// source frame count by a few samples, so item-boundary frame exactness across
+/// sample rates is approximate (documented; asserted with tolerance). Item
+/// advancement stays timeline-based (source frames / source rate), not
+/// completion-counted, so a converter delay cannot stall progression.
+private final class CrossRateStream {
+    private let player: AVAudioPlayerNode
+    private let file: AVAudioFile
+    private let converter: AVAudioConverter
+    private let sourceFormat: AVAudioFormat
+    private let outputFormat: AVAudioFormat
+    private let onError: (() -> Void)?
+
+    private let sourceChunkFrames: AVAudioFrameCount = 8192
+    private let maxQueuedChunks = 4
+    private let queue = DispatchQueue(label: "PlaybackEngine.CrossRateStream")
+
+    private var remainingSourceFrames: Int64
+    private var finishedReading = false
+    private var flushed = false
+    private var queuedChunks = 0
+    private var cancelled = false
+    private var reportedError = false
+
+    init(
+        player: AVAudioPlayerNode,
+        file: AVAudioFile,
+        converter: AVAudioConverter,
+        sourceFormat: AVAudioFormat,
+        outputFormat: AVAudioFormat,
+        startFrame: Int64,
+        frameCount: Int64,
+        onError: (() -> Void)?
+    ) {
+        self.player = player
+        self.file = file
+        self.converter = converter
+        self.sourceFormat = sourceFormat
+        self.outputFormat = outputFormat
+        self.onError = onError
+        self.remainingSourceFrames = frameCount
+        file.framePosition = AVAudioFramePosition(startFrame)
+    }
+
+    /// Synchronously queues the first bounded chunks; the rest stream from
+    /// `.dataRendered` completions.
+    func start() {
+        queue.sync { self.fill() }
+    }
+
+    func cancel() {
+        queue.async { self.cancelled = true }
+    }
+
+    private func fill() {
+        guard !cancelled else { return }
+        while queuedChunks < maxQueuedChunks, !cancelled {
+            guard let buffer = nextOutputBuffer() else { break }
+            queuedChunks += 1
+            player.scheduleBuffer(
+                buffer,
+                at: nil,
+                options: [],
+                completionCallbackType: .dataRendered
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.queue.async {
+                    self.queuedChunks -= 1
+                    self.fill()
+                }
+            }
+        }
+    }
+
+    private func nextOutputBuffer() -> AVAudioPCMBuffer? {
+        while !finishedReading {
+            guard let input = readInputChunk() else {
+                if cancelled { return nil }
+                break
+            }
+            if let output = convert(input: input) { return output }
+        }
+        return flushOutput()
+    }
+
+    private func readInputChunk() -> AVAudioPCMBuffer? {
+        let toRead = min(Int64(sourceChunkFrames), remainingSourceFrames)
+        guard toRead > 0 else {
+            finishedReading = true
+            return nil
+        }
+        guard let input = AVAudioPCMBuffer(
+            pcmFormat: sourceFormat,
+            frameCapacity: sourceChunkFrames
+        ) else {
+            reportError()
+            return nil
+        }
+        do {
+            try file.read(into: input, frameCount: AVAudioFrameCount(toRead))
+        } catch {
+            reportError()
+            return nil
+        }
+        guard input.frameLength > 0 else {
+            finishedReading = true
+            return nil
+        }
+        remainingSourceFrames -= Int64(input.frameLength)
+        if remainingSourceFrames <= 0 { finishedReading = true }
+        return input
+    }
+
+    private func convert(input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let ratio = outputFormat.sampleRate / sourceFormat.sampleRate
+        let capacity = AVAudioFrameCount((Double(input.frameLength) * ratio).rounded(.up))
+            + sourceChunkFrames
+            + 64
+        guard let output = AVAudioPCMBuffer(
+            pcmFormat: outputFormat,
+            frameCapacity: capacity
+        ) else {
+            reportError()
+            return nil
+        }
+
+        var suppliedInput = false
+        var conversionError: NSError?
+        let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
+            if suppliedInput {
+                inputStatus.pointee = .noDataNow
+                return nil
+            }
+            suppliedInput = true
+            inputStatus.pointee = .haveData
+            return input
+        }
+        if conversionError != nil || status == .error {
+            reportError()
+            return nil
+        }
+        return output.frameLength > 0 ? output : nil
+    }
+
+    private func flushOutput() -> AVAudioPCMBuffer? {
+        guard !flushed else { return nil }
+        flushed = true
+        guard let output = AVAudioPCMBuffer(
+            pcmFormat: outputFormat,
+            frameCapacity: sourceChunkFrames
+        ) else {
+            reportError()
+            return nil
+        }
+
+        var conversionError: NSError?
+        let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
+            inputStatus.pointee = .endOfStream
+            return nil
+        }
+        if conversionError != nil || status == .error {
+            reportError()
+            return nil
+        }
+        return output.frameLength > 0 ? output : nil
+    }
+
+    private func reportError() {
+        guard !reportedError else { return }
+        reportedError = true
+        cancelled = true
+        let handler = onError
+        DispatchQueue.main.async { handler?() }
     }
 }
