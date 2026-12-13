@@ -83,6 +83,24 @@ final class PlaybackEngineTests: XCTestCase {
         return url
     }
 
+    private func toneWAV(
+        in directory: URL,
+        name: String,
+        sampleRate: Double,
+        channels: AVAudioChannelCount,
+        durationSeconds: Double,
+        amplitude: Float,
+        frequency: Double
+    ) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        let frames = AVAudioFrameCount((durationSeconds * sampleRate).rounded())
+        let omega = 2 * Double.pi * frequency / sampleRate
+        try writeWAV(at: url, sampleRate: sampleRate, channels: channels, frames: frames) { frame in
+            amplitude * Float(sin(omega * Double(frame)))
+        }
+        return url
+    }
+
     // MARK: - Engine harness
 
     private func makeEngine() throws -> PlaybackEngine {
@@ -442,5 +460,111 @@ final class PlaybackEngineTests: XCTestCase {
         XCTAssertEqual(engine.currentItemIndex, 2)
         XCTAssertLessThanOrEqual(engine.currentPositionSeconds, 0.1)
         XCTAssertGreaterThanOrEqual(engine.currentPositionSeconds, 0.09)
+    }
+
+    // MARK: - Overlapped crossfades (Task 8)
+
+    func testOverlappedCrossfadeMixesBothTonesWithoutSilence() throws {
+        let directory = try makeFixtureDirectory()
+        let outgoing = try toneWAV(
+            in: directory,
+            name: "outgoing-48k.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            durationSeconds: 2,
+            amplitude: 0.5,
+            frequency: 440
+        )
+        let incoming = try toneWAV(
+            in: directory,
+            name: "incoming-48k.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            durationSeconds: 2,
+            amplitude: 0.25,
+            frequency: 880
+        )
+
+        let engine = try makeEngine()
+        engine.load(
+            program: [
+                item(url: outgoing, durationSeconds: 2, inFrame: 0, outFrame: 96_000, transitionOutSeconds: 1),
+                item(url: incoming, durationSeconds: 2, inFrame: 0, outFrame: 96_000, transitionOutSeconds: 0)
+            ],
+            startAt: 0
+        )
+
+        // 2 s + 2 s − 1 s overlap = 3 s of program.
+        XCTAssertEqual(engine.programDurationSeconds, 3, accuracy: 0.001)
+        engine.play()
+
+        // 1.4 s in: the overlap began at 1 s, so the incoming item is current.
+        let head = try render(engine, frames: 67_200)
+        XCTAssertEqual(engine.currentItemIndex, 1)
+        XCTAssertEqual(engine.currentPositionSeconds, 0.4, accuracy: 0.02)
+
+        // Ramp start of the overlap: outgoing near unity, incoming near zero.
+        XCTAssertGreaterThan(rms(head, range: 48_000..<52_800), 0.2)
+        // Mid-overlap (1.4 s): both sides audible, ramped sum, no dip.
+        let mid = try render(engine, frames: 28_800)
+        let midRMS = rms(mid, range: 0..<28_800)
+        XCTAssertGreaterThan(midRMS, 0.1, "overlap dipped toward silence")
+        XCTAssertLessThan(midRMS, 0.4)
+        for start in stride(from: 0, to: 28_800, by: 4_800) {
+            XCTAssertGreaterThan(
+                rms(mid, range: start..<(start + 4_800)),
+                0.05,
+                "overlap window silent at \(start) frames past 1.4 s"
+            )
+        }
+        XCTAssertEqual(engine.currentItemIndex, 1)
+
+        // Incoming body after the overlap completes; the program still has
+        // audio right up to 3 s (2 + 2 − 1).
+        let tail = try render(engine, frames: 48_000)
+        XCTAssertGreaterThan(rms(tail, range: 0..<24_000), 0.1)
+        XCTAssertGreaterThan(rms(tail, range: 24_000..<48_000), 0.1)
+        XCTAssertEqual(engine.currentItemIndex, 1)
+    }
+
+    func testZeroTransitionProgramKeepsFullDurationAndButtJoin() throws {
+        let directory = try makeFixtureDirectory()
+        let first = try constantWAV(
+            in: directory,
+            name: "join-first.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 48_000,
+            value: 0.5
+        )
+        let second = try constantWAV(
+            in: directory,
+            name: "join-second.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 48_000,
+            value: 0.25
+        )
+
+        let engine = try makeEngine()
+        engine.load(
+            program: [
+                item(url: first, durationSeconds: 1, inFrame: 0, outFrame: 48_000),
+                item(url: second, durationSeconds: 1, inFrame: 0, outFrame: 48_000)
+            ],
+            startAt: 0
+        )
+        XCTAssertEqual(engine.programDurationSeconds, 2, accuracy: 0.001)
+        engine.play()
+
+        let output = try render(engine, frames: 100_000)
+        let samples = output.floatChannelData![0]
+        // Butt join at 1 s: no silent gap and no shortened program.
+        for frame in 46_000..<50_000 {
+            XCTAssertGreaterThan(abs(Double(samples[frame])), 0.05, "silent gap at frame \(frame)")
+        }
+        XCTAssertEqual(rms(output, range: 1_000..<46_000), 0.5, accuracy: 0.01)
+        XCTAssertEqual(rms(output, range: 50_000..<94_000), 0.25, accuracy: 0.01)
+        XCTAssertEqual(engine.currentItemIndex, 1)
     }
 }
