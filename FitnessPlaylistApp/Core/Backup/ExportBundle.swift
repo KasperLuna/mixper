@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import ImageIO
 
 // MARK: - Errors
 
@@ -11,6 +12,7 @@ enum ExportBundleError: Error, Equatable {
     case databaseMissing(URL)
     case databaseUnreadable(URL, reason: String)
     case unsupportedSchemaVersion(found: Int, current: Int)
+    case libraryExists(URL)
 }
 
 // MARK: - Reports
@@ -42,6 +44,11 @@ struct ManagedAudioFailure: Equatable {
     var actualSHA256: String?
 }
 
+struct ArtworkFailure: Equatable {
+    var relativePath: String
+    var reason: String
+}
+
 struct ImportSummary: Equatable {
     var bundleURL: URL
     var databaseURL: URL?
@@ -54,6 +61,7 @@ struct ImportSummary: Equatable {
     var copiedManagedFileCount: Int
     var missingReport: [MissingFile]
     var managedAudioFailures: [ManagedAudioFailure]
+    var artworkFailures: [ArtworkFailure]
 }
 
 // MARK: - Manifest (index/report only; the database stays authoritative)
@@ -79,13 +87,77 @@ struct ManifestTrack: Codable, Equatable {
     var channelCount: Int
 }
 
+struct ManifestPlaylist: Codable, Equatable {
+    var id: UUID
+    var name: String
+    var notes: String
+}
+
+struct ManifestAnalysisKey: Codable, Equatable {
+    var contentSHA256: String
+    var analyzerVersion: String
+}
+
+/// Manifest is an index/report only: inventories name what the database holds
+/// so a bundle is self-describing, but the SQLite snapshot is the source of
+/// truth and its payloads are never duplicated here.
 struct ExportManifest: Codable, Equatable {
     var schemaVersion: Int
     var appVersion: String?
     var exportedAt: Date
     var tracks: [ManifestTrack]
+    var playlists: [ManifestPlaylist]
+    var itemCount: Int
+    var cutIDs: [String]
+    var analysisKeys: [ManifestAnalysisKey]
+    var beatCount: Int
 
     static let fileName = "manifest.json"
+
+    init(
+        schemaVersion: Int,
+        appVersion: String?,
+        exportedAt: Date,
+        tracks: [ManifestTrack],
+        playlists: [ManifestPlaylist] = [],
+        itemCount: Int = 0,
+        cutIDs: [String] = [],
+        analysisKeys: [ManifestAnalysisKey] = [],
+        beatCount: Int = 0
+    ) {
+        self.schemaVersion = schemaVersion
+        self.appVersion = appVersion
+        self.exportedAt = exportedAt
+        self.tracks = tracks
+        self.playlists = playlists
+        self.itemCount = itemCount
+        self.cutIDs = cutIDs
+        self.analysisKeys = analysisKeys
+        self.beatCount = beatCount
+    }
+
+    // Bundles are same-app-version artifacts: older exports without the
+    // inventory keys decode to empty/zero rather than failing.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        appVersion = try container.decodeIfPresent(String.self, forKey: .appVersion)
+        exportedAt = try container.decode(Date.self, forKey: .exportedAt)
+        tracks = try container.decodeIfPresent([ManifestTrack].self, forKey: .tracks) ?? []
+        playlists = try container.decodeIfPresent([ManifestPlaylist].self, forKey: .playlists) ?? []
+        itemCount = try container.decodeIfPresent(Int.self, forKey: .itemCount) ?? 0
+        cutIDs = try container.decodeIfPresent([String].self, forKey: .cutIDs) ?? []
+        analysisKeys = try container.decodeIfPresent(
+            [ManifestAnalysisKey].self,
+            forKey: .analysisKeys
+        ) ?? []
+        beatCount = try container.decodeIfPresent(Int.self, forKey: .beatCount) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, appVersion, exportedAt, tracks, playlists, itemCount,
+             cutIDs, analysisKeys, beatCount
+    }
 
     static func load(from url: URL) throws -> ExportManifest {
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -241,13 +313,19 @@ struct ExportBundle {
 
         try store.backup(to: staging.appendingPathComponent(Self.databaseFileName))
 
+        let inventory = try loadInventory()
         let manifest = ExportManifest(
             schemaVersion: LibraryStore.schemaVersion,
             appVersion: Bundle.main.object(
                 forInfoDictionaryKey: "CFBundleShortVersionString"
             ) as? String,
             exportedAt: Date(),
-            tracks: manifestTracks
+            tracks: manifestTracks,
+            playlists: inventory.playlists,
+            itemCount: inventory.itemCount,
+            cutIDs: inventory.cutIDs,
+            analysisKeys: inventory.analysisKeys,
+            beatCount: inventory.beatCount
         )
         try manifest.write(to: staging.appendingPathComponent(ExportManifest.fileName))
 
@@ -258,12 +336,21 @@ struct ExportBundle {
     // MARK: - Import
 
     @discardableResult
-    static func importBundle(at bundleURL: URL, into libraryRoot: URL) throws -> ImportSummary {
+    static func importBundle(
+        at bundleURL: URL,
+        into libraryRoot: URL,
+        replacingExisting: Bool = false
+    ) throws -> ImportSummary {
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: bundleURL.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {
             throw ExportBundleError.notADirectory(bundleURL)
+        }
+
+        let targetDatabaseURL = libraryRoot.appendingPathComponent(targetDatabaseFileName)
+        if !replacingExisting, fileManager.fileExists(atPath: targetDatabaseURL.path) {
+            throw ExportBundleError.libraryExists(targetDatabaseURL)
         }
 
         let manifest = try ExportManifest.load(
@@ -318,7 +405,8 @@ struct ExportBundle {
             restoredBeatCount: 0,
             copiedManagedFileCount: 0,
             missingReport: [],
-            managedAudioFailures: []
+            managedAudioFailures: [],
+            artworkFailures: []
         )
         var stagedFiles: [(source: URL, destination: URL)] = []
 
@@ -388,6 +476,7 @@ struct ExportBundle {
                 options: [.skipsHiddenFiles]
             )) ?? []
             for file in artworkFiles where file.pathExtension.lowercased() == "jpg" {
+                let relativePath = "\(artworkSubdirectory)/\(file.lastPathComponent)"
                 let staged = staging
                     .appendingPathComponent(artworkSubdirectory, isDirectory: true)
                     .appendingPathComponent(file.lastPathComponent)
@@ -396,6 +485,15 @@ struct ExportBundle {
                     withIntermediateDirectories: true
                 )
                 try fileManager.copyItem(at: file, to: staged)
+                guard isDecodableImage(at: staged) else {
+                    summary.artworkFailures.append(
+                        ArtworkFailure(
+                            relativePath: relativePath,
+                            reason: "not a decodable image"
+                        )
+                    )
+                    continue
+                }
                 stagedFiles.append((
                     source: staged,
                     destination: libraryRoot
@@ -405,8 +503,9 @@ struct ExportBundle {
             }
         }
 
-        // No half-restored library: any managed-file mismatch aborts the install.
-        guard summary.managedAudioFailures.isEmpty else {
+        // No half-restored library: any managed-audio or artwork mismatch
+        // aborts the database install.
+        guard summary.managedAudioFailures.isEmpty, summary.artworkFailures.isEmpty else {
             return summary
         }
 
@@ -421,7 +520,7 @@ struct ExportBundle {
             try fileManager.moveItem(at: file.source, to: file.destination)
         }
 
-        let databaseURL = libraryRoot.appendingPathComponent(targetDatabaseFileName)
+        let databaseURL = targetDatabaseURL
         if fileManager.fileExists(atPath: databaseURL.path) {
             try fileManager.removeItem(at: databaseURL)
         }
@@ -447,6 +546,13 @@ struct ExportBundle {
             .contains("..")
     }
 
+    private static func isDecodableImage(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return false
+        }
+        return CGImageSourceGetCount(source) > 0
+    }
+
     private struct DatabaseSummary {
         var tracks: Int
         var playlists: Int
@@ -466,26 +572,82 @@ struct ExportBundle {
             throw ExportBundleError.databaseUnreadable(url, reason: error.localizedDescription)
         }
 
-        return try queue.read { db in
-            let storedVersion = try String.fetchOne(
-                db,
-                sql: "SELECT value FROM library_setting WHERE key = 'schema_version'"
-            ).flatMap(Int.init)
-            if let storedVersion, storedVersion > currentSchemaVersion {
-                throw ExportBundleError.unsupportedSchemaVersion(
-                    found: storedVersion,
-                    current: currentSchemaVersion
+        do {
+            return try queue.read { db in
+                let storedVersion = try String.fetchOne(
+                    db,
+                    sql: "SELECT value FROM library_setting WHERE key = 'schema_version'"
+                ).flatMap(Int.init)
+                if let storedVersion, storedVersion > currentSchemaVersion {
+                    throw ExportBundleError.unsupportedSchemaVersion(
+                        found: storedVersion,
+                        current: currentSchemaVersion
+                    )
+                }
+                func count(_ table: String) -> Int {
+                    (try? Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)")) ?? 0
+                }
+                return DatabaseSummary(
+                    tracks: count("track"),
+                    playlists: count("playlist"),
+                    cuts: count("cut"),
+                    analyses: count("audio_analysis"),
+                    beats: count("beat")
                 )
             }
-            func count(_ table: String) -> Int {
-                (try? Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)")) ?? 0
+        } catch let error as ExportBundleError {
+            throw error
+        } catch {
+            throw ExportBundleError.databaseUnreadable(
+                url,
+                reason: error.localizedDescription
+            )
+        }
+    }
+
+    // MARK: - Manifest inventory
+
+    private struct Inventory {
+        var playlists: [ManifestPlaylist]
+        var itemCount: Int
+        var cutIDs: [String]
+        var analysisKeys: [ManifestAnalysisKey]
+        var beatCount: Int
+    }
+
+    private func loadInventory() throws -> Inventory {
+        try store.dbWriter.read { db in
+            let playlists = try Row.fetchAll(
+                db,
+                sql: "SELECT id, name, notes FROM playlist ORDER BY created_at, id"
+            ).compactMap { row -> ManifestPlaylist? in
+                guard let id = UUID(uuidString: row["id"]) else { return nil }
+                return ManifestPlaylist(id: id, name: row["name"], notes: row["notes"])
             }
-            return DatabaseSummary(
-                tracks: count("track"),
-                playlists: count("playlist"),
-                cuts: count("cut"),
-                analyses: count("audio_analysis"),
-                beats: count("beat")
+            let itemCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM playlist_item"
+            ) ?? 0
+            let cutIDs = try String.fetchAll(db, sql: "SELECT id FROM cut ORDER BY id")
+            let analysisKeys = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT content_sha256, analyzer_version FROM audio_analysis
+                ORDER BY content_sha256, analyzer_version
+                """
+            ).map { row in
+                ManifestAnalysisKey(
+                    contentSHA256: row["content_sha256"],
+                    analyzerVersion: row["analyzer_version"]
+                )
+            }
+            let beatCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM beat") ?? 0
+            return Inventory(
+                playlists: playlists,
+                itemCount: itemCount,
+                cutIDs: cutIDs,
+                analysisKeys: analysisKeys,
+                beatCount: beatCount
             )
         }
     }

@@ -1,6 +1,8 @@
 import XCTest
 import AVFoundation
+import CoreGraphics
 import GRDB
+import ImageIO
 @testable import FitnessPlaylistApp
 
 final class ExportTests: XCTestCase {
@@ -65,6 +67,33 @@ final class ExportTests: XCTestCase {
             )
         }
         return try environment.importer.importFile(at: destination, mode: mode)
+    }
+
+    private func makeSolidJPEGData(width: Int, height: Int) -> Data {
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return Data() }
+        context.setFillColor(CGColor(red: 0.8, green: 0.2, blue: 0.4, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = context.makeImage(),
+              let output = CFDataCreateMutable(nil, 0),
+              let destination = CGImageDestinationCreateWithData(
+                output,
+                "public.jpeg" as CFString,
+                1,
+                nil
+              ) else {
+            return Data()
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return Data() }
+        return output as Data
     }
 
     // MARK: - Analysis test doubles (count detector calls, never production code)
@@ -196,7 +225,7 @@ final class ExportTests: XCTestCase {
         // Give the managed track artwork so the artwork layout is exercised.
         let artworkDirectory = environment.root.appendingPathComponent("Artwork", isDirectory: true)
         try FileManager.default.createDirectory(at: artworkDirectory, withIntermediateDirectories: true)
-        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(
+        try makeSolidJPEGData(width: 48, height: 48).write(
             to: artworkDirectory.appendingPathComponent("\(managed.contentSHA256).jpg")
         )
 
@@ -250,6 +279,26 @@ final class ExportTests: XCTestCase {
         )
         XCTAssertEqual(fixture.summary.exportedTrackCount, 2)
         XCTAssertTrue(fixture.summary.missingReport.isEmpty)
+
+        let manifest = try ExportManifest.load(
+            from: fixture.bundleURL.appendingPathComponent("manifest.json")
+        )
+        XCTAssertEqual(
+            manifest.playlists,
+            [ManifestPlaylist(
+                id: fixture.playlist.id,
+                name: fixture.playlist.name,
+                notes: fixture.playlist.notes
+            )]
+        )
+        XCTAssertEqual(manifest.itemCount, 1)
+        XCTAssertEqual(manifest.cutIDs, [fixture.cut.id.uuidString])
+        XCTAssertEqual(
+            Set(manifest.analysisKeys.map(\.contentSHA256)),
+            Set([fixture.managed.contentSHA256, fixture.reference.contentSHA256])
+        )
+        XCTAssertEqual(manifest.analysisKeys.count, 2)
+        XCTAssertEqual(manifest.beatCount, 2)
 
         let audioRoot = fixture.bundleURL.appendingPathComponent("Audio", isDirectory: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: audioRoot.path))
@@ -319,6 +368,13 @@ final class ExportTests: XCTestCase {
             try source.repository.loadItems(playlistID: fixture.playlist.id)
         )
         XCTAssertEqual(try targetRepository.loadCut(id: fixture.cut.id), fixture.cut)
+
+        // The manifest inventory matches what the restored database holds.
+        XCTAssertEqual(try rowCount("playlist", in: targetStore), manifest.playlists.count)
+        XCTAssertEqual(try rowCount("playlist_item", in: targetStore), manifest.itemCount)
+        XCTAssertEqual(try rowCount("cut", in: targetStore), manifest.cutIDs.count)
+        XCTAssertEqual(try rowCount("audio_analysis", in: targetStore), manifest.analysisKeys.count)
+        XCTAssertEqual(try rowCount("beat", in: targetStore), manifest.beatCount)
 
         // Zero re-analysis: a stale scan sees the restored rows as fresh.
         let recorder = CallRecorder()
@@ -448,5 +504,103 @@ final class ExportTests: XCTestCase {
                 atPath: targetRoot.appendingPathComponent("Audio", isDirectory: true).path
             )
         )
+    }
+
+    func testImportRefusesToOverwriteExistingLibraryWithoutOptIn() throws {
+        let environment = try makeEnvironment()
+        _ = try importTrack("tone.wav", mode: .copyDefault, into: environment)
+
+        let bundleURL = makeBundleURL()
+        _ = try ExportBundle(store: environment.store, libraryRoot: environment.root)
+            .export(to: bundleURL)
+
+        let targetRoot = try makeTargetRoot()
+        try FileManager.default.createDirectory(at: targetRoot, withIntermediateDirectories: true)
+        let existingDatabase = targetRoot.appendingPathComponent("Library.sqlite")
+        let sentinel = Data("do-not-overwrite".utf8)
+        try sentinel.write(to: existingDatabase)
+
+        XCTAssertThrowsError(
+            try ExportBundle.importBundle(at: bundleURL, into: targetRoot)
+        ) { error in
+            guard let bundleError = error as? ExportBundleError,
+                  case let .libraryExists(url) = bundleError else {
+                return XCTFail("expected .libraryExists, got \(error)")
+            }
+            XCTAssertEqual(url.standardizedFileURL, existingDatabase.standardizedFileURL)
+        }
+        XCTAssertEqual(
+            try Data(contentsOf: existingDatabase),
+            sentinel,
+            "a refused import must leave the live database byte-identical"
+        )
+
+        let summary = try ExportBundle.importBundle(
+            at: bundleURL,
+            into: targetRoot,
+            replacingExisting: true
+        )
+        XCTAssertTrue(summary.databaseInstalled)
+        let restored = try LibraryStore(path: existingDatabase)
+        XCTAssertEqual(try rowCount("track", in: restored), 1)
+    }
+
+    func testUndecodableArtworkBlocksDatabaseInstall() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", mode: .copyDefault, into: environment)
+        let artworkDirectory = environment.root.appendingPathComponent("Artwork", isDirectory: true)
+        try FileManager.default.createDirectory(at: artworkDirectory, withIntermediateDirectories: true)
+        try makeSolidJPEGData(width: 32, height: 32).write(
+            to: artworkDirectory.appendingPathComponent("\(track.contentSHA256).jpg")
+        )
+
+        let bundleURL = makeBundleURL()
+        _ = try ExportBundle(store: environment.store, libraryRoot: environment.root)
+            .export(to: bundleURL)
+
+        let bundleArtwork = bundleURL
+            .appendingPathComponent("Artwork", isDirectory: true)
+            .appendingPathComponent("\(track.contentSHA256).jpg")
+        try Data([0x00, 0x01, 0x02, 0x03]).write(to: bundleArtwork)
+
+        let targetRoot = try makeTargetRoot()
+        let summary = try ExportBundle.importBundle(at: bundleURL, into: targetRoot)
+
+        XCTAssertFalse(summary.databaseInstalled)
+        XCTAssertEqual(summary.artworkFailures.count, 1)
+        XCTAssertEqual(
+            summary.artworkFailures.first?.relativePath,
+            "Artwork/\(track.contentSHA256).jpg"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: targetRoot.appendingPathComponent("Library.sqlite").path
+            )
+        )
+    }
+
+    func testManifestWithoutInventoryFieldsDecodesWithDefaults() throws {
+        let environment = try makeEnvironment()
+        let bundleURL = makeBundleURL()
+        _ = try ExportBundle(store: environment.store, libraryRoot: environment.root)
+            .export(to: bundleURL)
+
+        let manifestURL = bundleURL.appendingPathComponent("manifest.json")
+        let data = try Data(contentsOf: manifestURL)
+        var object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        for key in ["playlists", "itemCount", "cutIDs", "analysisKeys", "beatCount"] {
+            object.removeValue(forKey: key)
+        }
+        let stripped = try JSONSerialization.data(withJSONObject: object)
+        try stripped.write(to: manifestURL)
+
+        let manifest = try ExportManifest.load(from: manifestURL)
+        XCTAssertEqual(manifest.playlists, [])
+        XCTAssertEqual(manifest.itemCount, 0)
+        XCTAssertEqual(manifest.cutIDs, [])
+        XCTAssertEqual(manifest.analysisKeys, [])
+        XCTAssertEqual(manifest.beatCount, 0)
     }
 }
