@@ -112,6 +112,8 @@ expected, check the box, record what you saw.
 - ☐ Action: mid-play, put the Mac to sleep; wake it.
 - ☐ Expected: hold paused at the last position, banner shown, no audio before
   play; position loss ≤ 1 s.
+- Automated complement (journal-level, not a substitute for this OS-level check):
+  `AcceptanceTests.testSleepWakeHoldsPausedAndResumesOnExplicitPlayOnly`.
 - Pass ☐  Evidence: ______________________________
 
 ### B6. Crash drill (`kill -9`, real subprocess)

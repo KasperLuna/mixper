@@ -30,7 +30,7 @@ measurement script (`docs/acceptance/measure-bpm.js`) are in
 `docs/acceptance-checklist.md`. **No class-critical use before every box there
 passes.**
 
-## Pinned versions (finalized; exact builds pinned on the Mac)
+## Pinned versions (declared honestly; exact builds pinned on the Mac)
 
 Honest state: the toolchain and the vendored runtime/weights cannot be pinned
 from the Linux authoring host. The tokens below are the code's real identities;

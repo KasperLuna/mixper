@@ -111,6 +111,65 @@ final class AcceptanceTests: XCTestCase {
         XCTAssertEqual(relaunchedEngine.playCount, 0, "restore loads paused, never plays")
     }
 
+    // MARK: - Sleep/wake drill (simulated)
+
+    /// Simulated sleep/wake: the OS invalidates audio on wake, which the engine
+    /// reports as `.engineStopped`. Mid-play, the controller must hold paused at
+    /// the last position (≤1 s loss, same bound as a crash), keep the journaled
+    /// point, and emit **no** audio until `resumeFromHold()`.
+    ///
+    /// This is the journal-level complement to the manual Session B sleep/wake
+    /// item (B5), which exercises the real OS suspend/resume path on the Mac.
+    func testSleepWakeHoldsPausedAndResumesOnExplicitPlayOnly() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let journal = PlaybackJournal(store: store)
+        let playlistID = UUID()
+        let program = [Self.resolvedItem(durationSeconds: 300)]
+
+        let clock = AcceptanceFakeClock()
+        let engine = AcceptanceFakeEngine()
+        let controller = RecoveryController(engine: engine, journal: journal, clock: clock)
+        controller.beginLive(playlistID: playlistID, program: program, startAt: 0)
+
+        for step in 1...40 {
+            engine.currentPositionSeconds = Double(step) * 0.25
+            clock.advance(by: 0.25)
+        }
+        // Wake invalidation lands 400 ms after the last journal tick.
+        let preSleepPosition = 10.4
+        engine.currentPositionSeconds = preSleepPosition
+        let playsBeforeHold = engine.playCount
+        let pausesBeforeHold = engine.pauseCount
+
+        // Sleep/wake surfaces as the engine stopping on wake.
+        controller.handle(.engineStopped)
+
+        guard case let .heldPaused(reason, snapshot) = controller.state else {
+            return XCTFail("sleep/wake must hold paused, got \(controller.state)")
+        }
+        XCTAssertFalse(reason.isEmpty, "the hold must be named on screen")
+        XCTAssertEqual(snapshot.itemIndex, 0)
+        XCTAssertLessThanOrEqual(
+            abs(snapshot.positionSeconds - preSleepPosition),
+            1.0,
+            "sleep/wake hold must lose ≤1 s (saved \(snapshot.positionSeconds))"
+        )
+        XCTAssertEqual(engine.playCount, playsBeforeHold, "the hold must not resume audio")
+        XCTAssertGreaterThanOrEqual(engine.pauseCount, pausesBeforeHold + 1)
+
+        let saved = try XCTUnwrap(journal.load())
+        XCTAssertLessThanOrEqual(
+            abs(saved.positionSeconds - preSleepPosition),
+            1.0,
+            "the hold point must be journaled for a later relaunch"
+        )
+
+        // Only an explicit play press resumes.
+        controller.resumeFromHold()
+        XCTAssertEqual(engine.playCount, playsBeforeHold + 1)
+        XCTAssertEqual(controller.state, .playing)
+    }
+
     // MARK: - Infinite-library responsiveness
 
     /// 10⁴ synthetic tracks in a temp store (rows + minimal analyses; no audio
@@ -138,6 +197,9 @@ final class AcceptanceTests: XCTestCase {
         library.searchText = "Track 99"
         let searched = try timed { library.searchFilteredRows() }
 
+        // Band membership must not hinge on the search coincidence: clear the
+        // search first so the ±2 assertion is independent of which titles match.
+        library.searchText = ""
         library.targetBPM = 128
         library.tolerance = 2
         let banded = try timed { library.bandMatchedRows() }
