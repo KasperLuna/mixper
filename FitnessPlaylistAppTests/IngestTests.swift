@@ -1,0 +1,210 @@
+import XCTest
+@testable import FitnessPlaylistApp
+
+final class IngestTests: XCTestCase {
+    // MARK: - Fixtures
+
+    private var fixturesDirectory: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures", isDirectory: true)
+    }
+
+    private func makeImporter() throws -> (Importer, LibraryStore, URL) {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FitnessPlaylistIngest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return (Importer(store: store, libraryRoot: root), store, root)
+    }
+
+    private func copyFixture(_ name: String, into directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = fixturesDirectory.appendingPathComponent(name)
+        let destination = directory.appendingPathComponent(name)
+        try FileManager.default.copyItem(at: source, to: destination)
+        return destination
+    }
+
+    private func audioFileCount(under root: URL) -> Int {
+        let audioRoot = root.appendingPathComponent("Audio", isDirectory: true)
+        guard let enumerator = FileManager.default.enumerator(
+            at: audioRoot,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var count = 0
+        for case let url as URL in enumerator where url.pathExtension.lowercased() != "partial" {
+            count += 1
+        }
+        return count
+    }
+
+    // MARK: - Tests
+
+    func testCopyImportDuplicatesContentAndReferenceDoesNot() throws {
+        let (importer, _, root) = try makeImporter()
+        let sources = root.appendingPathComponent("sources", isDirectory: true)
+
+        let wav = try copyFixture("tone.wav", into: sources)
+        let copied = try importer.importFile(at: wav, mode: .copyDefault)
+
+        guard case let .managedCopy(copiedURL) = copied.storageMode else {
+            return XCTFail("copy import must store a managed copy")
+        }
+        let audioPrefix = root.appendingPathComponent("Audio", isDirectory: true).path
+        XCTAssertTrue(copiedURL.path.hasPrefix(audioPrefix + "/"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copiedURL.path))
+        XCTAssertEqual(try Data(contentsOf: copiedURL), try Data(contentsOf: wav))
+        XCTAssertEqual(audioFileCount(under: root), 1)
+
+        let aiff = try copyFixture("tone.aiff", into: sources)
+        let referenced = try importer.importFile(at: aiff, mode: .reference)
+
+        guard case let .reference(referenceURL) = referenced.storageMode else {
+            return XCTFail("reference import must store the original URL")
+        }
+        XCTAssertEqual(referenceURL.standardizedFileURL, aiff.standardizedFileURL)
+        XCTAssertEqual(referenced.sourcePath.standardizedFileURL, aiff.standardizedFileURL)
+        // Reference mode never adds a managed copy.
+        XCTAssertEqual(audioFileCount(under: root), 1)
+    }
+
+    func testSameContentDifferentPathsIsOneTrack() throws {
+        let (importer, store, root) = try makeImporter()
+        let a = try copyFixture("tone.wav", into: root.appendingPathComponent("a", isDirectory: true))
+        let b = try copyFixture("tone.wav", into: root.appendingPathComponent("b", isDirectory: true))
+
+        let first = try importer.importFile(at: a, mode: .copyDefault)
+        let second = try importer.importFile(at: b, mode: .copyDefault)
+
+        XCTAssertEqual(first.id, second.id)
+        XCTAssertEqual(first.contentSHA256, second.contentSHA256)
+
+        let trackCount = try store.dbWriter.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? 0
+        }
+        XCTAssertEqual(trackCount, 1)
+
+        let report = importer.importBatch(at: [a, b], mode: .reference)
+        XCTAssertEqual(report.importedTrackIDs.count, 0)
+        XCTAssertEqual(Set(report.duplicatesByHash), [first.id])
+    }
+
+    func testTruncatedFileIsNamedErrorNotCrash() throws {
+        let (importer, _, root) = try makeImporter()
+        let truncated = root.appendingPathComponent("truncated.mp3")
+        try FileManager.default.copyItem(
+            at: fixturesDirectory.appendingPathComponent("truncated.mp3"),
+            to: truncated
+        )
+
+        let report = importer.importBatch(at: [truncated], mode: .copyDefault)
+        XCTAssertEqual(report.importedTrackIDs.count, 0)
+        XCTAssertEqual(report.undecodable.count, 1) // named, never silent skip
+        XCTAssertFalse(report.undecodable.first?.reason.isEmpty ?? true)
+
+        XCTAssertThrowsError(try importer.importFile(at: truncated, mode: .copyDefault)) { error in
+            guard let importError = error as? ImportError,
+                  case .undecodable = importError else {
+                return XCTFail("expected .undecodable, got \(error)")
+            }
+        }
+    }
+
+    func testNativeFormatsImport() throws {
+        let (importer, _, root) = try makeImporter()
+        let formatsDir = root.appendingPathComponent("formats", isDirectory: true)
+        let urls = try ["tone.wav", "tone.aiff", "tone.mp3"].map {
+            try copyFixture($0, into: formatsDir)
+        }
+
+        let report = importer.importBatch(at: urls, mode: .reference)
+        XCTAssertEqual(report.undecodable.count, 0, "\(report.undecodable)")
+        XCTAssertEqual(report.importedTrackIDs.count, urls.count)
+    }
+
+    func testMissingReferenceFlaggedByName() throws {
+        let (importer, store, root) = try makeImporter()
+        let referenceDir = root.appendingPathComponent("reference-only", isDirectory: true)
+        let file = try copyFixture("tone.aiff", into: referenceDir)
+        let track = try importer.importFile(at: file, mode: .reference)
+
+        let before = try importer.reconcile()
+        XCTAssertEqual(before.present.count, 1)
+
+        try FileManager.default.removeItem(at: file)
+        let report = try importer.reconcile()
+
+        XCTAssertEqual(report.missing.count, 1)
+        guard case let .missing(trackID, name)? = report.missing.first else {
+            return XCTFail("expected .missing(trackID:name:)")
+        }
+        XCTAssertEqual(trackID, track.id)
+        XCTAssertFalse(name.isEmpty)
+
+        let persistedStatus = try store.dbWriter.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT status FROM track WHERE id = ?",
+                arguments: [track.id.uuidString]
+            )
+        }
+        XCTAssertEqual(persistedStatus, Track.Status.missing.rawValue)
+    }
+
+    func testGarbageHeadersOnlyProduceUndecodable() throws {
+        let (importer, store, root) = try makeImporter()
+        let fuzzDir = root.appendingPathComponent("fuzz", isDirectory: true)
+        try FileManager.default.createDirectory(at: fuzzDir, withIntermediateDirectories: true)
+
+        var urls: [URL] = []
+        for index in 0..<8 {
+            var bytes = Data((0..<256).map { _ in UInt8.random(in: 0...255) })
+            bytes.replaceSubrange(0..<4, with: Data([0xFF, 0xFB, 0x90, 0xC0]))
+            let url = fuzzDir.appendingPathComponent("fuzz-\(index).mp3")
+            try bytes.write(to: url)
+            urls.append(url)
+        }
+
+        let report = importer.importBatch(at: urls, mode: .copyDefault)
+        XCTAssertEqual(report.importedTrackIDs.count, 0)
+        XCTAssertEqual(report.undecodable.count, urls.count)
+        let trackCount = try store.dbWriter.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? 0
+        }
+        XCTAssertEqual(trackCount, 0)
+    }
+
+    func testMovedManagedCopyRelinksByHash() throws {
+        let (importer, store, root) = try makeImporter()
+        let source = try copyFixture("tone.wav", into: root.appendingPathComponent("src", isDirectory: true))
+        let track = try importer.importFile(at: source, mode: .copyDefault)
+
+        guard case let .managedCopy(copiedURL) = track.storageMode else {
+            return XCTFail("copy import must store a managed copy")
+        }
+        let moved = copiedURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("relocated.wav")
+        try FileManager.default.moveItem(at: copiedURL, to: moved)
+
+        let report = try importer.reconcile()
+        XCTAssertEqual(report.relinked.count, 1)
+        guard case let .relinked(trackID, movedTo)? = report.relinked.first else {
+            return XCTFail("expected .relinked(trackID:movedTo:)")
+        }
+        XCTAssertEqual(trackID, track.id)
+        XCTAssertEqual(movedTo.standardizedFileURL, moved.standardizedFileURL)
+
+        let relPath = try store.dbWriter.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT file_rel_path FROM track WHERE id = ?",
+                arguments: [track.id.uuidString]
+            )
+        }
+        XCTAssertTrue(relPath?.hasSuffix("relocated.wav") ?? false)
+    }
+}

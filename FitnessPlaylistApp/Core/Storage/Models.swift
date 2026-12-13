@@ -16,6 +16,11 @@ enum Confidence: Equatable {
 }
 
 struct Track: Identifiable, Equatable {
+    enum Status: String, Equatable {
+        case present
+        case missing
+    }
+
     let id: UUID
     var contentSHA256: String
     var title: String
@@ -28,6 +33,9 @@ struct Track: Identifiable, Equatable {
     var channelCount: Int
     var storageMode: StorageMode
     var sourcePath: URL
+    var status: Status
+    var missingSince: Date?
+    var importedAt: Date
 }
 
 struct AudioAnalysis: Equatable {
@@ -60,7 +68,8 @@ struct PlaylistItem: Identifiable, Equatable {
     var kind: Kind
 
     enum Kind: Equatable {
-        case track(trackID: UUID, cutID: UUID?, transitionOutSeconds: Double)
+        // `nil` means "use the default 4 s crossfade"; Task 8 applies the default.
+        case track(trackID: UUID, cutID: UUID?, transitionOutSeconds: Double?)
         case segment(id: UUID, name: String, durationSeconds: Double, childIDs: [UUID])
     }
 }
@@ -95,6 +104,7 @@ struct WaveformPeaks: Equatable {
     var channels: Int
     var encoding: String
     var data: Data
+    var generatedFromSHA256: String
 }
 
 struct EditEvent: Equatable {

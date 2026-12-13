@@ -21,7 +21,8 @@ let package = Package(
         .testTarget(
             name: "FitnessPlaylistAppTests",
             dependencies: ["FitnessPlaylistApp"],
-            path: "FitnessPlaylistAppTests"
+            path: "FitnessPlaylistAppTests",
+            resources: [.copy("Fixtures")]
         )
     ]
 )
