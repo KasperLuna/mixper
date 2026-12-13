@@ -1,6 +1,6 @@
 # Design — local macOS fitness playlist app
 
-Date: 2026-12-13. Status: DRAFT for approval (builder check pending).
+Date: 2026-12-13. Status: DRAFT for approval (builder check resolved 2026-12-13).
 Evidence base: `RESEARCH-BRIEF.md`, `docs/research/01`–`06`, `docs/SYNTHESIS.md`
 (grill rounds 1–3 settled; decisions below are the user's unless marked builder's call).
 
@@ -25,8 +25,11 @@ instability. The requester (her sibling) is the sole maintainer.
 
 ## Non-goals (v1 freeze)
 Key detection; DJ features (FX, stems, beatmatching, two-deck cueing); streaming or
-DRM/Apple Music subscription playback; cloud sync/accounts; telemetry; sample-level
-waveform zoom; writing tags back into source files; Mac App Store distribution.
+DRM/Apple Music subscription playback; legacy Apple Music playlist import (the library
+is built from zero by ingestion — no migration, no `Music Library.xml` importer);
+per-track/per-item notes and in-track cue markers (notes are playlist-bound, see below);
+cloud sync/accounts; telemetry; sample-level waveform zoom; writing tags back into
+source files; Mac App Store distribution.
 
 ## Anti-goals — what would make this a failure even if it "works"
 - Any silent failure, silent autoplay, or silent wrong value (BPM octave, loudness
@@ -41,8 +44,12 @@ waveform zoom; writing tags back into source files; Mac App Store distribution.
   and undecodable by third-party apps — out of scope by fact, not by choice
   (`docs/research/01-ui-ux-fitness-workflow.md:247`, `03-bpm-metadata.md:128`).
 - Formats: AVFoundation-native decode (MP3, AAC/M4A/ALAC, WAV, AIFF, CAF, FLAC since
-  macOS 10.13, AC-3). Ogg/Vorbis/Opus-in-Ogg, WMA, APE, WavPack need a decode fallback
-  decision gated on a format inventory of her actual library (open spike, below).
+  macOS 10.13, AC-3). No separate inventory step: **ingestion is the inventory** — the
+  importer reports undecodable formats by name as files arrive (library built from
+  zero). Ogg/Vorbis/Opus-in-Ogg, WMA, APE, WavPack need an FFmpeg decode fallback,
+  decided from the first ingestion reports (open spike, below); v1 core is native-only.
+- Access: scheduled sessions with the instructor/Mac/PA are assumed — one to label a
+  BPM ground-truth subset from ingested tracks, one live rehearsal before acceptance.
 - Distribution: free, no paid Apple Developer ID → no notarization, non-sandboxed,
   distributed as GitHub Releases from a **public** repo. First launch on a new Mac
   requires the one-time Gatekeeper “Open Anyway” step; instructions ship in-app/README.
@@ -73,8 +80,17 @@ fade/crossfade controls, beat-grid snap *suggestion* she confirms, manual nudge 
 wins), analysis review queue (low-confidence BPM/LUFS, one-click ×2/÷2, manual lock).
 **Live mode** (kiosk): hard read-only (hold-to-confirm unlock), huge transport,
 current + named next item + countdown timers, output device name + latency class,
-plain-language state banners. `Back` restarts the current track; undo (⌘Z) is
-build-only. Live recovery ≠ edit undo.
+plain-language state banners. Transport: Play/Pause, Next (hard jump into next
+item's stored fade-in — no Prev-item, no loop), `Back` restarts the current track,
+in-app master volume, momentary Duck (−12 dB while held). Normal playback
+auto-advances item-to-item applying each stored transition; "no silent autoplay"
+applies only to startup/recovery. End of last item = stop-and-hold with a
+"Class complete" banner. Undo (⌘Z) is build-only; Live recovery ≠ edit undo.
+Time awareness is visual only: per-item/segment countdowns + remaining class time
+in Live (no audible cues, no second display — OS display mirroring covers
+projector/TV). Build shows playlist target duration with overrun warning.
+**Playlist-bound notes**: one notes field on the playlist (class/choreography notes),
+edited in Build, optionally shown small in Live — not per-track/per-item.
 
 ### Ingest and storage
 Hybrid import: **copy-on-import default** into an app-managed library (survives
@@ -95,13 +111,22 @@ live WAL). Schema headline (`docs/research/05-storage-playlists-cuts.md:130`):
 Playlist semantics: integer `position` unique per playlist; templates snapshot on
 instantiate; **fork-on-edit cuts** (editing a cut in one playlist never alters another
 playlist's items); timed segments are first-class items whose duration is authoritative
-(audio fades/cuts at segment end, rest = silence unless a track is placed).
+and which act as **containers**: a segment may hold multiple items played sequentially
+to fill it; anything still unfilled at segment end is silence (no hold/loop); an
+overrunning item is truncated **ephemerally** at segment end (never stored as a cut —
+extending the segment restores the audio); then the next segment auto-advances.
 
 ### Cuts and transitions (virtual, sample-accurate)
 Source files are never modified in normal use. A cut stores in/out points in
 frames/samples, fade-in/out (default 2 s), and transition-out into the next item
-(default 4 s crossfade, editable per join, optional beat-snap). Rendering to audio
-happens only on explicit export. Crossfade bounds are validated
+(default 4 s crossfade, editable per join, optional beat-snap). No playlist
+mixdown/render-to-file in v1 — the export bundle (§Backup) carries virtual cuts
+losslessly; a mixdown feature would reopen this design (builder's call, builder-check Q4).
+**"Beat-aligned" defined**: join boundaries snap to the nearest downbeat on each side
+independently; crossfade length is quantized to whole beats of the outgoing track; no
+tempo-stretch or phase-locking (beatmatching is a non-goal) — drift inside the overlap
+is accepted. Snap is a suggestion she confirms; manual nudge always wins.
+Crossfade bounds are validated
 (`transition_out` ≤ available audio) to prevent clicks/clipping.
 
 ### Playback engine (reliability core)
@@ -118,7 +143,10 @@ journaled to `playback_state` continuously (loss ≤1 s of position). On crash, 
 or output-device/sample-rate change, the engine stops, state is named on screen
 (“Paused at 1:23 — kitchenpod USB — press play”), position restored paused —
 mid-crossfade restores to the earlier track at crossfade start — and **no audio
-resumes without an explicit play press**. Wireless output (Bluetooth ≈150–270 ms,
+resumes without an explicit play press**. The same hold applies if a reference-mode
+file disappears or its volume unmounts mid-class: stop, hold paused, named banner —
+never skip silently to the next item (builder-check Q8, answered by the Q14 contract).
+Wireless output (Bluetooth ≈150–270 ms,
 AirPlay ≈1.3–2 s) is warned with device+latency class, never blocked, and cueing
 over wireless is never promised. Restarting the current track is the in-class
 mistake recovery; there is no hands-free requirement (keyboard+trackpad; pedal/remote
@@ -133,7 +161,10 @@ batch opt-in, paused/throttled during Live. Never blocks ingest or Go Live
   versions recorded per result. Essentia (AGPL), madmom/TempoCNN (CC BY-NC-SA),
   aubio (GPL) avoided. Store `bpm_tag`, `bpm_detected`, `bpm_effective` separately
   (fractional in DB; file-tag formats are integer-only), plus confidence bucket and
-  manual lock. **No silent octave folding**: ×2/÷2 explicit, ambiguity flagged.
+  manual lock. A track may be explicitly marked **“no BPM”** (warmup/voice/ambient):
+  shown as such, excluded from fixed-BPM filters, never force-fit — forcing a number
+  onto non-musical audio violates the no-silent-wrong-value anti-goal
+  (builder's call, builder-check Q10). **No silent octave folding**: ×2/÷2 explicit, ambiguity flagged.
   Fixed-BPM classes: filter/sort/warn within ±2 BPM of target; octave-equivalents
   flagged as matches. Cost on Apple Silicon ≈5 s/track (`small0`) to ≈15 s (`final0`).
 - **Loudness:** libebur128 (MIT) gated integrated LUFS + true-peak (≥4× oversample)
@@ -180,8 +211,10 @@ auto-downloaded silently). Version, model, and dependency pins are recorded in-a
 1. **Updater spike:** Sparkle vs custom updater under ad-hoc signing + GitHub
    Releases (signature continuity, quarantine behavior of app-delivered updates,
    rollback). Throwaway; result recorded in plan.
-2. **Decode spike:** inventory her library formats (script run on her Mac); FFmpeg
-   LGPL dynamic-dylib fallback only if Ogg/Opus/WMA/APE actually appear.
+2. **Decode spike:** no pre-inventory — ingestion reports formats as she imports
+   (library from zero); FFmpeg LGPL dynamic-dylib fallback added only if ingestion
+   reports actually show Ogg/Opus/WMA/APE; undecodable files meanwhile get a named
+   import error, never a crash or silent skip.
 3. **BeatThis! integration:** ONNX Runtime on arm64 macOS, model size (~10–80 MB),
    conversion determinism; pin + regression fixtures (synthetic clicks + her tracks).
 4. **Live-environment unknowns:** real PA/room loudness tuning, class viewing
@@ -191,7 +224,7 @@ auto-downloaded silently). Version, model, and dependency pins are recorded in-a
    before any class-critical use.
 
 ## Left to the builder
-Updater mechanism outcome; FFmpeg go/no-go from inventory; exact waveform
+Updater mechanism outcome; FFmpeg go/no-go from first ingestion reports; exact waveform
 resolution/storage caps; journal flush interval within the ≤1 s loss bound;
 SwiftUI-vs-AppKit split per screen; module/class decomposition; test harness design.
 Everything above is the user's call, not the builder's.
