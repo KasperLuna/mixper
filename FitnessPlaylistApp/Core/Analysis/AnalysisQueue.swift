@@ -23,16 +23,19 @@ struct LoudnessResult: Equatable {
     var truePeakDBTP: Double
 }
 
-/// Detection contract. The queue creates one instance per track and fans each
-/// decoded chunk into it in file order (see `AnalysisQueue.DecodeContract`), so
-/// an implementation may keep per-track accumulator state between calls. The
-/// result returned for the final chunk is authoritative.
+/// Detection contract. The queue creates one instance per track, calls
+/// `consume` once per decoded chunk in file order, then calls `finish` exactly
+/// once after the last chunk. Implementations accumulate state in `consume` and
+/// return the complete result from `finish`; they may require at least one
+/// chunk. A throwing `consume` or `finish` aborts the track without persisting.
 protocol BPMDetecting {
-    func detect(pcm: AVAudioPCMBuffer, sampleRate: Double) throws -> BPMResult
+    func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws
+    func finish() throws -> BPMResult
 }
 
 protocol LoudnessMeasuring {
-    func measure(pcm: AVAudioPCMBuffer, sampleRate: Double) throws -> LoudnessResult
+    func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws
+    func finish() throws -> LoudnessResult
 }
 
 enum AnalysisError: Error, Equatable {
@@ -48,9 +51,10 @@ private struct PausedForLive: Error {}
 /// A track is decoded exactly once, in `decodeChunkFrames` chunks. Every chunk
 /// buffer is valid only for the duration of the call; detectors that need to
 /// retain samples must copy them. `sampleRate` is the decoded (processing)
-/// format's rate, identical for every chunk of a track. The queue keeps only
-/// the result of the last chunk, so a stateful detector must fold earlier
-/// chunks into its own state and return the complete result on the final call.
+/// format's rate, identical for every chunk of a track. Each chunk is fed to
+/// `consume` in file order; after the last chunk, `finish()` is called exactly
+/// once per detector and it returns the complete result. A detector may keep
+/// per-track accumulator state between `consume` calls.
 ///
 /// ## Cache and persistence
 /// Results are keyed by `(contentSHA256, analyzerVersion)`. `enqueue` skips a
@@ -251,6 +255,9 @@ final class AnalysisQueue {
 
     private func process(_ item: WorkItem) throws {
         guard let target = analyzeTarget(for: item.trackID) else { return }
+        // A fresh row may have landed while this item sat in the queue or while
+        // another queue instance analyzed the same content.
+        guard !hasFreshAnalysis(for: target) else { return }
         onProgress?(item.trackID, nil)
 
         let audioFile: AVAudioFile
@@ -272,8 +279,7 @@ final class AnalysisQueue {
             sampleRate: sampleRate,
             resolvedPeaksPerSecond: peaksPerSecond
         )
-        var bpmResult: BPMResult?
-        var loudnessResult: LoudnessResult?
+        var didConsume = false
         var framesRemaining = audioFile.length
 
         while framesRemaining > 0 {
@@ -298,15 +304,19 @@ final class AnalysisQueue {
             }
             guard buffer.frameLength > 0 else { break }
 
-            bpmResult = try bpmDetector.detect(pcm: buffer, sampleRate: sampleRate)
-            loudnessResult = try loudnessMeasurer.measure(pcm: buffer, sampleRate: sampleRate)
+            try bpmDetector.consume(pcm: buffer, sampleRate: sampleRate)
+            try loudnessMeasurer.consume(pcm: buffer, sampleRate: sampleRate)
             peaks.append(buffer)
+            didConsume = true
             framesRemaining -= Int64(buffer.frameLength)
         }
 
-        guard let bpm = bpmResult, let loudness = loudnessResult else {
+        guard didConsume else {
             throw AnalysisError.noAudioFrames(url: target.url)
         }
+
+        let bpm = try bpmDetector.finish()
+        let loudness = try loudnessMeasurer.finish()
 
         let analysis = AudioAnalysis(
             contentSHA256: target.contentSHA256,
@@ -323,15 +333,32 @@ final class AnalysisQueue {
             loudnessShortfallLU: nil
         )
         let waveform = peaks.finish(contentSHA256: target.contentSHA256)
-        try persist(analysis: analysis, waveform: waveform)
-        onProgress?(item.trackID, analysis)
+        let stored = try persist(analysis: analysis, waveform: waveform)
+        onProgress?(item.trackID, stored)
     }
 
     // MARK: - Persistence (one transaction per track)
 
-    private func persist(analysis: AudioAnalysis, waveform: WaveformPeaks) throws {
+    /// Persists the analysis + waveform atomically and returns the row as
+    /// actually written. A manual `.noBPM` tag from any prior analyzer version
+    /// for the same content survives reanalysis: the new row stays `.noBPM`
+    /// with a nil effective BPM, while the freshly detected BPM is still stored.
+    @discardableResult
+    private func persist(analysis: AudioAnalysis, waveform: WaveformPeaks) throws -> AudioAnalysis {
         let analyzedAt = Int64(Date().timeIntervalSince1970)
+        var stored = analysis
         try store.dbWriter.write { db in
+            let priorStates = try String.fetchAll(
+                db,
+                sql: "SELECT bpm_state FROM audio_analysis WHERE content_sha256 = ?",
+                arguments: [analysis.contentSHA256]
+            )
+            let preservesNoBPM = priorStates.contains(Self.encoded(.noBPM))
+            if preservesNoBPM {
+                stored.bpmState = .noBPM
+                stored.bpmEffective = nil
+            }
+
             try db.execute(
                 sql: """
                 INSERT INTO audio_analysis (
@@ -354,18 +381,18 @@ final class AnalysisQueue {
                     analyzed_at = excluded.analyzed_at
                 """,
                 arguments: [
-                    analysis.contentSHA256,
-                    analysis.analyzerVersion,
-                    analysis.bpmTag,
-                    analysis.bpmDetected,
-                    analysis.bpmEffective,
-                    Self.encoded(analysis.bpmState),
-                    analysis.octaveAmbiguous ? 1 : 0,
-                    analysis.integratedLUFS,
-                    analysis.truePeakDBTP,
-                    analysis.appliedGainDB,
-                    analysis.peakLimited ? 1 : 0,
-                    analysis.loudnessShortfallLU,
+                    stored.contentSHA256,
+                    stored.analyzerVersion,
+                    stored.bpmTag,
+                    stored.bpmDetected,
+                    stored.bpmEffective,
+                    Self.encoded(stored.bpmState),
+                    stored.octaveAmbiguous ? 1 : 0,
+                    stored.integratedLUFS,
+                    stored.truePeakDBTP,
+                    stored.appliedGainDB,
+                    stored.peakLimited ? 1 : 0,
+                    stored.loudnessShortfallLU,
                     analyzedAt
                 ]
             )
@@ -391,6 +418,7 @@ final class AnalysisQueue {
                 ]
             )
         }
+        return stored
     }
 
     private static func encoded(_ state: BPMState) -> String {

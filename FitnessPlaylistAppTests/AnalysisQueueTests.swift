@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import GRDB
 @testable import FitnessPlaylistApp
 
 final class AnalysisQueueTests: XCTestCase {
@@ -97,11 +98,16 @@ final class AnalysisQueueTests: XCTestCase {
 
     private struct FixtureBPMDetector: BPMDetecting {
         let recorder: CallRecorder
-        let shouldFail: Bool
+        let failOnConsume: Bool
+        let failOnFinish: Bool
 
-        func detect(pcm: AVAudioPCMBuffer, sampleRate: Double) throws -> BPMResult {
+        func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {
             recorder.recordBPM()
-            if shouldFail { throw FixtureDetectorError.failed }
+            if failOnConsume { throw FixtureDetectorError.failed }
+        }
+
+        func finish() throws -> BPMResult {
+            if failOnFinish { throw FixtureDetectorError.failed }
             return BPMResult(
                 beats: [Beat(timeSeconds: 0.25, isDownbeat: true)],
                 bpmDetected: 128,
@@ -114,9 +120,12 @@ final class AnalysisQueueTests: XCTestCase {
     private struct FixtureLoudnessMeasurer: LoudnessMeasuring {
         let recorder: CallRecorder
 
-        func measure(pcm: AVAudioPCMBuffer, sampleRate: Double) throws -> LoudnessResult {
+        func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {
             recorder.recordLoudness()
-            return LoudnessResult(integratedLUFS: -14, truePeakDBTP: -1)
+        }
+
+        func finish() throws -> LoudnessResult {
+            LoudnessResult(integratedLUFS: -14, truePeakDBTP: -1)
         }
     }
 
@@ -124,6 +133,7 @@ final class AnalysisQueueTests: XCTestCase {
         _ environment: Environment,
         recorder: CallRecorder,
         failBPM: Bool = false,
+        failFinish: Bool = false,
         analyzerVersion: String = "v1"
     ) -> AnalysisQueue {
         AnalysisQueue(
@@ -131,7 +141,11 @@ final class AnalysisQueueTests: XCTestCase {
             libraryRoot: environment.root,
             analyzerVersion: analyzerVersion,
             bpmDetectorFactory: {
-                FixtureBPMDetector(recorder: recorder, shouldFail: failBPM)
+                FixtureBPMDetector(
+                    recorder: recorder,
+                    failOnConsume: failBPM,
+                    failOnFinish: failFinish
+                )
             },
             loudnessMeasurerFactory: {
                 FixtureLoudnessMeasurer(recorder: recorder)
@@ -232,6 +246,91 @@ final class AnalysisQueueTests: XCTestCase {
         XCTAssertEqual(results, [])
         XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 0)
         XCTAssertEqual(try rowCount("waveform_peaks", in: environment.store), 0)
+    }
+
+    func testFinishFailureLeavesNoPartialRow() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        let queue = makeQueue(environment, recorder: CallRecorder(), failFinish: true)
+
+        var errors: [UUID] = []
+        queue.onError = { trackID, _ in errors.append(trackID) }
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+
+        XCTAssertEqual(errors, [track.id])
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 0)
+        XCTAssertEqual(try rowCount("waveform_peaks", in: environment.store), 0)
+    }
+
+    func testEnqueueStaleResumesUnanalyzedTracks() throws {
+        let environment = try makeEnvironment()
+        let alreadyAnalyzed = try importTrack("tone.aiff", into: environment)
+        _ = try importTrack("tone.wav", into: environment)
+        let recorder = CallRecorder()
+        let queue = makeQueue(environment, recorder: recorder)
+
+        queue.enqueue(trackIDs: [alreadyAnalyzed.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+        let callsAfterAnalyzed = recorder.bpmCalls
+        XCTAssertGreaterThan(callsAfterAnalyzed, 0)
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 1)
+
+        queue.enqueueStale()
+        queue.waitUntilIdle()
+        XCTAssertGreaterThan(recorder.bpmCalls, callsAfterAnalyzed, "stale track is analyzed")
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 2)
+
+        let callsAfterStalePass = recorder.bpmCalls
+        queue.enqueueStale()
+        queue.waitUntilIdle()
+        XCTAssertEqual(recorder.bpmCalls, callsAfterStalePass, "second scan is a no-op")
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 2)
+    }
+
+    func testManualNoBPMPreservedAcrossReanalysis() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        try environment.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO audio_analysis (content_sha256, analyzer_version, bpm_state)
+                VALUES (?, 'v0', 'no_bpm')
+                """,
+                arguments: [track.contentSHA256]
+            )
+        }
+
+        let queue = makeQueue(environment, recorder: CallRecorder())
+        var reported: [AudioAnalysis] = []
+        queue.onProgress = { _, analysis in
+            if let analysis { reported.append(analysis) }
+        }
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+
+        let row = try XCTUnwrap(
+            try environment.store.dbWriter.read { db in
+                try Row.fetchOne(
+                    db,
+                    sql: """
+                    SELECT bpm_state, bpm_effective, bpm_detected
+                    FROM audio_analysis
+                    WHERE content_sha256 = ? AND analyzer_version = 'v1'
+                    """,
+                    arguments: [track.contentSHA256]
+                )
+            }
+        )
+        let state: String = row["bpm_state"]
+        let effective: Double? = row["bpm_effective"]
+        let detected: Double? = row["bpm_detected"]
+        XCTAssertEqual(state, "no_bpm")
+        XCTAssertNil(effective)
+        XCTAssertNotNil(detected)
+        XCTAssertEqual(reported.last?.bpmState, .noBPM)
+        XCTAssertNil(reported.last?.bpmEffective)
+        XCTAssertEqual(reported.last?.bpmDetected, 128.0)
     }
 
     func testWaveformPeaksPersistedAtDefaultResolution() throws {
