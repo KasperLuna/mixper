@@ -1,0 +1,6 @@
+track_title,true_bpm,app_bpm,app_confidence,octave_flagged
+EXAMPLE Fail 01,120,,,
+EXAMPLE Fail 02,100,,,
+EXAMPLE Fail 03,128,,,
+EXAMPLE Fail 04,140,,,
+EXAMPLE Fail 05,150,,,

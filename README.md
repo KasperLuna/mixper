@@ -20,18 +20,35 @@ On macOS with the generated project:
 xcodebuild test -scheme FitnessPlaylistApp -destination 'platform=macOS'
 ```
 
-## Pinned versions (fill at Mac build step)
+## Acceptance status
+
+**Not yet achieved.** Automated drills live in
+`FitnessPlaylistAppTests/AcceptanceTests.swift` (authored, not run on the Linux
+host); the two instructor calibration sessions (BPM ground truth, live
+rehearsal) have not happened. The runbooks, session record tables, and the BPM
+measurement script (`docs/acceptance/measure-bpm.js`) are in
+`docs/acceptance-checklist.md`. **No class-critical use before every box there
+passes.**
+
+## Pinned versions (finalized; exact builds pinned on the Mac)
+
+Honest state: the toolchain and the vendored runtime/weights cannot be pinned
+from the Linux authoring host. The tokens below are the code's real identities;
+fill the exact versions at the Mac build step and commit `Package.resolved`.
 
 | Component | Pin |
 | --- | --- |
-| Xcode | TBD-at-Mac-build-step |
-| Swift | TBD-at-Mac-build-step |
-| GRDB | TBD-at-Mac-step (≥ current, SQLite pinned ≥3.51.3 per brief) |
-| SQLite | ≥3.51.3 (WAL-reset fix) |
-| BeatThis! model/runtime | Task 6, pinned per analysis result |
+| Xcode | TBD at Mac build (pin then) |
+| Swift | TBD at Mac build (pin then) |
+| GRDB | declared `from: 7.0.0` in `Package.swift`; exact resolver pin committed at Mac step (`Package.resolved`) |
+| SQLite | bundled with GRDB; verify ≥ 3.51.3 at Mac step (WAL-reset fix) |
+| ONNX Runtime | **not vendored** — arm64 wiring at Mac step (Task 6 spike) |
+| BeatThis! models | `small0` / `final0` — weights **not vendored**; wired at Mac step |
+| Loudness | pure-Swift BS.1770 (`bs1770-swift-v1`); libebur128 **not vendored** (revisit only if true-peak parity fails at Mac step) |
 
-`Package.swift` currently declares GRDB `from: 7.0.0`; commit the exact
-`Package.resolved` pin at the Mac build step.
+Analyzer version tokens are recorded per analysis row exactly as the code emits
+them: `beatthis-small0-ort-TBD-at-Mac-step` (runtime token is filled at the Mac
+step) and `bs1770-swift-v1`. No invented exact versions.
 
 ## Persistence
 
