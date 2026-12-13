@@ -64,6 +64,12 @@ verification, previous `.app` retained, rollback, persisted freeze toggle.
 Nothing is automatic; a frozen app makes zero network calls for prompts, while a
 manual check still runs.
 
+Menu commands: **Check for Updates…** (manual check → confirm → install),
+**Roll Back to Previous Version…**, and **Export Diagnostics…** (save panel).
+Check/Roll Back are disabled during Live and while a check/install is in flight.
+The Build screen shows an "Updates frozen" badge whenever the freeze toggle is
+on (the toggle itself stays in the app menu; no separate Settings screen).
+
 **Sparkle was not adopted now.** The Mac step must run the deferred spike before
 switching, because a wrong choice strands updates. Switch-to-Sparkle criteria:
 Sparkle verifies EdDSA signatures across two consecutive ad-hoc-signed updates

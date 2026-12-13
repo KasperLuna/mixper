@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import Combine
 
 /// Composition root for the single-window app.
 ///
@@ -23,27 +25,107 @@ final class AppShell: ObservableObject {
     private(set) var builder: PlaylistBuilderViewModel?
 
     private let updater: AppUpdater
+    let updateFlow: UpdateFlowController
+    private var updateFlowCancellable: AnyCancellable?
     private var analysisQueue: AnalysisQueue?
     private var engine: PlaybackEngine?
     private var recovery: RecoveryController?
     private var journal: PlaybackJournal?
 
+    var isLiveActive: Bool { screen == .live }
+
     init() {
         let updater = AppUpdater()
         self.updater = updater
         self.updatesFrozen = updater.freezeUpdates
+        self.updateFlow = UpdateFlowController(updater: updater)
         do {
             try setUp()
         } catch {
             errorMessage = "Could not start Fitness Playlist: \(error)"
         }
+        updateFlowCancellable = updateFlow.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor in self?.objectWillChange.send() }
+        }
     }
 
     /// Persisted freeze toggle. Frozen update prompts make zero network calls;
-    /// a manual check still proceeds (no UI for a check is wired in v1).
+    /// a manual check still proceeds.
     func setUpdatesFrozen(_ frozen: Bool) {
         updater.freezeUpdates = frozen
         updatesFrozen = frozen
+    }
+
+    // MARK: - Update / diagnostics menu commands
+
+    func checkForUpdates() {
+        Task {
+            guard await updateFlow.checkForUpdates(manual: true, isLiveActive: isLiveActive) else {
+                return
+            }
+            switch updateFlow.state {
+            case let .updateAvailable(feed):
+                let alert = NSAlert()
+                alert.messageText = "Update Available"
+                alert.informativeText = "Version \(feed.version) is available. Install it now? The app restarts after installing."
+                alert.addButton(withTitle: "Install")
+                alert.addButton(withTitle: "Cancel")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    if !(await updateFlow.installAvailableUpdate()),
+                       let message = updateFlow.failureMessage {
+                        presentAlert(title: "Update Failed", message: message)
+                    }
+                } else {
+                    updateFlow.dismiss()
+                }
+            case let .upToDate(latest):
+                presentAlert(title: "Up to Date", message: "Version \(latest) is the latest version.")
+                updateFlow.dismiss()
+            case let .failed(message):
+                presentAlert(title: "Update Check Failed", message: message)
+                updateFlow.dismiss()
+            default:
+                break
+            }
+        }
+    }
+
+    func rollBackToPreviousVersion() {
+        let alert = NSAlert()
+        alert.messageText = "Roll Back to Previous Version?"
+        alert.informativeText = "This restores the last retained version and restarts the app."
+        alert.addButton(withTitle: "Roll Back")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if !updateFlow.rollback(), let message = updateFlow.failureMessage {
+            presentAlert(title: "Rollback Failed", message: message)
+        }
+    }
+
+    func exportDiagnostics() {
+        do {
+            let source = try updateFlow.exportDiagnostics()
+            defer { try? FileManager.default.removeItem(at: source) }
+            let panel = NSSavePanel()
+            panel.title = "Export Diagnostics"
+            panel.nameFieldStringValue = "FitnessPlaylist-Diagnostics.log"
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.copyItem(at: source, to: destination)
+        } catch {
+            presentAlert(title: "Diagnostics Export Failed", message: String(describing: error))
+        }
+    }
+
+    private func presentAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     // MARK: - Composition
@@ -53,6 +135,7 @@ final class AppShell: ObservableObject {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
         let store = try LibraryStore(path: root.appendingPathComponent("Library.sqlite"))
+        updateFlow.diagnostics = DiagnosticsExport(store: store)
         let repository = BuildRepository(store: store, libraryRoot: root)
 
         if try repository.loadPlaylists().isEmpty {
@@ -266,6 +349,7 @@ struct AppShellView: View {
                     BuildShellView(
                         library: library,
                         builder: builder,
+                        updatesFrozen: shell.updatesFrozen,
                         onGoLive: { shell.goLive(program: $0) }
                     )
                 case .live:
@@ -275,6 +359,7 @@ struct AppShellView: View {
                         BuildShellView(
                             library: library,
                             builder: builder,
+                            updatesFrozen: shell.updatesFrozen,
                             onGoLive: { shell.goLive(program: $0) }
                         )
                     }
@@ -290,6 +375,7 @@ struct AppShellView: View {
 private struct BuildShellView: View {
     @ObservedObject var library: LibraryViewModel
     @ObservedObject var builder: PlaylistBuilderViewModel
+    var updatesFrozen: Bool
     var onGoLive: ([ResolvedItem]) -> Void
 
     var body: some View {
@@ -304,6 +390,18 @@ private struct BuildShellView: View {
                 onGoLive: onGoLive
             )
             .frame(minWidth: 480)
+        }
+        .overlay(alignment: .topTrailing) {
+            if updatesFrozen {
+                Label("Updates frozen", systemImage: "pause.circle")
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.quaternary, in: Capsule())
+                    .padding(8)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel("Updates frozen")
+            }
         }
     }
 }

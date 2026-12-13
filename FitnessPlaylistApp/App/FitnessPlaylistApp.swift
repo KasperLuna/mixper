@@ -15,6 +15,18 @@ struct FitnessPlaylistApp: App {
                     get: { shell.updatesFrozen },
                     set: { shell.setUpdatesFrozen($0) }
                 ))
+                Divider()
+                Button("Check for Updates…") {
+                    shell.checkForUpdates()
+                }
+                .disabled(shell.isLiveActive || shell.updateFlow.isBusy)
+                Button("Roll Back to Previous Version…") {
+                    shell.rollBackToPreviousVersion()
+                }
+                .disabled(shell.isLiveActive || shell.updateFlow.isBusy)
+                Button("Export Diagnostics…") {
+                    shell.exportDiagnostics()
+                }
             }
         }
     }

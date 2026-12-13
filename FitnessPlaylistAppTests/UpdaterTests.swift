@@ -500,4 +500,214 @@ final class UpdaterTests: XCTestCase {
         XCTAssertTrue(text.contains("Track count: 0"))
         XCTAssertTrue(text.contains("Playlist count: 1"))
     }
+
+    // MARK: - Rollback selection
+
+    func testRollbackSelectsHighestVersionNotNewestModificationDate() throws {
+        let root = try makeTemporaryDirectory()
+        let appURL = try makeAppBundle(in: root, marker: "current-3.0")
+        let previousDirectory = root.appendingPathComponent("PreviousVersions", isDirectory: true)
+        try FileManager.default.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
+
+        let olderVersion = previousDirectory.appendingPathComponent(
+            "FitnessPlaylistApp-1.5.0.app",
+            isDirectory: true
+        )
+        let higherVersion = previousDirectory.appendingPathComponent(
+            "FitnessPlaylistApp-2.0.0.app",
+            isDirectory: true
+        )
+        for (url, marker) in [(olderVersion, "v1.5"), (higherVersion, "v2.0")] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(marker.utf8).write(to: url.appendingPathComponent("marker.txt"))
+        }
+        // Skew mtimes the wrong way: the lower version is the newest file.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date()],
+            ofItemAtPath: olderVersion.path
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_000)],
+            ofItemAtPath: higherVersion.path
+        )
+
+        let updater = AppUpdater(
+            appBundleURL: appURL,
+            currentVersion: "3.0.0",
+            feedProvider: FakeFeedProvider(.failure(AppUpdaterError.feedRequestFailed("unused"))),
+            downloader: FakeDownloader(fileURL: appURL),
+            extractor: FakeExtractor(marker: "unused"),
+            relauncher: FakeRelauncher(),
+            defaults: makeUserDefaults()
+        )
+
+        try updater.rollback()
+
+        XCTAssertEqual(try marker(in: appURL), "v2.0")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: olderVersion.path),
+            "the lower retained version must not be deleted"
+        )
+    }
+
+    // MARK: - Flow controller (menu surface logic)
+
+    @MainActor
+    func testFlowManualCheckThenInstallSwapsAndRetainsPrevious() async throws {
+        let root = try makeTemporaryDirectory()
+        let appURL = try makeAppBundle(in: root, marker: "current-1.0")
+        let zipBytes = Data("fake-zip-payload-for-flow-install".utf8)
+        let archiveURL = root.appendingPathComponent("update.zip")
+        try zipBytes.write(to: archiveURL)
+
+        let key = Curve25519.Signing.PrivateKey()
+        let feed = try makeSignedFeed(version: "2.0.0", bytes: zipBytes, key: key)
+        let feedProvider = FakeFeedProvider(.success(feed))
+        let relauncher = FakeRelauncher()
+        let updater = makeUpdater(
+            appURL: appURL,
+            currentVersion: "1.0.0",
+            feed: feedProvider,
+            downloader: FakeDownloader(fileURL: archiveURL),
+            extractor: FakeExtractor(marker: "new-2.0"),
+            relauncher: relauncher,
+            publicKeyBase64: key.publicKey.rawRepresentation.base64EncodedString()
+        )
+        let flow = UpdateFlowController(updater: updater)
+
+        let proceeded = await flow.checkForUpdates(manual: true, isLiveActive: false)
+        XCTAssertTrue(proceeded)
+        XCTAssertEqual(flow.state, .updateAvailable(feed))
+        XCTAssertEqual(feedProvider.callCount, 1)
+
+        let installed = await flow.installAvailableUpdate()
+        XCTAssertTrue(installed)
+        XCTAssertEqual(try marker(in: appURL), "new-2.0")
+        let previous = root
+            .appendingPathComponent("PreviousVersions", isDirectory: true)
+            .appendingPathComponent("FitnessPlaylistApp-1.0.0.app", isDirectory: true)
+        XCTAssertEqual(try marker(in: previous), "current-1.0")
+        XCTAssertEqual(relauncher.relaunchedURLs, [appURL])
+    }
+
+    @MainActor
+    func testFlowRefusesCheckWhileLiveActiveWithoutFeedCall() async throws {
+        let root = try makeTemporaryDirectory()
+        let appURL = try makeAppBundle(in: root, marker: "current")
+        let feed = ReleaseFeed(
+            version: "2.0.0",
+            zipURL: "https://example.invalid/app.zip",
+            sha256: String(repeating: "0", count: 64),
+            signature: ""
+        )
+        let feedProvider = FakeFeedProvider(.success(feed))
+        let flow = UpdateFlowController(updater: makeUpdater(
+            appURL: appURL,
+            currentVersion: "1.0.0",
+            feed: feedProvider,
+            downloader: FakeDownloader(fileURL: appURL),
+            extractor: FakeExtractor(marker: "never"),
+            relauncher: FakeRelauncher()
+        ))
+
+        let proceeded = await flow.checkForUpdates(manual: true, isLiveActive: true)
+
+        XCTAssertFalse(proceeded)
+        XCTAssertEqual(feedProvider.callCount, 0, "Live mode must refuse before any network call")
+        XCTAssertEqual(flow.state, .idle)
+    }
+
+    @MainActor
+    func testFlowFrozenManualCheckStillProceeds() async throws {
+        let root = try makeTemporaryDirectory()
+        let appURL = try makeAppBundle(in: root, marker: "current")
+        let feed = ReleaseFeed(
+            version: "2.0.0",
+            zipURL: "https://example.invalid/app.zip",
+            sha256: String(repeating: "0", count: 64),
+            signature: ""
+        )
+        let feedProvider = FakeFeedProvider(.success(feed))
+        let flow = UpdateFlowController(updater: makeUpdater(
+            appURL: appURL,
+            currentVersion: "1.0.0",
+            feed: feedProvider,
+            downloader: FakeDownloader(fileURL: appURL),
+            extractor: FakeExtractor(marker: "never"),
+            relauncher: FakeRelauncher()
+        ))
+        flow.updater.freezeUpdates = true
+
+        let proceeded = await flow.checkForUpdates(manual: true, isLiveActive: false)
+        XCTAssertTrue(proceeded)
+        XCTAssertEqual(feedProvider.callCount, 1)
+        XCTAssertEqual(flow.state, .updateAvailable(feed))
+
+        _ = await flow.checkForUpdates(manual: false, isLiveActive: false)
+        XCTAssertEqual(flow.state, .frozen)
+        XCTAssertEqual(feedProvider.callCount, 1, "frozen prompts still make zero network calls")
+    }
+
+    @MainActor
+    func testFlowRollbackRestoresPreviousBundle() throws {
+        let root = try makeTemporaryDirectory()
+        let appURL = try makeAppBundle(in: root, marker: "current-2.0")
+        let previousDirectory = root.appendingPathComponent("PreviousVersions", isDirectory: true)
+        try FileManager.default.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
+        let previous = previousDirectory.appendingPathComponent(
+            "FitnessPlaylistApp-1.0.0.app",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: previous, withIntermediateDirectories: true)
+        try Data("previous-1.0".utf8).write(to: previous.appendingPathComponent("marker.txt"))
+
+        let relauncher = FakeRelauncher()
+        let updater = AppUpdater(
+            appBundleURL: appURL,
+            currentVersion: "2.0.0",
+            feedProvider: FakeFeedProvider(.failure(AppUpdaterError.feedRequestFailed("unused"))),
+            downloader: FakeDownloader(fileURL: appURL),
+            extractor: FakeExtractor(marker: "unused"),
+            relauncher: relauncher,
+            defaults: makeUserDefaults()
+        )
+        let flow = UpdateFlowController(updater: updater)
+
+        XCTAssertTrue(flow.rollback())
+
+        XCTAssertEqual(try marker(in: appURL), "previous-1.0")
+        let failed = previousDirectory.appendingPathComponent(
+            "FitnessPlaylistApp-2.0.0-failed.app",
+            isDirectory: true
+        )
+        XCTAssertEqual(try marker(in: failed), "current-2.0")
+        XCTAssertEqual(relauncher.relaunchedURLs, [appURL])
+    }
+
+    @MainActor
+    func testFlowExportDiagnosticsReturnsRedactedLog() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        let appURL = try makeAppBundle(in: root, marker: "current")
+        let updater = AppUpdater(
+            appBundleURL: appURL,
+            currentVersion: "1.0.0",
+            feedProvider: FakeFeedProvider(.failure(AppUpdaterError.feedRequestFailed("unused"))),
+            downloader: FakeDownloader(fileURL: appURL),
+            extractor: FakeExtractor(marker: "unused"),
+            relauncher: FakeRelauncher(),
+            defaults: makeUserDefaults()
+        )
+        let flow = UpdateFlowController(
+            updater: updater,
+            diagnostics: DiagnosticsExport(store: store, appVersion: "9.9.9")
+        )
+
+        let url = try flow.exportDiagnostics()
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        let text = try String(contentsOf: url, encoding: .utf8)
+
+        XCTAssertTrue(text.contains("App version: 9.9.9"))
+        XCTAssertFalse(text.contains("/Users/"))
+    }
 }

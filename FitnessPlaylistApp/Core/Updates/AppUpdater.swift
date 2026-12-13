@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CryptoKit
 import AppKit
 
@@ -263,6 +264,7 @@ final class AppUpdater {
             throw AppUpdaterError.feedRequestFailed("invalid zipURL")
         }
         let archiveURL = try await downloader.download(from: zipURL)
+        defer { try? fileManager.removeItem(at: archiveURL) }
 
         let data: Data
         do {
@@ -387,6 +389,7 @@ final class AppUpdater {
 
     // MARK: - Helpers
 
+    /// Newest by parsed dotted version; modification date only breaks ties.
     private func previousBundles(in directory: URL) throws -> [URL] {
         guard fileManager.fileExists(atPath: directory.path) else { return [] }
         let contents = try fileManager.contentsOfDirectory(
@@ -395,14 +398,27 @@ final class AppUpdater {
             options: [.skipsHiddenFiles]
         )
         return contents
-            .filter { $0.pathExtension == "app" && !$0.lastPathComponent.contains("-failed") }
+            .filter { $0.pathExtension == "app" && version(of: $0) != nil }
             .sorted { lhs, rhs in
-                let left = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?
+                if let left = version(of: lhs), let right = version(of: rhs), left != right {
+                    return Self.isVersion(left, newerThan: right)
+                }
+                let leftDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate ?? .distantPast
-                let right = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]))?
+                let rightDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate ?? .distantPast
-                return left > right
+                return leftDate > rightDate
             }
+    }
+
+    private func version(of bundle: URL) -> String? {
+        let baseName = appBundleURL.deletingPathExtension().lastPathComponent
+        let name = bundle.deletingPathExtension().lastPathComponent
+        let prefix = "\(baseName)-"
+        guard name.hasPrefix(prefix) else { return nil }
+        let version = String(name.dropFirst(prefix.count))
+        guard !version.isEmpty, !version.contains("-failed") else { return nil }
+        return version
     }
 
     private func uniqueFailedURL(in directory: URL, baseName: String) -> URL {
@@ -435,5 +451,103 @@ final class AppUpdater {
             if lhs != rhs { return lhs > rhs }
         }
         return false
+    }
+}
+
+// MARK: - UpdateFlowController
+
+/// Testable state machine behind the menu commands. All decisions (Live
+/// refusal, frozen semantics, confirm-then-install, rollback, diagnostics)
+/// live here; AppKit panels stay in `AppShell`.
+@MainActor
+final class UpdateFlowController: ObservableObject {
+    enum State: Equatable {
+        case idle
+        case checking
+        case updateAvailable(ReleaseFeed)
+        case installing
+        case installed(version: String)
+        case upToDate(latest: String)
+        case failed(String)
+        case frozen
+    }
+
+    @Published private(set) var state: State = .idle
+
+    let updater: AppUpdater
+    var diagnostics: DiagnosticsExport?
+
+    init(updater: AppUpdater, diagnostics: DiagnosticsExport? = nil) {
+        self.updater = updater
+        self.diagnostics = diagnostics
+    }
+
+    var isBusy: Bool {
+        switch state {
+        case .checking, .installing: return true
+        default: return false
+        }
+    }
+
+    var failureMessage: String? {
+        if case let .failed(message) = state { return message }
+        return nil
+    }
+
+    /// Returns false when refused (Live active or already busy); a refusal
+    /// makes no feed call. Frozen manual checks still proceed.
+    @discardableResult
+    func checkForUpdates(manual: Bool, isLiveActive: Bool) async -> Bool {
+        guard !isLiveActive, !isBusy else { return false }
+        state = .checking
+        switch await updater.checkForUpdates(manual: manual) {
+        case .frozen:
+            state = .frozen
+        case let .upToDate(_, latest):
+            state = .upToDate(latest: latest)
+        case let .updateAvailable(feed):
+            state = .updateAvailable(feed)
+        case let .failed(message):
+            state = .failed(message)
+        }
+        return true
+    }
+
+    /// Installs the feed currently presented as available.
+    @discardableResult
+    func installAvailableUpdate() async -> Bool {
+        guard case let .updateAvailable(feed) = state else { return false }
+        state = .installing
+        do {
+            try await updater.installUpdate(feed)
+            state = .installed(version: feed.version)
+            return true
+        } catch {
+            state = .failed(String(describing: error))
+            return false
+        }
+    }
+
+    @discardableResult
+    func rollback() -> Bool {
+        do {
+            try updater.rollback()
+            state = .idle
+            return true
+        } catch {
+            state = .failed(String(describing: error))
+            return false
+        }
+    }
+
+    func exportDiagnostics() throws -> URL {
+        guard let diagnostics else {
+            throw AppUpdaterError.feedRequestFailed("diagnostics export is unavailable")
+        }
+        return try diagnostics.makeRedactedLog()
+    }
+
+    func dismiss() {
+        state = .idle
     }
 }
