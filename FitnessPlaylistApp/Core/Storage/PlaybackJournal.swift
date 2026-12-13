@@ -3,10 +3,22 @@ import GRDB
 
 final class PlaybackJournal {
     private let store: LibraryStore
+    /// Debug-only trap on save/load/clear failure. Tests that exercise the
+    /// failure path disable it; production keeps the loud assertion.
+    private let assertOnError: Bool
     private(set) var lastError: Error?
 
-    init(store: LibraryStore) {
+    init(store: LibraryStore, assertOnError: Bool = true) {
         self.store = store
+        self.assertOnError = assertOnError
+    }
+
+    /// Returns and clears the last error so a caller can react once per failure
+    /// without the sticky `lastError` flag masking later outcomes.
+    @discardableResult
+    func takeLastError() -> Error? {
+        defer { lastError = nil }
+        return lastError
     }
 
     func save(_ snapshot: PlaybackSnapshot) {
@@ -35,7 +47,7 @@ final class PlaybackJournal {
             }
         } catch {
             lastError = error
-            assertionFailure("Playback journal save failed: \(error)")
+            if assertOnError { assertionFailure("Playback journal save failed: \(error)") }
         }
     }
 
@@ -68,7 +80,7 @@ final class PlaybackJournal {
             }
         } catch {
             lastError = error
-            assertionFailure("Playback journal load failed: \(error)")
+            if assertOnError { assertionFailure("Playback journal load failed: \(error)") }
             return nil
         }
     }
@@ -80,7 +92,7 @@ final class PlaybackJournal {
             }
         } catch {
             lastError = error
-            assertionFailure("Playback journal clear failed: \(error)")
+            if assertOnError { assertionFailure("Playback journal clear failed: \(error)") }
         }
     }
 }

@@ -1,0 +1,342 @@
+import Foundation
+
+/// What the Live surface should render. There is deliberately no `.stopped`
+/// case: before a session (and after any interruption) the app is held paused
+/// with a named reason, so the only path back to audio is `resumeFromHold()`.
+enum RecoveryState: Equatable {
+    case playing
+    case heldPaused(reason: String, snapshot: PlaybackSnapshot)
+}
+
+/// Injectable cadence for journaling. Production uses a main-queue dispatch
+/// timer; tests drive a fake clock so no wall-clock sleeps are needed.
+protocol RecoveryClock: AnyObject {
+    var now: Date { get }
+    func startTicking(every interval: TimeInterval, _ tick: @escaping () -> Void)
+    func stopTicking()
+}
+
+final class DispatchRecoveryClock: RecoveryClock {
+    private var timer: DispatchSourceTimer?
+
+    var now: Date { Date() }
+
+    func startTicking(every interval: TimeInterval, _ tick: @escaping () -> Void) {
+        stopTicking()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(
+            deadline: .now() + interval,
+            repeating: interval,
+            leeway: .milliseconds(20)
+        )
+        timer.setEventHandler { tick() }
+        timer.resume()
+        self.timer = timer
+    }
+
+    func stopTicking() {
+        timer?.cancel()
+        timer = nil
+    }
+}
+
+/// The interruption contract's state machine ("the acceptance heart").
+///
+/// Owns the only writes to `PlaybackJournal`. While `.playing` it journals
+/// `(itemIndex, positionSeconds, inCrossfade)` every 250 ms, which bounds
+/// position loss to 250 ms on a crash. Any `Interruption` pauses the engine,
+/// journals the hold point synchronously, and publishes `.heldPaused` with a
+/// plain-language reason. It never calls `play()` from `handle` or a restore
+/// path; `resumeFromHold()` is the single explicit-play door.
+///
+/// Crossfade derivation (from the engine's item-local position semantics):
+/// `currentItemIndex` names the item currently producing audio, and
+/// `currentPositionSeconds` is local to that item (`0` at its cut start, or at
+/// the seek point). During an overlapped transition the incoming item is
+/// current for the overlap's length, which equals the *outgoing* item's
+/// `transitionOutSeconds`. So a snapshot is mid-crossfade when the current item
+/// has a predecessor with `transitionOutSeconds > 0` and the local position is
+/// still inside that overlap. The restore point is then the outgoing item at
+/// `outgoing.durationSeconds - outgoing.transitionOutSeconds` (its
+/// crossfade-start position), or item 0 at 0 when the very first join is
+/// still in flight.
+final class RecoveryController {
+    private static let journalInterval: TimeInterval = 0.25
+
+    private(set) var state: RecoveryState = .heldPaused(
+        reason: "Nothing is playing.",
+        snapshot: PlaybackSnapshot(
+            playlistID: UUID(),
+            itemIndex: 0,
+            positionSeconds: 0,
+            inCrossfade: false,
+            savedAt: .distantPast
+        )
+    )
+
+    private let engine: PlaybackControlling
+    private let journal: PlaybackJournal
+    private let clock: RecoveryClock
+    private let trackName: (UUID) -> String?
+
+    private var playlistID = UUID()
+    private var program: [ResolvedItem] = []
+    /// Bumped by every `handle`. Callers that drive the engine check it so a
+    /// synchronously-reported interruption (e.g. `startAt` hitting a missing
+    /// file) cannot be overwritten by the caller's next state assignment.
+    private var interruptionGeneration = 0
+
+    init(
+        engine: PlaybackControlling,
+        journal: PlaybackJournal,
+        clock: RecoveryClock = DispatchRecoveryClock(),
+        trackName: @escaping (UUID) -> String? = { _ in nil }
+    ) {
+        self.engine = engine
+        self.journal = journal
+        self.clock = clock
+        self.trackName = trackName
+        engine.onInterruption = { [weak self] interruption in
+            self?.handle(interruption)
+        }
+    }
+
+    // MARK: - Transport
+
+    /// Starts a Live session and immediately begins journaling.
+    func beginLive(
+        playlistID: UUID,
+        program: [ResolvedItem],
+        startAt itemIndex: Int = 0
+    ) {
+        stopTicking()
+        self.playlistID = playlistID
+        self.program = program
+        let generation = interruptionGeneration
+        engine.load(program: program, startAt: itemIndex)
+        guard interruptionGeneration == generation else { return }
+        state = .playing
+        engine.play()
+        // `play()` can report an interruption synchronously (e.g. no output).
+        // If `handle` already held the session, do not overwrite it.
+        guard interruptionGeneration == generation else { return }
+        guard case .playing = state else { return }
+
+        let snapshot = liveSnapshot()
+        if let error = persist(snapshot) {
+            engine.pause()
+            state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
+            return
+        }
+        startTicking()
+    }
+
+    /// Explicit user pause. Journals synchronously before publishing the hold.
+    func pause() {
+        guard case .playing = state else { return }
+        let snapshot = liveSnapshot()
+        engine.pause()
+        stopTicking()
+        if let error = persist(snapshot) {
+            state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
+        } else {
+            state = .heldPaused(
+                reason: "Paused at \(formatted(snapshot.positionSeconds)). Press play to resume.",
+                snapshot: snapshot
+            )
+        }
+    }
+
+    /// The only path from `.heldPaused` back to audio. It is an explicit play
+    /// press; a no-op when already playing.
+    func resumeFromHold() {
+        guard case let .heldPaused(_, snapshot) = state else { return }
+        let point = restorePoint(for: snapshot)
+        let generation = interruptionGeneration
+        state = .playing
+        engine.startAt(itemIndex: point.index, positionSeconds: point.position)
+        guard interruptionGeneration == generation else { return }
+        guard case .playing = state else { return }
+        engine.play()
+        guard interruptionGeneration == generation else { return }
+        guard case .playing = state else { return }
+
+        let live = liveSnapshot()
+        if let error = persist(live) {
+            engine.pause()
+            state = .heldPaused(reason: journalFailureReason(error), snapshot: live)
+            return
+        }
+        startTicking()
+    }
+
+    // MARK: - Interruptions
+
+    func handle(_ interruption: Interruption) {
+        interruptionGeneration &+= 1
+        let snapshot = liveSnapshot()
+        let base = reason(for: interruption, positionSeconds: snapshot.positionSeconds)
+        engine.pause()
+        stopTicking()
+        if let error = persist(snapshot) {
+            state = .heldPaused(
+                reason: "\(base) The position could not be saved to the journal: \(error.localizedDescription).",
+                snapshot: snapshot
+            )
+        } else {
+            state = .heldPaused(reason: base, snapshot: snapshot)
+        }
+    }
+
+    // MARK: - Relaunch
+
+    /// Reads the journaled hold point at launch.
+    ///
+    /// Two distinct outcomes that must not be conflated:
+    /// - `nil` with no journal error means "no saved session" (fresh launch).
+    /// - `nil` with a journal error publishes `.heldPaused` naming the journal
+    ///   failure; it never silently presents an empty session.
+    ///
+    /// Task 10 pairs this with `restore(snapshot:program:)` to rebuild the
+    /// engine paused at the returned hold point.
+    @discardableResult
+    func restoreHeldStateOnLaunch() -> PlaybackSnapshot? {
+        let snapshot = journal.load()
+        if let error = journal.takeLastError() {
+            state = .heldPaused(
+                reason: "Could not read the saved playback position (journal error: \(error.localizedDescription)). Nothing is playing; press play when ready.",
+                snapshot: idleSnapshot()
+            )
+            return nil
+        }
+        guard let snapshot else { return nil }
+
+        playlistID = snapshot.playlistID
+        let point = restorePoint(for: snapshot)
+        state = .heldPaused(
+            reason: "Session was interrupted — paused at \(formatted(point.position)). Press play to resume.",
+            snapshot: snapshot
+        )
+        return snapshot
+    }
+
+    /// Rebuilds the engine paused at the snapshot's hold point. Never plays.
+    func restore(snapshot: PlaybackSnapshot, program: [ResolvedItem]) {
+        stopTicking()
+        self.playlistID = snapshot.playlistID
+        self.program = program
+        let point = restorePoint(for: snapshot)
+        let generation = interruptionGeneration
+        engine.startAt(itemIndex: point.index, positionSeconds: point.position)
+        guard interruptionGeneration == generation else { return }
+        state = .heldPaused(
+            reason: "Paused at \(formatted(point.position)). Press play to resume.",
+            snapshot: snapshot
+        )
+    }
+
+    // MARK: - Journaling
+
+    private func startTicking() {
+        clock.startTicking(every: Self.journalInterval) { [weak self] in
+            self?.tick()
+        }
+    }
+
+    private func stopTicking() {
+        clock.stopTicking()
+    }
+
+    private func tick() {
+        guard case .playing = state else { return }
+        let snapshot = liveSnapshot()
+        if let error = persist(snapshot) {
+            engine.pause()
+            stopTicking()
+            state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
+        }
+    }
+
+    private func persist(_ snapshot: PlaybackSnapshot) -> Error? {
+        journal.save(snapshot)
+        return journal.takeLastError()
+    }
+
+    // MARK: - Snapshot math
+
+    private func liveSnapshot() -> PlaybackSnapshot {
+        let index = engine.currentItemIndex
+        let position = engine.currentPositionSeconds
+        return PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: index,
+            positionSeconds: position,
+            inCrossfade: isMidCrossfade(index: index, position: position),
+            savedAt: clock.now
+        )
+    }
+
+    private func isMidCrossfade(index: Int, position: Double) -> Bool {
+        guard index > 0, index < program.count else { return false }
+        let outgoing = program[index - 1]
+        return outgoing.transitionOutSeconds > 0
+            && position < outgoing.transitionOutSeconds
+    }
+
+    /// Maps a journaled snapshot to the point audio should resume from.
+    private func restorePoint(for snapshot: PlaybackSnapshot) -> (index: Int, position: Double) {
+        guard !program.isEmpty else {
+            return (max(snapshot.itemIndex, 0), max(snapshot.positionSeconds, 0))
+        }
+        if snapshot.inCrossfade {
+            let previousIndex = snapshot.itemIndex - 1
+            guard previousIndex >= 0, previousIndex < program.count else {
+                return (0, 0)
+            }
+            let outgoing = program[previousIndex]
+            let crossfadeStart = max(
+                outgoing.durationSeconds - outgoing.transitionOutSeconds,
+                0
+            )
+            return (previousIndex, crossfadeStart)
+        }
+        let index = min(max(snapshot.itemIndex, 0), program.count - 1)
+        return (index, max(snapshot.positionSeconds, 0))
+    }
+
+    private func idleSnapshot() -> PlaybackSnapshot {
+        PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: 0,
+            positionSeconds: 0,
+            inCrossfade: false,
+            savedAt: clock.now
+        )
+    }
+
+    // MARK: - Plain-language reasons
+
+    private func reason(for interruption: Interruption, positionSeconds: Double) -> String {
+        let at = formatted(positionSeconds)
+        switch interruption {
+        case .deviceChanged:
+            return "Output device changed — paused at \(at). Press play to resume."
+        case .outputUnavailable:
+            return "No audio output available — paused at \(at). Press play to resume."
+        case .engineStopped:
+            return "Audio playback stopped — paused at \(at). Press play to resume."
+        case .fileMissing(let trackID):
+            let name = trackName(trackID) ?? trackID.uuidString
+            return "Track \"\(name)\" is missing — paused at \(at). Restore the file, then press play to resume."
+        }
+    }
+
+    private func journalFailureReason(_ error: Error) -> String {
+        "Playback paused: the position could not be saved to the journal (\(error.localizedDescription)). Fix storage before relying on resume."
+    }
+
+    private func formatted(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
