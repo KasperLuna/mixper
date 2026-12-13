@@ -1,0 +1,439 @@
+import XCTest
+import GRDB
+@testable import FitnessPlaylistApp
+
+/// Build-mode view-model tests (brief's four + undo + diagnostics gate).
+/// Snapshot/visual checks are manual per Task 13. All view models are
+/// `@MainActor`, so the whole case is too.
+@MainActor
+final class BuildUITests: XCTestCase {
+    private let rate = 1_000.0
+
+    // MARK: - Fixtures
+
+    private func makeTrack(
+        durationSeconds: Double,
+        id: UUID = UUID(),
+        title: String = "Track",
+        artist: String = "Artist",
+        album: String? = nil,
+        status: Track.Status = .present,
+        storageMode: StorageMode? = nil
+    ) -> Track {
+        let url = URL(fileURLWithPath: "/tmp/build-fixture-\(id.uuidString).wav")
+        return Track(
+            id: id,
+            contentSHA256: UUID().uuidString,
+            title: title,
+            artist: artist,
+            album: album,
+            year: nil,
+            genre: nil,
+            durationFrames: Int64((durationSeconds * rate).rounded()),
+            sampleRate: rate,
+            channelCount: 2,
+            storageMode: storageMode ?? .reference(url),
+            sourcePath: url,
+            status: status,
+            missingSince: status == .missing ? Date() : nil,
+            importedAt: Date()
+        )
+    }
+
+    private func makeAnalysis(
+        track: Track? = nil,
+        contentSHA256: String? = nil,
+        bpmDetected: Double?,
+        bpmEffective: Double?,
+        state: BPMState,
+        confidence: Confidence = .high,
+        octaveAmbiguous: Bool = false
+    ) -> AudioAnalysis {
+        AudioAnalysis(
+            contentSHA256: contentSHA256 ?? track?.contentSHA256 ?? UUID().uuidString,
+            analyzerVersion: "test",
+            bpmTag: nil,
+            bpmDetected: bpmDetected,
+            bpmEffective: bpmEffective,
+            bpmState: state,
+            octaveAmbiguous: octaveAmbiguous,
+            integratedLUFS: nil,
+            truePeakDBTP: nil,
+            appliedGainDB: nil,
+            peakLimited: false,
+            loudnessShortfallLU: nil
+        )
+    }
+
+    private func makePlaylist(id: UUID = UUID(), notes: String = "") -> Playlist {
+        Playlist(
+            id: id,
+            kind: .class,
+            name: "Class",
+            notes: notes,
+            templateID: nil,
+            version: 1,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+    }
+
+    private func makeItem(
+        playlistID: UUID,
+        position: Int,
+        kind: PlaylistItem.Kind,
+        id: UUID = UUID()
+    ) -> PlaylistItem {
+        PlaylistItem(id: id, playlistID: playlistID, position: position, kind: kind)
+    }
+
+    private func makeCut(
+        id: UUID = UUID(),
+        inFrame: Int64,
+        outFrame: Int64,
+        fadeIn: Double = 2,
+        fadeOut: Double = 2
+    ) -> Cut {
+        Cut(
+            id: id,
+            inFrame: inFrame,
+            outFrame: outFrame,
+            fadeInSeconds: fadeIn,
+            fadeOutSeconds: fadeOut
+        )
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FitnessPlaylistBuild-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    // MARK: - 1. Fixed-BPM band filter (brief)
+
+    func testFixedBPFilterBandAndNoBPMExclusion() {
+        let inBand = makeTrack(title: "In Band")
+        let boundaryOut = makeTrack(title: "Boundary Out")
+        let octave = makeTrack(title: "Octave")
+        let noBPMTrack = makeTrack(title: "No BPM")
+        let unmeasuredTrack = makeTrack(title: "Unmeasured")
+        let searchable = makeTrack(title: "Chase the Sun", artist: "Planet Funk", album: "Non Stop")
+
+        let rows = [
+            LibraryViewModel.Row(
+                track: inBand,
+                analysis: makeAnalysis(
+                    track: inBand,
+                    bpmDetected: 126.5,
+                    bpmEffective: 126.5,
+                    state: .measured(confidence: .high)
+                )
+            ),
+            LibraryViewModel.Row(
+                track: boundaryOut,
+                analysis: makeAnalysis(
+                    track: boundaryOut,
+                    bpmDetected: 130.5,
+                    bpmEffective: 130.5,
+                    state: .measured(confidence: .high)
+                )
+            ),
+            LibraryViewModel.Row(
+                track: octave,
+                analysis: makeAnalysis(
+                    track: octave,
+                    bpmDetected: 64,
+                    bpmEffective: 64,
+                    state: .measured(confidence: .high)
+                )
+            ),
+            LibraryViewModel.Row(
+                track: noBPMTrack,
+                analysis: makeAnalysis(
+                    track: noBPMTrack,
+                    bpmDetected: 120,
+                    bpmEffective: nil,
+                    state: .noBPM
+                )
+            ),
+            LibraryViewModel.Row(track: unmeasuredTrack, analysis: nil),
+            LibraryViewModel.Row(
+                track: searchable,
+                analysis: makeAnalysis(
+                    track: searchable,
+                    bpmDetected: 128,
+                    bpmEffective: 128,
+                    state: .measured(confidence: .high)
+                )
+            )
+        ]
+
+        let vm = LibraryViewModel(rows: rows)
+        vm.targetBPM = 128
+        vm.tolerance = 2
+
+        let band = vm.bandMatchedRows()
+        let bandTitles = Set(band.map(\.track.title))
+        XCTAssertTrue(bandTitles.contains("In Band"))
+        XCTAssertTrue(bandTitles.contains("Octave"))
+        XCTAssertTrue(bandTitles.contains("Chase the Sun"))
+        XCTAssertFalse(bandTitles.contains("Boundary Out"), "130.5 is outside 128 ± 2")
+        XCTAssertFalse(bandTitles.contains("No BPM"))
+        XCTAssertFalse(bandTitles.contains("Unmeasured"))
+
+        // Octave-equivalents are shown with their kind, never as an exact match.
+        let octaveRow = rows.first { $0.track.id == octave.id }!
+        XCTAssertEqual(vm.matchKind(for: octaveRow), BeatGrid.FixedBandMatch.doubled)
+        XCTAssertNotEqual(vm.matchKind(for: octaveRow), BeatGrid.FixedBandMatch.exact)
+
+        // No-BPM and unmeasured are excluded from the band but stay visible in
+        // their own grouping.
+        let noBPMGroup = Set(vm.unmeasuredRows().map(\.track.title))
+        XCTAssertTrue(noBPMGroup.contains("No BPM"))
+        XCTAssertTrue(noBPMGroup.contains("Unmeasured"))
+        XCTAssertFalse(noBPMGroup.contains("In Band"))
+
+        // Search covers title/artist/album.
+        vm.searchText = "planet funk"
+        XCTAssertEqual(vm.bandMatchedRows().map(\.track.title), ["Chase the Sun"])
+        vm.searchText = "non stop"
+        XCTAssertEqual(vm.bandMatchedRows().map(\.track.title), ["Chase the Sun"])
+        vm.searchText = "chase"
+        XCTAssertEqual(vm.bandMatchedRows().map(\.track.title), ["Chase the Sun"])
+    }
+
+    // MARK: - 2. Go Live preflight (brief + diagnostics gate)
+
+    func testGoLivePreflightNamesMissingFiles() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("gone.wav")
+        try Data([0x00, 0x01, 0x02]).write(to: fileURL)
+
+        let track = makeTrack(
+            durationSeconds: 30,
+            title: "Missing Song",
+            storageMode: .reference(fileURL)
+        )
+        let playlist = makePlaylist()
+        let item = makeItem(
+            playlistID: playlist.id,
+            position: 0,
+            kind: .track(trackID: track.id, cutID: nil, transitionOutSeconds: nil)
+        )
+        let vm = PlaylistBuilderViewModel(
+            playlist: playlist,
+            entries: [PlaylistEntry(item: item, track: track)],
+            cuts: [:],
+            analyses: [:]
+        )
+
+        // Unmeasured/unanalyzed tracks must not block Go Live by themselves.
+        XCTAssertTrue(vm.preflight().canGoLive)
+        XCTAssertNotNil(vm.makeLiveProgram())
+
+        try FileManager.default.removeItem(at: fileURL)
+
+        let preflight = vm.preflight()
+        XCTAssertFalse(preflight.canGoLive)
+        XCTAssertTrue(
+            preflight.names.contains { $0.contains("Missing Song") },
+            "blocked state must name the missing file; got \(preflight.names)"
+        )
+        XCTAssertNil(vm.makeLiveProgram(), "Live never starts from a blocked preflight")
+
+        // A track flaged `.missing` blocks even if a file exists at the URL.
+        let missingStatusTrack = makeTrack(
+            durationSeconds: 30,
+            title: "Flagged Missing",
+            status: .missing,
+            storageMode: .reference(fileURL)
+        )
+        let missingItem = makeItem(
+            playlistID: playlist.id,
+            position: 0,
+            kind: .track(trackID: missingStatusTrack.id, cutID: nil, transitionOutSeconds: nil)
+        )
+        let flagged = PlaylistBuilderViewModel(
+            playlist: playlist,
+            entries: [PlaylistEntry(item: missingItem, track: missingStatusTrack)],
+            cuts: [:],
+            analyses: [:]
+        )
+        XCTAssertFalse(flagged.preflight().canGoLive)
+        XCTAssertTrue(flagged.preflight().names.contains { $0.contains("Flagged Missing") })
+    }
+
+    func testGoLivePreflightBlocksOnDiagnostics() {
+        let playlist = makePlaylist()
+        let zeroFrame = makeTrack(durationSeconds: 0, title: "Zero Frames")
+        let zeroItem = makeItem(
+            playlistID: playlist.id,
+            position: 0,
+            kind: .track(trackID: zeroFrame.id, cutID: nil, transitionOutSeconds: nil)
+        )
+        // A track item with no joined track row is diagnosed as `.missingTrack`.
+        let orphanItem = makeItem(
+            playlistID: playlist.id,
+            position: 1,
+            kind: .track(trackID: UUID(), cutID: nil, transitionOutSeconds: nil)
+        )
+        let vm = PlaylistBuilderViewModel(
+            playlist: playlist,
+            entries: [
+                PlaylistEntry(item: zeroItem, track: zeroFrame),
+                PlaylistEntry(item: orphanItem, track: nil)
+            ],
+            cuts: [:],
+            analyses: [:]
+        )
+
+        XCTAssertEqual(vm.diagnostics.count, 2)
+        let preflight = vm.preflight()
+        XCTAssertFalse(preflight.canGoLive)
+        XCTAssertEqual(preflight.blockers.count, 2)
+        XCTAssertNil(vm.makeLiveProgram())
+    }
+
+    // MARK: - 3. Cut edit always forks (brief)
+
+    func testCutEditForksInsteadOfMutatingSharedCut() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+
+        let track = makeTrack(durationSeconds: 10)
+        try repository.insertTrack(track)
+
+        let original = makeCut(inFrame: 100, outFrame: 900, fadeIn: 2, fadeOut: 1.5)
+        try repository.insertCut(original, trackID: track.id)
+
+        let playlistA = makePlaylist()
+        let playlistB = makePlaylist()
+        try repository.insertPlaylist(playlistA)
+        try repository.insertPlaylist(playlistB)
+
+        // Two playlists share the same cut row.
+        try repository.addTrack(
+            playlistID: playlistA.id,
+            trackID: track.id,
+            cutID: original.id,
+            transitionOutSeconds: nil,
+            at: nil
+        )
+        try repository.addTrack(
+            playlistID: playlistB.id,
+            trackID: track.id,
+            cutID: original.id,
+            transitionOutSeconds: nil,
+            at: nil
+        )
+
+        let entriesA = try repository.loadEntries(playlistID: playlistA.id)
+        let itemA = try XCTUnwrap(entriesA.first?.item)
+
+        let vm = CutEditorViewModel(
+            playlistID: playlistA.id,
+            item: itemA,
+            track: track,
+            cut: original,
+            repository: repository
+        )
+        vm.inFrame = 200
+        vm.outFrame = 700
+        vm.fadeInSeconds = 1
+        vm.fadeOutSeconds = 0.5
+
+        let fork = try vm.save()
+        XCTAssertNotEqual(fork.id, original.id)
+        XCTAssertEqual(fork.inFrame, 200)
+        XCTAssertEqual(fork.outFrame, 700)
+
+        // Playlist A's item is repointed to the fork.
+        let reloadedA = try repository.loadEntries(playlistID: playlistA.id)
+        guard case let .track(_, cutID, _) = reloadedA[0].item.kind else {
+            return XCTFail("expected track item")
+        }
+        XCTAssertEqual(cutID, fork.id)
+
+        // Playlist B still points at the untouched original cut.
+        let reloadedB = try repository.loadEntries(playlistID: playlistB.id)
+        guard case let .track(_, otherCutID, _) = reloadedB[0].item.kind else {
+            return XCTFail("expected track item")
+        }
+        XCTAssertEqual(otherCutID, original.id)
+
+        let originalReloaded = try XCTUnwrap(try repository.loadCut(id: original.id))
+        XCTAssertEqual(originalReloaded.inFrame, 100)
+        XCTAssertEqual(originalReloaded.outFrame, 900)
+        XCTAssertEqual(originalReloaded.fadeInSeconds, 2)
+        XCTAssertEqual(originalReloaded.fadeOutSeconds, 1.5)
+        XCTAssertNotEqual(originalReloaded.outFrame, fork.outFrame)
+    }
+
+    // MARK: - 4. Target-duration overrun (brief)
+
+    func testTargetDurationOverrunFlagged() {
+        let playlist = makePlaylist()
+        let firstSegment = makeItem(
+            playlistID: playlist.id,
+            position: 0,
+            kind: .segment(id: UUID(), name: "Warmup", durationSeconds: 60, childIDs: [])
+        )
+        let secondSegment = makeItem(
+            playlistID: playlist.id,
+            position: 1,
+            kind: .segment(id: UUID(), name: "Block", durationSeconds: 60, childIDs: [])
+        )
+        let vm = PlaylistBuilderViewModel(
+            playlist: playlist,
+            entries: [
+                PlaylistEntry(item: firstSegment, track: nil),
+                PlaylistEntry(item: secondSegment, track: nil)
+            ],
+            cuts: [:],
+            analyses: [:]
+        )
+        vm.targetDurationSeconds = 90
+
+        // Target duration sums resolved items, including segment silence.
+        XCTAssertEqual(vm.computedDurationSeconds, 120, accuracy: 0.001)
+        XCTAssertTrue(vm.hasOverrun)
+
+        vm.targetDurationSeconds = 120
+        XCTAssertFalse(vm.hasOverrun, "equal to target is not an overrun")
+
+        vm.targetDurationSeconds = nil
+        XCTAssertFalse(vm.hasOverrun)
+    }
+
+    // MARK: - 5. Undo restores the latest playlist mutation
+
+    func testUndoRestoresLatestMutation() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+
+        let track = makeTrack(durationSeconds: 30)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist(notes: "class notes")
+        try repository.insertPlaylist(playlist)
+
+        try repository.addTrack(playlistID: playlist.id, trackID: track.id, at: nil)
+        try repository.addTrack(playlistID: playlist.id, trackID: track.id, at: nil)
+        XCTAssertEqual(try repository.loadItems(playlistID: playlist.id).count, 2)
+
+        XCTAssertTrue(try repository.undo(playlistID: playlist.id))
+        XCTAssertEqual(try repository.loadItems(playlistID: playlist.id).count, 1)
+        // Notes survive undo of an unrelated mutation.
+        XCTAssertEqual(try repository.loadPlaylist(id: playlist.id)?.notes, "class notes")
+
+        XCTAssertTrue(try repository.undo(playlistID: playlist.id))
+        XCTAssertEqual(try repository.loadItems(playlistID: playlist.id).count, 0)
+
+        XCTAssertFalse(try repository.undo(playlistID: playlist.id), "nothing left to undo")
+    }
+}

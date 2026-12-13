@@ -1,0 +1,270 @@
+import Foundation
+import Combine
+
+/// Playlist builder: reorder, segments, target-duration/overrun, notes and the
+/// Go Live preflight gate.
+///
+/// The preflight is the single authority Live uses to start. It blocks on
+/// **any** `ResolveDiagnostic` (named) and on any track that is `.missing` or
+/// whose resolved file is absent. Unmeasured/unanalyzed tracks are allowed
+/// (placeholders); they never block by themselves.
+@MainActor
+final class PlaylistBuilderViewModel: ObservableObject {
+    struct GoLivePreflight: Equatable {
+        enum Blocker: Equatable {
+            case diagnostic(String)
+            case missingFile(trackName: String)
+        }
+
+        var blockers: [Blocker]
+
+        var canGoLive: Bool { blockers.isEmpty }
+
+        var names: [String] {
+            blockers.map { blocker in
+                switch blocker {
+                case let .diagnostic(message): return message
+                case let .missingFile(trackName): return "Missing file: \(trackName)"
+                }
+            }
+        }
+    }
+
+    @Published private(set) var playlist: Playlist
+    @Published private(set) var entries: [PlaylistEntry]
+    @Published private(set) var cuts: [UUID: Cut]
+    @Published private(set) var analyses: [String: AudioAnalysis]
+    @Published var notes: String
+    /// `nil` = no target set; no overrun warning.
+    @Published var targetDurationSeconds: Double? = nil
+
+    private let repository: BuildRepository?
+    private let fileExists: (URL) -> Bool
+
+    init(
+        playlist: Playlist,
+        entries: [PlaylistEntry],
+        cuts: [UUID: Cut],
+        analyses: [String: AudioAnalysis],
+        repository: BuildRepository? = nil,
+        fileExists: @escaping (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+    ) {
+        self.playlist = playlist
+        self.entries = entries
+        self.cuts = cuts
+        self.analyses = analyses
+        self.notes = playlist.notes
+        self.repository = repository
+        self.fileExists = fileExists
+    }
+
+    convenience init(repository: BuildRepository, playlistID: UUID) throws {
+        guard let playlist = try repository.loadPlaylist(id: playlistID) else {
+            throw BuildRepositoryError.playlistNotFound(playlistID)
+        }
+        let entries = try repository.loadEntries(playlistID: playlistID)
+        var cuts: [UUID: Cut] = [:]
+        for id in Self.cutIDs(in: entries) {
+            if let cut = try repository.loadCut(id: id) { cuts[id] = cut }
+        }
+        self.init(
+            playlist: playlist,
+            entries: entries,
+            cuts: cuts,
+            analyses: try repository.loadLatestAnalyses(),
+            repository: repository
+        )
+    }
+
+    // MARK: - Ordering helpers for the view
+
+    /// Items that are not contained by a segment, in playlist order.
+    var topLevelEntries: [PlaylistEntry] {
+        let children = segmentChildIDs
+        return entries
+            .filter { !children.contains($0.item.id) }
+            .sorted { $0.item.position < $1.item.position }
+    }
+
+    /// A segment's children in declared order.
+    func children(of segmentID: UUID) -> [PlaylistEntry] {
+        guard let segment = entries.first(where: { $0.item.id == segmentID }),
+              case let .segment(_, _, _, childIDs) = segment.item.kind else {
+            return []
+        }
+        let byID = Dictionary(entries.map { ($0.item.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return childIDs.compactMap { byID[$0] }
+    }
+
+    private var segmentChildIDs: Set<UUID> {
+        Set(entries.flatMap { entry -> [UUID] in
+            guard case let .segment(_, _, _, ids) = entry.item.kind else { return [] }
+            return ids
+        })
+    }
+
+    // MARK: - Resolution / duration
+
+    var program: [ResolvedItem] {
+        PlaylistScheduler.resolveWithDiagnostics(
+            playlist: playlist,
+            items: entries,
+            cuts: cuts,
+            analyses: analyses
+        ).items
+    }
+
+    var diagnostics: [ResolveDiagnostic] {
+        PlaylistScheduler.resolveWithDiagnostics(
+            playlist: playlist,
+            items: entries,
+            cuts: cuts,
+            analyses: analyses
+        ).diagnostics
+    }
+
+    /// Sum of resolved items, including segment containers and their silence
+    /// remainders (the spec's class clock).
+    var computedDurationSeconds: Double {
+        program.reduce(0) { $0 + $1.durationSeconds }
+    }
+
+    var hasOverrun: Bool {
+        guard let target = targetDurationSeconds, target > 0 else { return false }
+        return computedDurationSeconds > target + 0.000_001
+    }
+
+    // MARK: - Go Live preflight
+
+    func preflight() -> GoLivePreflight {
+        var blockers: [GoLivePreflight.Blocker] = diagnostics.map {
+            .diagnostic($0.message)
+        }
+
+        var trackMap: [UUID: Track] = [:]
+        for entry in entries {
+            if let track = entry.track { trackMap[track.id] = track }
+        }
+
+        var seen = Set<UUID>()
+        for item in program where !item.isSilence {
+            guard let trackID = item.trackID else { continue }
+            guard seen.insert(trackID).inserted else { continue }
+            guard let track = trackMap[trackID] else { continue }
+            let url = item.url
+            let absent = url.map { !fileExists($0) } ?? true
+            if track.status == .missing || absent {
+                let name = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                blockers.append(.missingFile(
+                    trackName: name.isEmpty
+                        ? (url?.lastPathComponent ?? "Untitled track")
+                        : name
+                ))
+            }
+        }
+
+        return GoLivePreflight(blockers: blockers)
+    }
+
+    /// Live never starts from a blocked preflight; the caller receives `nil`.
+    func makeLiveProgram() -> [ResolvedItem]? {
+        preflight().canGoLive ? program : nil
+    }
+
+    // MARK: - Mutations (persist + append undo event via the repository)
+
+    func addTrack(_ track: Track, at index: Int? = nil) throws {
+        guard let repository else { return }
+        try repository.addTrack(
+            playlistID: playlist.id,
+            trackID: track.id,
+            at: index
+        )
+        try refresh()
+    }
+
+    func addSegment(name: String, durationSeconds: Double, at index: Int? = nil) throws {
+        guard let repository else { return }
+        try repository.addSegment(
+            playlistID: playlist.id,
+            name: name,
+            durationSeconds: durationSeconds,
+            at: index
+        )
+        try refresh()
+    }
+
+    func resizeSegment(id: UUID, durationSeconds: Double) throws {
+        guard let repository else { return }
+        try repository.resizeSegment(
+            playlistID: playlist.id,
+            segmentID: id,
+            durationSeconds: durationSeconds
+        )
+        try refresh()
+    }
+
+    func removeItem(id: UUID) throws {
+        guard let repository else { return }
+        try repository.removeItem(playlistID: playlist.id, itemID: id)
+        try refresh()
+    }
+
+    func moveItem(id: UUID, to index: Int) throws {
+        guard let repository else { return }
+        try repository.moveItem(playlistID: playlist.id, itemID: id, to: index)
+        try refresh()
+    }
+
+    func updateNotes(_ newNotes: String) throws {
+        notes = newNotes
+        guard let repository else { return }
+        try repository.updateNotes(playlistID: playlist.id, notes: newNotes)
+        try refresh()
+    }
+
+    @discardableResult
+    func undo() throws -> Bool {
+        guard let repository else { return false }
+        let didUndo = try repository.undo(playlistID: playlist.id)
+        if didUndo { try refresh() }
+        return didUndo
+    }
+
+    func refresh() throws {
+        guard let repository else { return }
+        playlist = try repository.loadPlaylist(id: playlist.id) ?? playlist
+        entries = try repository.loadEntries(playlistID: playlist.id)
+        var reloadedCuts: [UUID: Cut] = [:]
+        for id in Self.cutIDs(in: entries) {
+            if let cut = try repository.loadCut(id: id) { reloadedCuts[id] = cut }
+        }
+        cuts = reloadedCuts
+        analyses = try repository.loadLatestAnalyses()
+        notes = playlist.notes
+    }
+
+    // MARK: - Analysis callbacks (hop to main before publishing)
+
+    nonisolated func handleAnalysisProgress(trackID: UUID, analysis: AudioAnalysis?) {
+        Task { @MainActor in
+            self.applyAnalysis(trackID: trackID, analysis: analysis)
+        }
+    }
+
+    func applyAnalysis(trackID: UUID, analysis: AudioAnalysis?) {
+        guard let analysis,
+              let hash = entries.compactMap(\.track).first(where: { $0.id == trackID })?.contentSHA256
+        else { return }
+        analyses[hash] = analysis
+    }
+
+    // MARK: - Helpers
+
+    private static func cutIDs(in entries: [PlaylistEntry]) -> Set<UUID> {
+        Set(entries.compactMap { entry -> UUID? in
+            if case let .track(_, cutID, _) = entry.item.kind { return cutID }
+            return nil
+        })
+    }
+}
