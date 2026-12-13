@@ -89,13 +89,13 @@ enum PlaybackEngineError: Error, Equatable {
 /// Transitions apply track-to-track only: joins into or out of silence, across
 /// a segment boundary, or after the last item are butt joins.
 ///
-/// Real-time mode renders each join on a serial background queue; scheduling
-/// stops at a join until its buffer is ready, so `load()` never decodes the
-/// whole program on the caller thread. A buffer that lands after the playhead
-/// reaches the join can only cause a brief gap, never reordering; a render
-/// failure degrades to a butt join and the incoming item still reports a
-/// genuinely missing file. Manual-render (test) mode renders synchronously so
-/// the offline harness stays deterministic.
+/// Real-time mode renders each join on a serial background queue, but always
+/// enqueues the outgoing body **first**: only the next item is deferred until
+/// the join lands, so item 0 and an explicit play press are never left silent.
+/// A buffer that arrives after the playhead reaches the join can only cause a
+/// brief gap, never reordering; a render failure degrades to a butt join and
+/// the incoming item still reports a genuinely missing file. Manual-render
+/// (test) mode renders synchronously so the offline harness stays deterministic.
 final class PlaybackEngine: PlaybackControlling {
     var onInterruption: ((Interruption) -> Void)?
 
@@ -149,12 +149,25 @@ final class PlaybackEngine: PlaybackControlling {
     private var preparedOverlapIndex: Int?
     private var preparedOverlapBuffer: AVAudioPCMBuffer?
     private var overlapRenderIndex: Int?
+    /// Body already enqueued for this item; its outgoing join is still being
+    /// rendered (or waiting on a chunked body to finish) before item+1 may be
+    /// scheduled.
+    private var pendingJoinIndex: Int?
     // A prepared buffer held until a chunked outgoing body is fully scheduled,
-    // so its join can never be appended after a later item.
+    // so its join can never be appended after a later item (manual path).
     private var deferredOverlap: (buffer: AVAudioPCMBuffer, seconds: Double, incomingIndex: Int)?
+
+    // Test seams for exercising the asynchronous join path under manual
+    // rendering: force it on, optionally gate the background decode and observe
+    // its main-thread completion. Production leaves all three untouched.
+    var forceAsyncOverlapRendering = false
+    var overlapRenderGate: (() -> Void)?
+    var overlapRenderCompletionHook: (() -> Void)?
+
     private var awaitingItemCompletion = false
     private var scheduleGeneration: UInt64 = 0
     private var scheduleAborted = false
+    private var wantsPlay = false
 
     private var masterGainDB: Double = 0
     private var duckHeld = false
@@ -196,6 +209,7 @@ final class PlaybackEngine: PlaybackControlling {
     func load(program: [ResolvedItem], startAt index: Int) {
         stopGainTimer()
         endActivity()
+        wantsPlay = false
         programItems = program
         guard !program.isEmpty else {
             player.stop()
@@ -215,15 +229,25 @@ final class PlaybackEngine: PlaybackControlling {
 
     func play() {
         guard !programItems.isEmpty else { return }
+        // Explicit play press only. If the outgoing body is already queued this
+        // starts immediately; if the program is still waiting on the first join
+        // render, the intent is honoured when buffers land (never autoplay:
+        // interruption/restore/launch paths do not set this).
+        wantsPlay = true
         if needsReschedule {
             // The engine stops and loses scheduled audio on a configuration
             // change; rebuild the queue from the captured hold point only when
             // the caller explicitly presses play.
             schedule(from: interruptedIndex, offsetSeconds: interruptedPosition)
         }
-        guard !timeline.isEmpty else { return }
+        startPlaybackIfWanted()
+    }
+
+    private func startPlaybackIfWanted() {
+        guard wantsPlay, !timeline.isEmpty, !programItems.isEmpty, !player.isPlaying else { return }
 
         if !manualRendering, engine.outputNode.outputFormat(forBus: 0).sampleRate == 0 {
+            wantsPlay = false
             onInterruption?(.outputUnavailable)
             return
         }
@@ -232,6 +256,7 @@ final class PlaybackEngine: PlaybackControlling {
             do {
                 try engine.start()
             } catch {
+                wantsPlay = false
                 onInterruption?(.engineStopped)
                 return
             }
@@ -244,6 +269,7 @@ final class PlaybackEngine: PlaybackControlling {
     }
 
     func pause() {
+        wantsPlay = false
         lastObservedPlayerSeconds = playbackSeconds()
         player.pause()
         stopGainTimer()
@@ -311,6 +337,7 @@ final class PlaybackEngine: PlaybackControlling {
     /// the file's sample rate.
     func startAt(itemIndex: Int, positionSeconds: Double) {
         guard !programItems.isEmpty else { return }
+        wantsPlay = false
         player.pause()
         stopGainTimer()
         endActivity()
@@ -404,35 +431,59 @@ final class PlaybackEngine: PlaybackControlling {
         preparedOverlapIndex = nil
         preparedOverlapBuffer = nil
         overlapRenderIndex = nil
+        pendingJoinIndex = nil
         deferredOverlap = nil
     }
 
     private func scheduleNextItem() {
+        // An explicit play press may have arrived while the first join was still
+        // rendering; start as soon as anything is queued.
+        defer { startPlaybackIfWanted() }
         while pendingIndex < programItems.count, !scheduleAborted {
             let index = pendingIndex
             let requestedOverlap = outgoingOverlapSeconds(at: index)
+
+            if requestedOverlap > 0,
+               !manualRendering || forceAsyncOverlapRendering,
+               preparedOverlapIndex != index {
+                // Enqueue the outgoing body FIRST so item 0 always puts audio on
+                // the queue; only item+1 is deferred until the join lands. The
+                // body omits the tail the join will supply.
+                let seekSeconds = pendingSeekSeconds
+                let incomingOverlapSeconds = pendingIncomingOverlapSeconds
+                pendingSeekSeconds = 0
+                pendingIncomingOverlapSeconds = 0
+                pendingIndex += 1
+                pendingJoinIndex = index
+                if enqueueItem(
+                    at: index,
+                    seekSeconds: seekSeconds,
+                    incomingOverlapSeconds: incomingOverlapSeconds,
+                    overlapBuffer: nil,
+                    outgoingOverlapSeconds: requestedOverlap
+                ) == .deferred {
+                    awaitingItemCompletion = true
+                }
+                if !scheduleAborted, overlapRenderIndex != index {
+                    startOverlapRender(at: index, seconds: requestedOverlap)
+                }
+                advancePendingJoinIfReady()
+                return
+            }
+
             var overlapBuffer: AVAudioPCMBuffer?
             if requestedOverlap > 0 {
-                if manualRendering {
+                if preparedOverlapIndex == index {
+                    overlapBuffer = preparedOverlapBuffer
+                    preparedOverlapIndex = nil
+                    preparedOverlapBuffer = nil
+                } else if manualRendering {
                     // Deterministic harness path: no async join is ever pending.
                     overlapBuffer = renderOverlapBuffer(
                         outgoing: programItems[index],
                         incoming: programItems[index + 1],
                         seconds: requestedOverlap
                     )
-                } else if preparedOverlapIndex == index {
-                    overlapBuffer = preparedOverlapBuffer
-                    preparedOverlapIndex = nil
-                    preparedOverlapBuffer = nil
-                } else if overlapRenderIndex == index {
-                    // A join render is in flight; the chain resumes on main when
-                    // it lands. Queueing stops with the preceding body already
-                    // scheduled, so a late buffer can only cause a brief gap,
-                    // never reordering (documented bounded risk).
-                    return
-                } else {
-                    startOverlapRender(at: index, seconds: requestedOverlap)
-                    return
                 }
             }
             let appliedOutgoingOverlap = overlapBuffer == nil ? 0 : requestedOverlap
@@ -454,6 +505,30 @@ final class PlaybackEngine: PlaybackControlling {
         }
     }
 
+    /// Schedules item N's join and resumes the chain once BOTH its body is fully
+    /// enqueued and its join render has completed. A failed render becomes a
+    /// butt join (the omitted tail is appended without a ramp) and the incoming
+    /// item still reports a genuinely missing file through its own enqueue.
+    private func advancePendingJoinIfReady() {
+        guard !scheduleAborted,
+              let joinIndex = pendingJoinIndex,
+              !awaitingItemCompletion,
+              preparedOverlapIndex == joinIndex else { return }
+        let requested = outgoingOverlapSeconds(at: joinIndex)
+        let buffer = preparedOverlapBuffer
+        preparedOverlapIndex = nil
+        preparedOverlapBuffer = nil
+        pendingJoinIndex = nil
+        if let buffer {
+            let actual = scheduleOverlapBuffer(buffer, seconds: requested, incomingIndex: joinIndex + 1)
+            pendingIncomingOverlapSeconds = actual
+        } else {
+            scheduleButtJoinTailFallback(at: joinIndex, seconds: requested)
+            pendingIncomingOverlapSeconds = 0
+        }
+        scheduleNextItem()
+    }
+
     /// Renders one join off the scheduling path. The two resolved items are
     /// snapshotted on main first, so the background pass never reads mutable
     /// engine state; a stale result is discarded by the generation guard.
@@ -464,15 +539,69 @@ final class PlaybackEngine: PlaybackControlling {
         let generation = scheduleGeneration
         overlapRenderIndex = index
         overlapRenderQueue.async { [weak self] in
+            self?.overlapRenderGate?()
             let buffer = self?.renderOverlapBuffer(outgoing: outgoing, incoming: incoming, seconds: seconds)
             DispatchQueue.main.async {
                 guard let self, self.scheduleGeneration == generation else { return }
                 self.overlapRenderIndex = nil
                 self.preparedOverlapIndex = index
                 self.preparedOverlapBuffer = buffer
-                self.scheduleNextItem()
+                self.overlapRenderCompletionHook?()
+                self.advancePendingJoinIfReady()
             }
         }
+    }
+
+    /// Butt-join fallback when a join render fails: append the outgoing tail
+    /// that the body omitted (no ramp), preserving program order and gain.
+    private func scheduleButtJoinTailFallback(at index: Int, seconds: Double) {
+        guard index < programItems.count, seconds > 0 else { return }
+        let item = programItems[index]
+        guard !item.isSilence,
+              let url = item.url,
+              let file = try? AVAudioFile(forReading: url) else { return }
+        let rate = file.processingFormat.sampleRate
+        guard rate > 0 else { return }
+        let tailFrames = Int64((seconds * rate).rounded())
+        let tailEnd = min(item.outFrame, file.length)
+        let tailStart = max(tailEnd - tailFrames, item.inFrame)
+        guard tailStart < tailEnd else { return }
+        let graphFrames = Int((seconds * graphFormat.sampleRate).rounded())
+        guard graphFrames > 0,
+              let buffer = readGraphBuffer(
+                file: file,
+                startFrame: tailStart,
+                frameCount: Int64(tailFrames),
+                graphFrames: graphFrames
+              ),
+              let channels = buffer.floatChannelData else { return }
+
+        let bakesGain = item.gainDB > 0
+        if bakesGain {
+            let gain = Float(pow(10, item.gainDB / 20))
+            let frames = Int(buffer.frameLength)
+            for channel in 0..<Int(graphFormat.channelCount) {
+                for frame in 0..<frames {
+                    channels[channel][frame] *= gain
+                }
+            }
+        }
+        scheduledOverlapBuffers.append(buffer)
+        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        let duration = Double(buffer.frameLength) / graphFormat.sampleRate
+        let start = timeline.last.map { $0.startSeconds + $0.durationSeconds } ?? 0
+        timeline.append(TimelineEntry(
+            index: index,
+            startSeconds: start,
+            seekSeconds: max(item.durationSeconds - seconds, 0),
+            durationSeconds: duration,
+            gainDB: item.gainDB,
+            bakedGain: bakesGain,
+            fadeInSeconds: 0,
+            fadeOutSeconds: item.fadeOutSeconds,
+            fadeOutEndGain: 0,
+            appliesFades: true
+        ))
     }
 
     private func enqueueItem(
@@ -483,7 +612,7 @@ final class PlaybackEngine: PlaybackControlling {
         outgoingOverlapSeconds: Double
     ) -> EnqueueOutcome {
         let item = programItems[index]
-        let appliedOutgoingOverlap = overlapBuffer == nil ? 0 : outgoingOverlapSeconds
+        let appliedOutgoingOverlap = outgoingOverlapSeconds
 
         if item.isSilence {
             let seek = min(max(seekSeconds, 0), item.durationSeconds)
@@ -602,6 +731,10 @@ final class PlaybackEngine: PlaybackControlling {
                               self.scheduleGeneration == generation,
                               self.awaitingItemCompletion else { return }
                         self.awaitingItemCompletion = false
+                        if self.pendingJoinIndex != nil {
+                            self.advancePendingJoinIfReady()
+                            return
+                        }
                         if let deferred = self.deferredOverlap {
                             self.deferredOverlap = nil
                             let actual = self.scheduleOverlapBuffer(
@@ -923,6 +1056,7 @@ final class PlaybackEngine: PlaybackControlling {
 
     private func handleMissing(trackID: UUID?) {
         scheduleAborted = true
+        wantsPlay = false
         scheduleGeneration &+= 1
         awaitingItemCompletion = false
         resetOverlapPreparation()
@@ -1073,6 +1207,7 @@ final class PlaybackEngine: PlaybackControlling {
     private func handleInterruption(_ interruption: Interruption) {
         interruptedIndex = currentItemIndex
         interruptedPosition = currentPositionSeconds
+        wantsPlay = false
         cancelScheduling()
         player.pause()
         if engine.isRunning { engine.pause() }

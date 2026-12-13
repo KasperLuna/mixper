@@ -445,4 +445,32 @@ final class SchedulerTests: XCTestCase {
         XCTAssertEqual(silence?.durationSeconds ?? 0, 10, accuracy: 0.001)
         XCTAssertEqual(silence?.segmentID, segmentID)
     }
+
+    func testInvalidSegmentDurationIsDiagnosedAndContributesNothing() {
+        let playlist = makePlaylist()
+        let track = makeTrack(durationSeconds: 10)
+        let child = makeItem(
+            playlistID: playlist.id,
+            position: 1,
+            kind: .track(trackID: track.id, cutID: nil, transitionOutSeconds: nil)
+        )
+        let segmentID = UUID()
+        let segment = makeItem(
+            playlistID: playlist.id,
+            position: 0,
+            kind: .segment(id: segmentID, name: "Zero", durationSeconds: 0, childIDs: [child.id])
+        )
+
+        let result = PlaylistScheduler.resolveWithDiagnostics(
+            playlist: playlist,
+            items: [entry(segment, nil), entry(child, track)],
+            cuts: [:],
+            analyses: [:]
+        )
+
+        XCTAssertTrue(result.items.isEmpty)
+        XCTAssertEqual(result.diagnostics.count, 1)
+        XCTAssertEqual(result.diagnostics.first?.kind, .invalidSegmentDuration(segmentID: segmentID))
+        XCTAssertFalse(result.diagnostics.first?.message.isEmpty ?? true)
+    }
 }

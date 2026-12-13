@@ -650,4 +650,62 @@ final class PlaybackEngineTests: XCTestCase {
         // Segment children butt-join: the declared 1 s transition is ignored.
         XCTAssertEqual(engine.programDurationSeconds, 4, accuracy: 0.001)
     }
+
+    /// Regression for the round-2 critical: an asynchronous first-join render
+    /// must not leave the queue empty. The outgoing body is enqueued before the
+    /// join is deferred, and an explicit `play()` press is honoured as soon as
+    /// anything is queued (intent is set, not autoplay).
+    func testAsyncJoinRenderStartsFromFirstBodyAndPreservesOrder() throws {
+        let directory = try makeFixtureDirectory()
+        let outgoing = try toneWAV(
+            in: directory,
+            name: "async-outgoing.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            durationSeconds: 5,
+            amplitude: 0.5,
+            frequency: 440
+        )
+        let incoming = try toneWAV(
+            in: directory,
+            name: "async-incoming.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            durationSeconds: 5,
+            amplitude: 0.25,
+            frequency: 880
+        )
+
+        let engine = try makeEngine()
+        engine.forceAsyncOverlapRendering = true
+        let gate = DispatchSemaphore(value: 0)
+        engine.overlapRenderGate = { gate.wait() }
+        let rendered = expectation(description: "background join rendered")
+        engine.overlapRenderCompletionHook = { rendered.fulfill() }
+
+        engine.load(
+            program: [
+                item(url: outgoing, durationSeconds: 5, inFrame: 0, outFrame: 240_000, transitionOutSeconds: 4),
+                item(url: incoming, durationSeconds: 5, inFrame: 0, outFrame: 240_000)
+            ],
+            startAt: 0
+        )
+        engine.play()
+
+        // The 1 s outgoing body is queued immediately; audio must start even
+        // though the join render is still gated.
+        let head = try render(engine, frames: 24_000)
+        XCTAssertGreaterThan(rms(head, range: 0..<24_000), 0.3, "first body did not start")
+        XCTAssertEqual(engine.currentItemIndex, 0)
+
+        gate.signal()
+        wait(for: [rendered], timeout: 2)
+
+        // 5 + 5 − 4 = 6 s program. Finish rendering and verify the join landed
+        // in order (incoming tone inside the overlap) and the sequence is intact.
+        let rest = try render(engine, frames: 264_000)
+        XCTAssertGreaterThan(rms(rest, range: 72_000..<168_000), 0.05)
+        XCTAssertEqual(engine.currentItemIndex, 1)
+        XCTAssertEqual(engine.programDurationSeconds, 6, accuracy: 0.001)
+    }
 }

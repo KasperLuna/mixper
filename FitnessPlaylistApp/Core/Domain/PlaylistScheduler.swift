@@ -28,6 +28,8 @@ struct ResolveDiagnostic: Equatable {
         case duplicateChildID(segmentID: UUID, childID: UUID)
         /// A segment child is itself a segment; nesting is rejected.
         case nestedSegment(itemID: UUID)
+        /// A segment declares no positive duration, so it contributes no items.
+        case invalidSegmentDuration(segmentID: UUID)
     }
 
     let kind: Kind
@@ -158,7 +160,13 @@ enum PlaylistScheduler {
         analyses: [String: AudioAnalysis],
         diagnostics: inout [ResolveDiagnostic]
     ) -> [ResolvedItem] {
-        guard durationSeconds > 0 else { return [] }
+        guard durationSeconds > 0 else {
+            diagnostics.append(ResolveDiagnostic(
+                kind: .invalidSegmentDuration(segmentID: id),
+                message: "segment \(id) has no positive duration (\(durationSeconds) s); contributing no items"
+            ))
+            return []
+        }
         var result: [ResolvedItem] = []
         var filled = 0.0
         var seenChildren = Set<UUID>()
