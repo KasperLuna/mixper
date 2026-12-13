@@ -124,6 +124,7 @@ final class BPMTests: XCTestCase {
             bpmDetected: detected,
             bpmEffective: effective ?? detected,
             bpmState: state,
+            bpmLocked: false,
             octaveAmbiguous: false,
             integratedLUFS: nil,
             truePeakDBTP: nil,

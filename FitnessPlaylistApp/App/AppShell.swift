@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Combine
+import UniformTypeIdentifiers
 
 /// Composition root for the single-window app.
 ///
@@ -20,14 +21,20 @@ final class AppShell: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var live: LiveViewModel?
     @Published private(set) var updatesFrozen: Bool
+    /// Last import result; failure lines are surfaced as a non-blocking banner.
+    @Published private(set) var lastImportSummary: ImportSummary?
+    /// Non-fatal launch problem (e.g. reconciliation failure), shown as a banner.
+    @Published private(set) var launchErrorMessage: String?
 
     private(set) var library: LibraryViewModel?
     private(set) var builder: PlaylistBuilderViewModel?
 
     private let updater: AppUpdater
     let updateFlow: UpdateFlowController
+    private let recentErrorKinds = RecentErrorKinds()
     private var updateFlowCancellable: AnyCancellable?
     private var analysisQueue: AnalysisQueue?
+    private var importer: Importer?
     private var engine: PlaybackEngine?
     private var recovery: RecoveryController?
     private var journal: PlaybackJournal?
@@ -128,6 +135,44 @@ final class AppShell: ObservableObject {
         alert.runModal()
     }
 
+    // MARK: - Import
+
+    /// Menu entry point: pick audio files, then import on the shared queue.
+    func importAudioFiles(mode: StorageModeChoice) {
+        let panel = NSOpenPanel()
+        panel.title = mode == .reference ? "Import Audio Files (Reference)" : "Import Audio Files"
+        panel.prompt = "Import"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.audio]
+        guard panel.runModal() == .OK else { return }
+        let urls = panel.urls
+        Task { await importFiles(urls, mode: mode) }
+    }
+
+    /// Testable import path used by the menu command.
+    @discardableResult
+    func importFiles(_ urls: [URL], mode: StorageModeChoice) async -> ImportSummary {
+        guard let library, let importer else { return ImportSummary() }
+        let summary = await library.importFiles(
+            urls,
+            mode: mode,
+            importer: importer,
+            analysisQueue: analysisQueue
+        )
+        lastImportSummary = summary
+        return summary
+    }
+
+    func dismissImportSummary() {
+        lastImportSummary = nil
+    }
+
+    func dismissLaunchError() {
+        launchErrorMessage = nil
+    }
+
     // MARK: - Composition
 
     private func setUp() throws {
@@ -135,8 +180,14 @@ final class AppShell: ObservableObject {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
         let store = try LibraryStore(path: root.appendingPathComponent("Library.sqlite"))
-        updateFlow.diagnostics = DiagnosticsExport(store: store)
+        let errorKinds = recentErrorKinds
+        updateFlow.diagnostics = DiagnosticsExport(
+            store: store,
+            recentErrorKinds: { errorKinds.snapshot() }
+        )
         let repository = BuildRepository(store: store, libraryRoot: root)
+        let importer = Importer(store: store, libraryRoot: root)
+        self.importer = importer
 
         if try repository.loadPlaylists().isEmpty {
             try repository.insertPlaylist(Playlist(
@@ -175,12 +226,14 @@ final class AppShell: ObservableObject {
             }
         }
         queue.onError = { [weak self] trackID, error in
+            errorKinds.record(error)
             Task { @MainActor in
                 self?.library?.handleAnalysisError(trackID: trackID, error: error)
             }
         }
         self.analysisQueue = queue
         queue.enqueueStale()
+        reconcileOnLaunch(importer: importer)
 
         let engine = PlaybackEngine()
         let journal = PlaybackJournal(store: store)
@@ -208,6 +261,37 @@ final class AppShell: ObservableObject {
                 metadata: liveInfo(from: builder)
             )
         }
+    }
+
+    /// Reconciles missing/relinked files off the main thread at launch. A
+    /// failure is a non-blocking banner, never a thrown launch error; success
+    /// refreshes the library so persisted `Track.status` reaches the UI.
+    private func reconcileOnLaunch(importer: Importer) {
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                let report = try importer.reconcile()
+                await MainActor.run {
+                    guard let self else { return }
+                    try? self.library?.reload()
+                    if !report.missing.isEmpty {
+                        self.launchErrorMessage = Self.missingSummary(report)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self?.launchErrorMessage = "Library check failed: \(String(describing: error))"
+                }
+            }
+        }
+    }
+
+    private static func missingSummary(_ report: ReconciliationReport) -> String? {
+        let names: [String] = report.missing.compactMap {
+            if case let .missing(_, name) = $0 { return name }
+            return nil
+        }
+        guard !names.isEmpty else { return nil }
+        return "Missing files: " + names.joined(separator: ", ")
     }
 
     // MARK: - Build <-> Live
@@ -350,6 +434,10 @@ struct AppShellView: View {
                         library: library,
                         builder: builder,
                         updatesFrozen: shell.updatesFrozen,
+                        importFailures: shell.lastImportSummary?.failureLines ?? [],
+                        launchErrorMessage: shell.launchErrorMessage,
+                        onDismissImport: { shell.dismissImportSummary() },
+                        onDismissLaunchError: { shell.dismissLaunchError() },
                         onGoLive: { shell.goLive(program: $0) }
                     )
                 case .live:
@@ -360,6 +448,10 @@ struct AppShellView: View {
                             library: library,
                             builder: builder,
                             updatesFrozen: shell.updatesFrozen,
+                            importFailures: shell.lastImportSummary?.failureLines ?? [],
+                            launchErrorMessage: shell.launchErrorMessage,
+                            onDismissImport: { shell.dismissImportSummary() },
+                            onDismissLaunchError: { shell.dismissLaunchError() },
                             onGoLive: { shell.goLive(program: $0) }
                         )
                     }
@@ -376,6 +468,10 @@ private struct BuildShellView: View {
     @ObservedObject var library: LibraryViewModel
     @ObservedObject var builder: PlaylistBuilderViewModel
     var updatesFrozen: Bool
+    var importFailures: [String] = []
+    var launchErrorMessage: String?
+    var onDismissImport: () -> Void = {}
+    var onDismissLaunchError: () -> Void = {}
     var onGoLive: ([ResolvedItem]) -> Void
 
     var body: some View {
@@ -391,6 +487,17 @@ private struct BuildShellView: View {
             )
             .frame(minWidth: 480)
         }
+        .overlay(alignment: .top) {
+            VStack(spacing: 6) {
+                if let launchErrorMessage {
+                    notice("Library check", launchErrorMessage, onDismissLaunchError)
+                }
+                if !importFailures.isEmpty {
+                    notice("Import problems", importFailures.joined(separator: "\n"), onDismissImport)
+                }
+            }
+            .padding(8)
+        }
         .overlay(alignment: .topTrailing) {
             if updatesFrozen {
                 Label("Updates frozen", systemImage: "pause.circle")
@@ -403,5 +510,24 @@ private struct BuildShellView: View {
                     .accessibilityLabel("Updates frozen")
             }
         }
+    }
+
+    private func notice(_ title: String, _ message: String, _ dismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.caption.weight(.semibold))
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("Dismiss", action: dismiss)
+                .font(.caption)
+        }
+        .padding(10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
     }
 }

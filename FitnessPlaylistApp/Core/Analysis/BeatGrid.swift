@@ -93,17 +93,16 @@ enum BeatGrid {
 
     /// Manual lock: the user's number wins. Promotes a no-BPM track to measured
     /// at high confidence rather than force-fitting the detector's value.
-    ///
-    /// Known gap: the schema has no dedicated lock field, so a subsequent
-    /// reanalysis under a new analyzer version can overwrite a lock whose value
-    /// differs from detection. `markNoBPM` is preserved by the queue; locks are
-    /// not. See task-6 report.
+    /// Sets `bpmLocked`, which the analysis queue preserves across a later
+    /// analyzer-version reanalysis (effective BPM/state survive; detected value
+    /// is refreshed).
     static func lockEffectiveBPM(_ analysis: inout AudioAnalysis, _ bpm: Double) {
         guard bpm > 0 else { return }
         analysis.bpmEffective = bpm
         if case .noBPM = analysis.bpmState {
             analysis.bpmState = .measured(confidence: .high)
         }
+        analysis.bpmLocked = true
         analysis.octaveAmbiguous = false
     }
 

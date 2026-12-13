@@ -542,7 +542,7 @@ final class UpdateFlowController: ObservableObject {
 
     func exportDiagnostics() throws -> URL {
         guard let diagnostics else {
-            throw AppUpdaterError.feedRequestFailed("diagnostics export is unavailable")
+            throw DiagnosticsExportError.unavailable
         }
         return try diagnostics.makeRedactedLog()
     }

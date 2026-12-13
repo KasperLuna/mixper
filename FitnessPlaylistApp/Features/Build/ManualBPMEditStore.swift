@@ -6,9 +6,8 @@ import GRDB
 ///
 /// `BeatGrid.applyOctaveShift` / `lockEffectiveBPM` / `markNoBPM` mutate an
 /// in-memory `AudioAnalysis`; this helper writes the result. The queue's own
-/// `.noBPM` preservation rule keeps a mark-no-BPM across a later reanalysis
-/// (the lock-gap across analyzer-version bumps remains the known deferred
-/// schema gap — nothing invented here).
+/// `.noBPM` preservation rule keeps a mark-no-BPM across a later reanalysis,
+/// and `bpm_locked` pins a manual lock across analyzer-version bumps.
 struct ManualBPMEditStore {
     let store: LibraryStore
 
@@ -17,12 +16,14 @@ struct ManualBPMEditStore {
             try db.execute(
                 sql: """
                 UPDATE audio_analysis
-                SET bpm_effective = ?, bpm_state = ?, octave_ambiguous = ?
+                SET bpm_effective = ?, bpm_state = ?, bpm_locked = ?,
+                    octave_ambiguous = ?
                 WHERE content_sha256 = ?
                 """,
                 arguments: [
                     analysis.bpmEffective,
                     Self.encoded(analysis.bpmState),
+                    analysis.bpmLocked ? 1 : 0,
                     analysis.octaveAmbiguous ? 1 : 0,
                     analysis.contentSHA256
                 ]

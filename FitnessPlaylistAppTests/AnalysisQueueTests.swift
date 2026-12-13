@@ -342,6 +342,74 @@ final class AnalysisQueueTests: XCTestCase {
         XCTAssertEqual(reported.last?.bpmDetected, 128.0)
     }
 
+    func testManualBPMLockPreservedAcrossReanalysis() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+
+        let v1 = makeQueue(environment, recorder: CallRecorder(), analyzerVersion: "v1")
+        v1.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        v1.waitUntilIdle()
+
+        let repository = BuildRepository(store: environment.store, libraryRoot: environment.root)
+        var analysis = try XCTUnwrap(try repository.loadLatestAnalyses()[track.contentSHA256])
+        BeatGrid.lockEffectiveBPM(&analysis, 140)
+        XCTAssertTrue(analysis.bpmLocked)
+        try ManualBPMEditStore(store: environment.store).persist(analysis)
+
+        let v2 = makeQueue(environment, recorder: CallRecorder(), analyzerVersion: "v2")
+        v2.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        v2.waitUntilIdle()
+
+        let row = try XCTUnwrap(
+            try environment.store.dbWriter.read { db in
+                try Row.fetchOne(
+                    db,
+                    sql: """
+                    SELECT bpm_locked, bpm_effective, bpm_state, bpm_detected
+                    FROM audio_analysis
+                    WHERE content_sha256 = ? AND analyzer_version = 'v2'
+                    """,
+                    arguments: [track.contentSHA256]
+                )
+            }
+        )
+        let locked: Int64 = row["bpm_locked"]
+        let effective: Double? = row["bpm_effective"]
+        let state: String = row["bpm_state"]
+        let detected: Double? = row["bpm_detected"]
+        XCTAssertEqual(locked, 1)
+        XCTAssertEqual(effective, 140)
+        XCTAssertEqual(state, "measured_high")
+        XCTAssertEqual(detected, 128, "the detector's fresh value is still recorded")
+    }
+
+    func testQueueCopiesEmbeddedBPMTagIntoAnalysis() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        try environment.store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE track SET bpm_tag = 126 WHERE id = ?",
+                arguments: [track.id.uuidString]
+            )
+        }
+
+        let queue = makeQueue(environment, recorder: CallRecorder())
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+
+        let tag = try environment.store.dbWriter.read { db in
+            try Double.fetchOne(
+                db,
+                sql: """
+                SELECT bpm_tag FROM audio_analysis
+                WHERE content_sha256 = ? AND analyzer_version = 'v1'
+                """,
+                arguments: [track.contentSHA256]
+            )
+        }
+        XCTAssertEqual(tag, 126)
+    }
+
     func testWaveformPeaksPersistedAtDefaultResolution() throws {
         let environment = try makeEnvironment()
         let track = try importTrack("tone.wav", into: environment)

@@ -10,6 +10,17 @@ struct FitnessPlaylistApp: App {
         }
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .newItem) {
+                Button("Import Audio Files…") {
+                    shell.importAudioFiles(mode: .copyDefault)
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(shell.isLiveActive)
+                Button("Import Audio Files as References…") {
+                    shell.importAudioFiles(mode: .reference)
+                }
+                .disabled(shell.isLiveActive)
+            }
             CommandGroup(after: .appInfo) {
                 Toggle("Freeze Updates", isOn: Binding(
                     get: { shell.updatesFrozen },

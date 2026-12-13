@@ -269,4 +269,72 @@ final class IngestTests: XCTestCase {
         let track = try importer.importFile(at: source, mode: .reference)
         XCTAssertNil(ArtworkCache(libraryRoot: root).cachedURL(contentSHA256: track.contentSHA256))
     }
+
+    // MARK: - Embedded BPM tag
+
+    func testParseBPMTagAcceptsNumbersAndRejectsGarbage() {
+        XCTAssertEqual(Importer.parseBPMTag("128"), 128)
+        XCTAssertEqual(Importer.parseBPMTag(" 128.5 "), 128.5)
+        XCTAssertNil(Importer.parseBPMTag(nil))
+        XCTAssertNil(Importer.parseBPMTag(""))
+        XCTAssertNil(Importer.parseBPMTag("128 BPM"))
+        XCTAssertNil(Importer.parseBPMTag("garbage"))
+        XCTAssertNil(Importer.parseBPMTag("0"))
+        XCTAssertNil(Importer.parseBPMTag("-120"))
+    }
+
+    // MARK: - App import surface
+
+    @MainActor
+    func testLibraryViewModelImportSurfaceRefreshesRowsAndNamesFailures() async throws {
+        let (importer, store, root) = try makeImporter()
+        let sources = root.appendingPathComponent("ui-import", isDirectory: true)
+        let wav = try copyFixture("tone.wav", into: sources)
+        let garbage = sources.appendingPathComponent("garbage.mp3")
+        try Data([0x00, 0x01, 0x02, 0x03, 0x04]).write(to: garbage)
+
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let viewModel = try LibraryViewModel(repository: repository, artworkRoot: root)
+        XCTAssertTrue(viewModel.allRows.isEmpty)
+
+        let summary = await viewModel.importFiles(
+            [wav, garbage],
+            mode: .copyDefault,
+            importer: importer,
+            analysisQueue: nil
+        )
+
+        XCTAssertEqual(summary.importedTrackIDs.count, 1)
+        XCTAssertEqual(summary.undecodable.count, 1)
+        XCTAssertEqual(summary.undecodable.first?.url.lastPathComponent, "garbage.mp3")
+        XCTAssertFalse(summary.failureLines.isEmpty)
+        XCTAssertTrue(summary.failureLines[0].hasPrefix("garbage.mp3:"))
+        XCTAssertEqual(viewModel.allRows.count, 1, "library rows refresh after import")
+        XCTAssertEqual(viewModel.allRows.first?.track.id, summary.importedTrackIDs.first)
+    }
+
+    // MARK: - Launch reconciliation seam
+
+    @MainActor
+    func testReconcileRefreshFlagsMissingTrackByName() throws {
+        let (importer, store, root) = try makeImporter()
+        let directory = root.appendingPathComponent("reconcile", isDirectory: true)
+        let file = try copyFixture("tone.aiff", into: directory)
+        let track = try importer.importFile(at: file, mode: .reference)
+
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let viewModel = try LibraryViewModel(repository: repository, artworkRoot: root)
+        XCTAssertEqual(viewModel.allRows.first?.track.status, .present)
+
+        try FileManager.default.removeItem(at: file)
+        let report = try viewModel.reconcileLibrary(using: importer)
+
+        XCTAssertEqual(report.missing.count, 1)
+        guard case let .missing(trackID, name)? = report.missing.first else {
+            return XCTFail("expected .missing(trackID:name:)")
+        }
+        XCTAssertEqual(trackID, track.id)
+        XCTAssertFalse(name.isEmpty)
+        XCTAssertEqual(viewModel.allRows.first?.track.status, .missing, "UI rows follow persisted status")
+    }
 }

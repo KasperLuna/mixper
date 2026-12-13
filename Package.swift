@@ -22,7 +22,7 @@ let package = Package(
             name: "FitnessPlaylistAppTests",
             dependencies: ["FitnessPlaylistApp"],
             path: "FitnessPlaylistAppTests",
-            resources: [.copy("Fixtures")]
+            exclude: ["Fixtures"]
         )
     ]
 )

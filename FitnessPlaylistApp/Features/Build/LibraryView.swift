@@ -17,20 +17,35 @@ struct LibraryView: View {
                 if viewModel.targetBPM != nil {
                     Section("In band") {
                         ForEach(viewModel.bandMatchedRows()) { row in
-                            LibraryRowView(row: row, match: viewModel.matchKind(for: row), onAdd: onAdd)
+                            LibraryRowView(
+                                row: row,
+                                match: viewModel.matchKind(for: row),
+                                errorText: viewModel.errorMessages[row.id],
+                                onAdd: onAdd
+                            )
                         }
                     }
                     let unmeasured = viewModel.unmeasuredRows()
                     if !unmeasured.isEmpty {
                         Section("Unmeasured / no BPM") {
                             ForEach(unmeasured) { row in
-                                LibraryRowView(row: row, match: nil, onAdd: onAdd)
+                                LibraryRowView(
+                                    row: row,
+                                    match: nil,
+                                    errorText: viewModel.errorMessages[row.id],
+                                    onAdd: onAdd
+                                )
                             }
                         }
                     }
                 } else {
                     ForEach(viewModel.visibleRows()) { row in
-                        LibraryRowView(row: row, match: nil, onAdd: onAdd)
+                        LibraryRowView(
+                            row: row,
+                            match: nil,
+                            errorText: viewModel.errorMessages[row.id],
+                            onAdd: onAdd
+                        )
                     }
                 }
             }
@@ -82,6 +97,7 @@ struct LibraryView: View {
 private struct LibraryRowView: View {
     let row: LibraryViewModel.Row
     let match: BeatGrid.FixedBandMatch?
+    let errorText: String?
     let onAdd: (Track) -> Void
 
     var body: some View {
@@ -136,7 +152,9 @@ private struct LibraryRowView: View {
     }
 
     @ViewBuilder private var bpmBadge: some View {
-        if let analysis = row.analysis {
+        if row.analysis == nil, let errorText {
+            badge("Analysis failed: \(errorText)", color: .red)
+        } else if let analysis = row.analysis {
             switch analysis.bpmState {
             case .noBPM:
                 badge("no BPM", color: .gray)

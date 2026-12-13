@@ -35,24 +35,66 @@ final class LibraryViewModel: ObservableObject {
     @Published private(set) var analyzingTrackIDs: Set<UUID> = []
     @Published private(set) var errorMessages: [UUID: String] = [:]
 
-    init(rows: [Row] = []) {
+    private let repository: BuildRepository?
+    private let artworkRoot: URL?
+
+    init(rows: [Row] = [], repository: BuildRepository? = nil, artworkRoot: URL? = nil) {
         self.allRows = rows
+        self.repository = repository
+        self.artworkRoot = artworkRoot
     }
 
     /// Loads the library through the repository so a managed-copy track resolves
     /// to its in-library URL, and artwork comes from the Task 2 disk cache.
     convenience init(repository: BuildRepository, artworkRoot: URL?) throws {
+        self.init(repository: repository, artworkRoot: artworkRoot)
+        try reload()
+    }
+
+    /// Re-reads tracks + latest analyses. Used after import and launch
+    /// reconciliation so `Track.status` changes and new rows reach the UI.
+    func reload() throws {
+        guard let repository else { return }
         let tracks = try repository.loadTracks()
         let analyses = try repository.loadLatestAnalyses()
         let cache = artworkRoot.map { ArtworkCache(libraryRoot: $0) }
-        let rows = tracks.map { track in
+        allRows = tracks.map { track in
             Row(
                 track: track,
                 analysis: analyses[track.contentSHA256],
                 artworkURL: cache?.cachedURL(contentSHA256: track.contentSHA256)
             )
         }
-        self.init(rows: rows)
+    }
+
+    // MARK: - Import / launch reconciliation
+
+    /// Import surface logic: batch-import, enqueue fresh tracks for analysis,
+    /// refresh rows, and return names/reasons for anything undecodable.
+    func importFiles(
+        _ urls: [URL],
+        mode: StorageModeChoice,
+        importer: Importer,
+        analysisQueue: AnalysisQueue?
+    ) async -> ImportSummary {
+        let report = importer.importBatch(at: urls, mode: mode)
+        try? reload()
+        if let analysisQueue, !report.importedTrackIDs.isEmpty {
+            analysisQueue.enqueue(trackIDs: report.importedTrackIDs, priority: .batch)
+        }
+        return ImportSummary(
+            importedTrackIDs: report.importedTrackIDs,
+            duplicateTrackIDs: report.duplicatesByHash,
+            undecodable: report.undecodable.map { (url: $0.0, reason: $0.1) }
+        )
+    }
+
+    /// Reads the reconcile report (persisted `Track.status`) and refreshes rows.
+    @discardableResult
+    func reconcileLibrary(using importer: Importer) throws -> ReconciliationReport {
+        let report = try importer.reconcile()
+        try reload()
+        return report
     }
 
     // MARK: - Filtering
@@ -102,9 +144,14 @@ final class LibraryViewModel: ObservableObject {
 
     nonisolated func handleAnalysisError(trackID: UUID, error: Error) {
         Task { @MainActor in
-            self.analyzingTrackIDs.remove(trackID)
-            self.errorMessages[trackID] = String(describing: error)
+            self.markAnalysisError(trackID: trackID, error: error)
         }
+    }
+
+    /// Records the error kind only (no messages/paths) for the row badge.
+    func markAnalysisError(trackID: UUID, error: Error) {
+        analyzingTrackIDs.remove(trackID)
+        errorMessages[trackID] = String(describing: type(of: error))
     }
 
     func applyAnalysis(trackID: UUID, analysis: AudioAnalysis?) {

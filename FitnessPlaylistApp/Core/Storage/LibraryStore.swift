@@ -6,7 +6,7 @@ enum LibraryStoreError: Error {
 }
 
 final class LibraryStore {
-    static let schemaVersion = 2
+    static let schemaVersion = 3
 
     let dbWriter: any DatabaseWriter
 
@@ -27,6 +27,9 @@ final class LibraryStore {
         self.dbWriter = writer
         try Self.migrate(writer)
         try Self.recordSchemaVersion(writer)
+        // Fail closed on launch when the library file is corrupt; the app
+        // surfaces the thrown init error instead of running on a bad database.
+        try runIntegrityChecks()
     }
 
     func runIntegrityChecks() throws {
@@ -73,6 +76,12 @@ final class LibraryStore {
         }
         migrator.registerMigration("v2_beats") { db in
             try db.execute(sql: beatTableStatement)
+        }
+        migrator.registerMigration("v3_bpm_lock_and_tag") { db in
+            try db.execute(
+                sql: "ALTER TABLE audio_analysis ADD COLUMN bpm_locked INTEGER NOT NULL DEFAULT 0"
+            )
+            try db.execute(sql: "ALTER TABLE track ADD COLUMN bpm_tag REAL")
         }
         try migrator.migrate(writer)
     }
@@ -124,7 +133,7 @@ final class LibraryStore {
             storage_mode TEXT NOT NULL,
             source_path TEXT NOT NULL,
             file_rel_path TEXT,
-            status TEXT NOT NULL DEFAULT 'ok',
+            status TEXT NOT NULL DEFAULT 'present',
             missing_since INTEGER,
             imported_at INTEGER NOT NULL
         )
@@ -201,7 +210,6 @@ final class LibraryStore {
             UNIQUE (playlist_id, position)
         )
         """,
-        "CREATE INDEX playlist_item_playlist_position ON playlist_item(playlist_id, position)",
         """
         CREATE TABLE edit_event (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,

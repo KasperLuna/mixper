@@ -20,6 +20,20 @@ struct ImportReport {
     var importedIDCount: Int { importedTrackIDs.count }
 }
 
+/// UI-facing summary: file names + reasons for anything that did not import,
+/// so a failed file is always named and never silently skipped.
+struct ImportSummary {
+    var importedTrackIDs: [UUID] = []
+    var duplicateTrackIDs: [UUID] = []
+    var undecodable: [(url: URL, reason: String)] = []
+
+    var hasFailures: Bool { !undecodable.isEmpty }
+
+    var failureLines: [String] {
+        undecodable.map { "\($0.url.lastPathComponent): \($0.reason)" }
+    }
+}
+
 enum TrackReconcileResult: Equatable {
     case present(trackID: UUID)
     case relinked(trackID: UUID, movedTo: URL)
@@ -60,6 +74,15 @@ final class Importer {
         self.libraryRoot = libraryRoot
         self.identity = identity
         self.artworkCache = ArtworkCache(libraryRoot: libraryRoot)
+    }
+
+    /// Pure embedded-BPM parser: accepts plain numeric strings only. Tags like
+    /// "128", "128.0" and " 128.5 " parse; anything else ("128 BPM", "") is nil.
+    static func parseBPMTag(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value.isFinite, value > 0 else { return nil }
+        return value
     }
 
     // MARK: - Import
@@ -130,7 +153,8 @@ final class Importer {
             sourcePath: sourceURL,
             status: .present,
             missingSince: nil,
-            importedAt: now
+            importedAt: now,
+            bpmTag: probe.bpmTag
         )
         try insert(track, fileRelPath: relPath)
         return (track, false)
@@ -241,6 +265,7 @@ final class Importer {
         var sampleRate: Double
         var channelCount: Int
         var fileExtension: String
+        var bpmTag: Double?
     }
 
     private struct Metadata {
@@ -249,6 +274,7 @@ final class Importer {
         var album: String?
         var year: Int?
         var genre: String?
+        var bpmTag: Double?
     }
 
     private func probeAudio(at url: URL, contentSHA256: String) throws -> Probe {
@@ -295,7 +321,11 @@ final class Importer {
             throw ImportError.undecodable(url: url, reason: "decode failed: \(Self.reason(for: error))")
         }
 
-        let items = AVURLAsset(url: url).commonMetadata
+        let asset = AVURLAsset(url: url)
+        var items = asset.commonMetadata
+        for format in asset.availableMetadataFormats {
+            items.append(contentsOf: asset.metadata(forFormat: format))
+        }
         let metadata = readMetadata(from: items)
         // Artwork is best-effort and must never affect the import result.
         if let artwork = artworkData(from: items) {
@@ -310,7 +340,8 @@ final class Importer {
             durationFrames: frames,
             sampleRate: sampleRate,
             channelCount: channelCount,
-            fileExtension: url.pathExtension.lowercased()
+            fileExtension: url.pathExtension.lowercased(),
+            bpmTag: metadata.bpmTag
         )
     }
 
@@ -320,8 +351,31 @@ final class Importer {
             artist: stringValue(items, .commonIdentifierArtist),
             album: stringValue(items, .commonIdentifierAlbumName),
             year: yearValue(items, .commonIdentifierCreationDate),
-            genre: stringValue(items, .commonIdentifierGenre)
+            genre: stringValue(items, .commonIdentifierGenre),
+            bpmTag: bpmTagValue(from: items)
         )
+    }
+
+    /// Best-effort embedded BPM. Matches ID3 TBPM, MP4 `tmpo` and Vorbis BPM
+    /// keys by identifier/key text; the value itself goes through the strict
+    /// numeric parser so a malformed tag becomes nil, never a bogus BPM.
+    private func bpmTagValue(from items: [AVMetadataItem]) -> Double? {
+        for item in items {
+            let keyText = [
+                item.identifier?.rawValue ?? "",
+                (item.key as? String) ?? ""
+            ].joined(separator: " ").lowercased()
+            guard keyText.contains("tbpm")
+                || keyText.contains("tmpo")
+                || keyText.contains("bpm") else { continue }
+            if let number = item.numberValue {
+                return Self.parseBPMTag(number.stringValue)
+            }
+            if let string = item.value as? String {
+                return Self.parseBPMTag(string)
+            }
+        }
+        return nil
     }
 
     private func artworkData(from items: [AVMetadataItem]) -> Data? {
@@ -493,7 +547,8 @@ final class Importer {
             sourcePath: URL(fileURLWithPath: sourcePath),
             status: Track.Status(rawValue: statusRaw) ?? .present,
             missingSince: missingSinceRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) },
-            importedAt: Date(timeIntervalSince1970: TimeInterval(importedAtRaw))
+            importedAt: Date(timeIntervalSince1970: TimeInterval(importedAtRaw)),
+            bpmTag: row["bpm_tag"]
         )
     }
 
@@ -509,8 +564,9 @@ final class Importer {
                 INSERT INTO track (
                     id, content_sha256, title, artist, album, year, genre,
                     duration_frames, sample_rate, channel_count, storage_mode,
-                    source_path, file_rel_path, status, missing_since, imported_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_path, file_rel_path, status, missing_since, imported_at,
+                    bpm_tag
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 arguments: [
                     track.id.uuidString,
@@ -528,7 +584,8 @@ final class Importer {
                     fileRelPath,
                     track.status.rawValue,
                     track.missingSince.map { Int64($0.timeIntervalSince1970) },
-                    Int64(track.importedAt.timeIntervalSince1970)
+                    Int64(track.importedAt.timeIntervalSince1970),
+                    track.bpmTag
                 ]
             )
         }

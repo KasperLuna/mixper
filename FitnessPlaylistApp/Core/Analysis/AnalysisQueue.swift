@@ -109,6 +109,7 @@ final class AnalysisQueue {
     private struct AnalysisTarget {
         let contentSHA256: String
         let url: URL
+        let bpmTag: Double?
     }
 
     private let store: LibraryStore
@@ -343,10 +344,11 @@ final class AnalysisQueue {
         let analysis = AudioAnalysis(
             contentSHA256: target.contentSHA256,
             analyzerVersion: analyzerVersion,
-            bpmTag: nil,
+            bpmTag: target.bpmTag,
             bpmDetected: bpm.bpmDetected,
             bpmEffective: bpm.bpmDetected,
             bpmState: .measured(confidence: bpm.confidence),
+            bpmLocked: false,
             octaveAmbiguous: bpm.octaveAmbiguous,
             integratedLUFS: measurable ? loudness.integratedLUFS : nil,
             truePeakDBTP: measurable ? loudness.truePeakDBTP : nil,
@@ -365,9 +367,11 @@ final class AnalysisQueue {
     /// row as actually written. A manual `.noBPM` tag from any prior analyzer
     /// version for the same content survives reanalysis: the new row stays
     /// `.noBPM` with a nil effective BPM, while the freshly detected BPM is
-    /// still stored. Beat rows are written for this `analyzer_version` in the
-    /// same transaction; old-version rows may remain (the reader picks the
-    /// latest version present).
+    /// still stored. A manual BPM lock (`bpm_locked`) from any prior version
+    /// wins outright: the locked effective value and state are preserved while
+    /// the detected value is refreshed. Beat rows are written for this
+    /// `analyzer_version` in the same transaction; old-version rows may remain
+    /// (the reader picks the latest version present).
     @discardableResult
     private func persist(
         analysis: AudioAnalysis,
@@ -377,13 +381,26 @@ final class AnalysisQueue {
         let analyzedAt = Int64(Date().timeIntervalSince1970)
         var stored = analysis
         try store.dbWriter.write { db in
-            let priorStates = try String.fetchAll(
+            let priors = try Row.fetchAll(
                 db,
-                sql: "SELECT bpm_state FROM audio_analysis WHERE content_sha256 = ?",
+                sql: """
+                SELECT bpm_state, bpm_locked, bpm_effective
+                FROM audio_analysis WHERE content_sha256 = ?
+                """,
                 arguments: [analysis.contentSHA256]
             )
-            let preservesNoBPM = priorStates.contains(Self.encoded(.noBPM))
-            if preservesNoBPM {
+            if let lockedRow = priors.first(where: { row in
+                let locked: Int64 = row["bpm_locked"]
+                return locked == 1
+            }) {
+                let lockedState: String = lockedRow["bpm_state"]
+                stored.bpmLocked = true
+                stored.bpmEffective = lockedRow["bpm_effective"]
+                stored.bpmState = Self.decoded(lockedState)
+            } else if priors.contains(where: { row in
+                let state: String = row["bpm_state"]
+                return state == Self.encoded(.noBPM)
+            }) {
                 stored.bpmState = .noBPM
                 stored.bpmEffective = nil
             }
@@ -392,15 +409,16 @@ final class AnalysisQueue {
                 sql: """
                 INSERT INTO audio_analysis (
                     content_sha256, analyzer_version, bpm_tag, bpm_detected,
-                    bpm_effective, bpm_state, octave_ambiguous, integrated_lufs,
-                    true_peak_dbtp, applied_gain_db, peak_limited,
-                    loudness_shortfall_lu, analyzed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bpm_effective, bpm_state, bpm_locked, octave_ambiguous,
+                    integrated_lufs, true_peak_dbtp, applied_gain_db,
+                    peak_limited, loudness_shortfall_lu, analyzed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(content_sha256, analyzer_version) DO UPDATE SET
                     bpm_tag = excluded.bpm_tag,
                     bpm_detected = excluded.bpm_detected,
                     bpm_effective = excluded.bpm_effective,
                     bpm_state = excluded.bpm_state,
+                    bpm_locked = excluded.bpm_locked,
                     octave_ambiguous = excluded.octave_ambiguous,
                     integrated_lufs = excluded.integrated_lufs,
                     true_peak_dbtp = excluded.true_peak_dbtp,
@@ -416,6 +434,7 @@ final class AnalysisQueue {
                     stored.bpmDetected,
                     stored.bpmEffective,
                     Self.encoded(stored.bpmState),
+                    stored.bpmLocked ? 1 : 0,
                     stored.octaveAmbiguous ? 1 : 0,
                     stored.integratedLUFS,
                     stored.truePeakDBTP,
@@ -486,6 +505,16 @@ final class AnalysisQueue {
         }
     }
 
+    private static func decoded(_ raw: String) -> BPMState {
+        switch raw {
+        case "measured_high": return .measured(confidence: .high)
+        case "measured_medium": return .measured(confidence: .medium)
+        case "measured_low": return .measured(confidence: .low)
+        case "no_bpm": return .noBPM
+        default: return .unmeasured
+        }
+    }
+
     // MARK: - Track resolution / cache checks
 
     private func analyzeTarget(for trackID: UUID) -> AnalysisTarget? {
@@ -494,7 +523,7 @@ final class AnalysisQueue {
                 guard let row = try Row.fetchOne(
                     db,
                     sql: """
-                    SELECT content_sha256, storage_mode, source_path, file_rel_path
+                    SELECT content_sha256, storage_mode, source_path, file_rel_path, bpm_tag
                     FROM track WHERE id = ? AND status != 'missing'
                     """,
                     arguments: [trackID.uuidString]
@@ -513,7 +542,8 @@ final class AnalysisQueue {
                 }
                 return AnalysisTarget(
                     contentSHA256: contentSHA256,
-                    url: url
+                    url: url,
+                    bpmTag: row["bpm_tag"]
                 )
             }
         } catch {

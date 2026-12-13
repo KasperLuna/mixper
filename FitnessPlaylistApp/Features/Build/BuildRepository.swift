@@ -166,8 +166,9 @@ struct BuildRepository {
                 INSERT INTO track (
                     id, content_sha256, title, artist, album, year, genre,
                     duration_frames, sample_rate, channel_count, storage_mode,
-                    source_path, file_rel_path, status, missing_since, imported_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_path, file_rel_path, status, missing_since, imported_at,
+                    bpm_tag
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 arguments: [
                     track.id.uuidString, track.contentSHA256, track.title, track.artist,
@@ -175,7 +176,8 @@ struct BuildRepository {
                     track.sampleRate, track.channelCount, modeRaw, sourcePath,
                     relPath, track.status.rawValue,
                     track.missingSince.map { Int64($0.timeIntervalSince1970) },
-                    Int64(track.importedAt.timeIntervalSince1970)
+                    Int64(track.importedAt.timeIntervalSince1970),
+                    track.bpmTag
                 ]
             )
         }
@@ -660,12 +662,14 @@ struct BuildRepository {
             sourcePath: URL(fileURLWithPath: sourcePath),
             status: Track.Status(rawValue: statusRaw) ?? .present,
             missingSince: missingSinceRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) },
-            importedAt: Date(timeIntervalSince1970: TimeInterval(importedAtRaw))
+            importedAt: Date(timeIntervalSince1970: TimeInterval(importedAtRaw)),
+            bpmTag: row["bpm_tag"]
         )
     }
 
     private func analysis(from row: Row) -> AudioAnalysis {
         let stateRaw: String = row["bpm_state"]
+        let bpmLockedRaw: Int64 = row["bpm_locked"]
         let octaveRaw: Int64 = row["octave_ambiguous"]
         let peakLimitedRaw: Int64 = row["peak_limited"]
         return AudioAnalysis(
@@ -675,6 +679,7 @@ struct BuildRepository {
             bpmDetected: row["bpm_detected"],
             bpmEffective: row["bpm_effective"],
             bpmState: bpmState(from: stateRaw),
+            bpmLocked: bpmLockedRaw != 0,
             octaveAmbiguous: octaveRaw != 0,
             integratedLUFS: row["integrated_lufs"],
             truePeakDBTP: row["true_peak_dbtp"],

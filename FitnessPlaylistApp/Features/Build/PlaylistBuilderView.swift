@@ -16,6 +16,8 @@ struct PlaylistBuilderView: View {
     @State private var showingSegmentSheet = false
     @State private var segmentName = "Block"
     @State private var segmentDuration = "60"
+    @State private var cutEditor: CutEditorViewModel?
+    @State private var reviewQueue: ReviewQueueViewModel?
 
     var body: some View {
         HSplitView {
@@ -25,6 +27,25 @@ struct PlaylistBuilderView: View {
                 .frame(minWidth: 300, idealWidth: 340, maxWidth: 460)
         }
         .sheet(isPresented: $showingSegmentSheet) { segmentSheet }
+        .sheet(
+            isPresented: Binding(
+                get: { cutEditor != nil },
+                set: { if !$0 { cutEditor = nil } }
+            ),
+            onDismiss: { try? viewModel.refresh() }
+        ) {
+            if let cutEditor {
+                CutEditorView(viewModel: cutEditor)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { reviewQueue != nil },
+            set: { if !$0 { reviewQueue = nil } }
+        )) {
+            if let reviewQueue {
+                ReviewQueueView(viewModel: reviewQueue)
+            }
+        }
     }
 
     // MARK: - Item list
@@ -36,6 +57,13 @@ struct PlaylistBuilderView: View {
             List {
                 ForEach(viewModel.topLevelEntries, id: \.item.id) { entry in
                     BuilderRow(entry: entry, viewModel: viewModel, availableTracks: availableTracks)
+                        .contextMenu {
+                            if case .track = entry.item.kind {
+                                Button("Edit Cut…") {
+                                    cutEditor = viewModel.makeCutEditorViewModel(for: entry)
+                                }
+                            }
+                        }
                 }
                 .onMove(perform: move)
                 .onDelete(perform: delete)
@@ -56,6 +84,11 @@ struct PlaylistBuilderView: View {
                         Label("Undo", systemImage: "arrow.uturn.backward")
                     }
                     .keyboardShortcut("z", modifiers: .command)
+                    Button {
+                        reviewQueue = viewModel.makeReviewQueueViewModel()
+                    } label: {
+                        Label("Review queue", systemImage: "checklist")
+                    }
                 }
             }
         }

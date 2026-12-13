@@ -501,6 +501,56 @@ final class UpdaterTests: XCTestCase {
         XCTAssertTrue(text.contains("Playlist count: 1"))
     }
 
+    func testDiagnosticsIncludeErrorKindsWithoutPaths() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let kinds = RecentErrorKinds()
+        let secret = URL(fileURLWithPath: "/Users/fixture/Secret Library/track.mp3")
+        kinds.record(AnalysisError.unreadableFile(url: secret, reason: "decode failed"))
+        kinds.record(AnalysisError.unreadableFile(url: secret, reason: "secret-token"))
+
+        let url = try DiagnosticsExport(
+            store: store,
+            appVersion: "1.2.3",
+            recentErrorKinds: { kinds.snapshot() }
+        ).makeRedactedLog()
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        let text = try String(contentsOf: url, encoding: .utf8)
+
+        XCTAssertTrue(text.contains("Recent analysis errors (kinds only)"))
+        XCTAssertTrue(text.contains("AnalysisError"))
+        XCTAssertFalse(text.contains("/Users/"), "paths must never be exported")
+        XCTAssertFalse(text.contains("secret-token"), "messages must never be exported")
+    }
+
+    func testDiagnosticsErrorSectionSaysNoneWhenEmpty() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let text = try DiagnosticsExport(store: store).buildLog()
+        XCTAssertTrue(text.contains("Recent analysis errors (kinds only)"))
+        XCTAssertTrue(text.contains("none recorded"))
+    }
+
+    @MainActor
+    func testFlowExportDiagnosticsUnavailableThrowsTypedError() throws {
+        let root = try makeTemporaryDirectory()
+        let appURL = try makeAppBundle(in: root, marker: "current")
+        let updater = AppUpdater(
+            appBundleURL: appURL,
+            currentVersion: "1.0.0",
+            feedProvider: FakeFeedProvider(.failure(AppUpdaterError.feedRequestFailed("unused"))),
+            downloader: FakeDownloader(fileURL: appURL),
+            extractor: FakeExtractor(marker: "unused"),
+            relauncher: FakeRelauncher(),
+            defaults: makeUserDefaults()
+        )
+        let flow = UpdateFlowController(updater: updater)
+        XCTAssertThrowsError(try flow.exportDiagnostics()) { error in
+            guard let exportError = error as? DiagnosticsExportError,
+                  exportError == .unavailable else {
+                return XCTFail("expected .unavailable, got \(error)")
+            }
+        }
+    }
+
     // MARK: - Rollback selection
 
     func testRollbackSelectsHighestVersionNotNewestModificationDate() throws {

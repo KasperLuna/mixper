@@ -36,7 +36,8 @@ final class BuildUITests: XCTestCase {
             sourcePath: url,
             status: status,
             missingSince: status == .missing ? Date() : nil,
-            importedAt: Date()
+            importedAt: Date(),
+            bpmTag: nil
         )
     }
 
@@ -56,6 +57,7 @@ final class BuildUITests: XCTestCase {
             bpmDetected: bpmDetected,
             bpmEffective: bpmEffective,
             bpmState: state,
+            bpmLocked: false,
             octaveAmbiguous: octaveAmbiguous,
             integratedLUFS: nil,
             truePeakDBTP: nil,
@@ -490,5 +492,31 @@ final class BuildUITests: XCTestCase {
         XCTAssertEqual(try repository.loadItems(playlistID: playlist.id).count, 0)
 
         XCTAssertFalse(try repository.undo(playlistID: playlist.id), "nothing left to undo")
+    }
+
+    // MARK: - 7. Failed analysis is rendered state, cleared by success
+
+    func testAnalysisErrorKindRecordedAndClearedBySuccess() {
+        let track = makeTrack(durationSeconds: 10)
+        let viewModel = LibraryViewModel(rows: [LibraryViewModel.Row(track: track)])
+        let secret = URL(fileURLWithPath: "/Users/fixture/Secret/track.mp3")
+
+        viewModel.markAnalysisError(
+            trackID: track.id,
+            error: AnalysisError.unreadableFile(url: secret, reason: "boom")
+        )
+        XCTAssertEqual(viewModel.errorMessages[track.id], "AnalysisError")
+        XCTAssertTrue(viewModel.analyzingTrackIDs.isEmpty)
+
+        viewModel.applyAnalysis(
+            trackID: track.id,
+            analysis: makeAnalysis(
+                track: track,
+                bpmDetected: 120,
+                bpmEffective: 120,
+                state: .measured(confidence: .high)
+            )
+        )
+        XCTAssertNil(viewModel.errorMessages[track.id], "success clears the stale error")
     }
 }

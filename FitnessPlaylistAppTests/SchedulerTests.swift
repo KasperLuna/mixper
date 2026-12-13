@@ -26,7 +26,8 @@ final class SchedulerTests: XCTestCase {
             sourcePath: URL(fileURLWithPath: path),
             status: .present,
             missingSince: nil,
-            importedAt: Date()
+            importedAt: Date(),
+            bpmTag: nil
         )
     }
 
@@ -76,6 +77,7 @@ final class SchedulerTests: XCTestCase {
             bpmDetected: nil,
             bpmEffective: nil,
             bpmState: .unmeasured,
+            bpmLocked: false,
             octaveAmbiguous: false,
             integratedLUFS: nil,
             truePeakDBTP: nil,

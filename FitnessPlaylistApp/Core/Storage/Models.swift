@@ -36,6 +36,8 @@ struct Track: Identifiable, Equatable {
     var status: Status
     var missingSince: Date?
     var importedAt: Date
+    /// Embedded BPM tag read at ingest (ID3 TBPM / MP4 tmpo / Vorbis BPM).
+    var bpmTag: Double?
 }
 
 struct AudioAnalysis: Equatable {
@@ -45,6 +47,8 @@ struct AudioAnalysis: Equatable {
     var bpmDetected: Double?
     var bpmEffective: Double?
     var bpmState: BPMState
+    /// A manual lock pins `bpmEffective` across analyzer-version reanalysis.
+    var bpmLocked: Bool
     var octaveAmbiguous: Bool
     var integratedLUFS: Double?
     var truePeakDBTP: Double?

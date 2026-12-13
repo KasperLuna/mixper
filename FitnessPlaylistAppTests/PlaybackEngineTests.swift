@@ -178,7 +178,7 @@ final class PlaybackEngineTests: XCTestCase {
             for channel in 0..<Int(format.channelCount) {
                 let destination = output.floatChannelData![channel].advanced(by: rendered)
                 let source = block.floatChannelData![channel]
-                destination.update(from: source!, count: produced)
+                destination.update(from: source, count: produced)
             }
             rendered += produced
         }

@@ -271,6 +271,39 @@ final class PlaylistBuilderViewModel: ObservableObject {
         analyses[hash] = analysis
     }
 
+    // MARK: - Editor presentation seams
+
+    /// Builds the cut editor for a track row. An uncut row starts from a
+    /// whole-track cut so the first save writes a real fork.
+    func makeCutEditorViewModel(for entry: PlaylistEntry) -> CutEditorViewModel? {
+        guard let repository, let track = entry.track,
+              case let .track(_, cutID, _) = entry.item.kind else { return nil }
+        let cut: Cut
+        if let cutID, let existing = cuts[cutID] {
+            cut = existing
+        } else {
+            cut = Cut(
+                id: UUID(),
+                inFrame: 0,
+                outFrame: track.durationFrames,
+                fadeInSeconds: 2,
+                fadeOutSeconds: 2
+            )
+        }
+        return CutEditorViewModel(
+            playlistID: playlist.id,
+            item: entry.item,
+            track: track,
+            cut: cut,
+            repository: repository
+        )
+    }
+
+    func makeReviewQueueViewModel() -> ReviewQueueViewModel? {
+        guard let repository else { return nil }
+        return try? ReviewQueueViewModel(repository: repository)
+    }
+
     // MARK: - Helpers
 
     private static func cutIDs(in entries: [PlaylistEntry]) -> Set<UUID> {
