@@ -6,42 +6,39 @@ and `docs/superpowers/plans/2026-12-13-fitness-playlist-v1.md`.
 
 ## Build
 
-The Xcode project (`FitnessPlaylistApp.xcodeproj`) is generated on macOS over the
-source tree in `FitnessPlaylistApp/`. Until then, SwiftPM can compile-check:
+`project.yml` is the source of truth for the Xcode app target
+(`FitnessPlaylistApp.xcodeproj` is generated from it on macOS with XcodeGen
+2.49.1). SwiftPM can compile-check too:
 
 ```bash
+xcodegen generate
 swift build
 swift test
-```
-
-On macOS with the generated project:
-
-```bash
 xcodebuild test -scheme FitnessPlaylistApp -destination 'platform=macOS'
 ```
 
+The app target is ad-hoc signed (`CODE_SIGN_IDENTITY = "-"`), non-sandboxed,
+macOS 14+, arm64, bundle id `com.kasperluna.FitnessPlaylistApp`.
+
 ## Acceptance status
 
-**Not yet achieved.** Automated drills live in
-`FitnessPlaylistAppTests/AcceptanceTests.swift` (authored, not run on the Linux
-host); the two instructor calibration sessions (BPM ground truth, live
-rehearsal) have not happened. The runbooks, session record tables, and the BPM
-measurement script (`docs/acceptance/measure-bpm.js`) are in
-`docs/acceptance-checklist.md`. **No class-critical use before every box there
-passes.**
+**Not yet achieved.** The automated suite (133 tests, including all four
+`AcceptanceTests` drills) is green on macOS 27.0.1 / Xcode 27.3 (2026-12-24)
+via both `swift test` and `xcodebuild test`. Still pending: the two instructor
+calibration sessions (BPM ground truth, live rehearsal), the ONNX Runtime /
+BeatThis! wiring spike, and the Sparkle-vs-custom-updater spike. The runbooks,
+session record tables, and the BPM measurement script
+(`docs/acceptance/measure-bpm.js`) are in `docs/acceptance-checklist.md`.
+**No class-critical use before every box there passes.**
 
-## Pinned versions (declared honestly; exact builds pinned on the Mac)
-
-Honest state: the toolchain and the vendored runtime/weights cannot be pinned
-from the Linux authoring host. The tokens below are the code's real identities;
-fill the exact versions at the Mac build step and commit `Package.resolved`.
+## Pinned versions
 
 | Component | Pin |
 | --- | --- |
-| Xcode | TBD at Mac build (pin then) |
-| Swift | TBD at Mac build (pin then) |
-| GRDB | declared `from: 7.0.0` in `Package.swift`; exact resolver pin committed at Mac step (`Package.resolved`) |
-| SQLite | bundled with GRDB; verify ≥ 3.51.3 at Mac step (WAL-reset fix) |
+| Xcode | 27.3 (27C47) |
+| Swift | Apple Swift 6.4.4 (`swiftlang-6.4.4.3.6`); app/tests build in Swift 5 language mode |
+| GRDB | 7.12.1 (revision `ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d`; `Package.resolved` committed) |
+| SQLite | macOS 27.3 SDK libsqlite3 3.54.0 (≥ 3.51.3, WAL-reset fix present) |
 | ONNX Runtime | **not vendored** — arm64 wiring at Mac step (Task 6 spike) |
 | BeatThis! models | `small0` / `final0` — weights **not vendored**; wired at Mac step |
 | Loudness | pure-Swift BS.1770 (`bs1770-swift-v1`); libebur128 **not vendored** (revisit only if true-peak parity fails at Mac step) |

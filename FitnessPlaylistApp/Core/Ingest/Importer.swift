@@ -351,9 +351,31 @@ final class Importer {
             artist: stringValue(items, .commonIdentifierArtist),
             album: stringValue(items, .commonIdentifierAlbumName),
             year: yearValue(items, .commonIdentifierCreationDate),
-            genre: stringValue(items, .commonIdentifierGenre),
+            genre: genreValue(from: items),
             bpmTag: bpmTagValue(from: items)
         )
+    }
+
+    /// Genre has no common identifier; scan format-specific items (ID3 TCON,
+    /// MP4/iTunes genre keys, QuickTime genre) by identifier/key text.
+    private func genreValue(from items: [AVMetadataItem]) -> String? {
+        for item in items {
+            let keyText = [
+                item.identifier?.rawValue ?? "",
+                (item.key as? String) ?? ""
+            ].joined(separator: " ").lowercased()
+            guard keyText.contains("genre")
+                || keyText.contains("tcon")
+                || keyText.contains("contenttype") else { continue }
+            if let string = item.value as? String {
+                let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            if let number = item.numberValue {
+                return number.stringValue
+            }
+        }
+        return nil
     }
 
     /// Best-effort embedded BPM. Matches ID3 TBPM, MP4 `tmpo` and Vorbis BPM

@@ -64,8 +64,11 @@ final class IngestTests: XCTestCase {
             options: [.skipsHiddenFiles]
         ) else { return 0 }
         var count = 0
-        for case let url as URL in enumerator where url.pathExtension.lowercased() != "partial" {
-            count += 1
+        for case let url as URL in enumerator {
+            let isRegularFile = (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+            if isRegularFile, url.pathExtension.lowercased() != "partial" {
+                count += 1
+            }
         }
         return count
     }

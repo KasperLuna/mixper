@@ -12,7 +12,7 @@ final class BuildUITests: XCTestCase {
     // MARK: - Fixtures
 
     private func makeTrack(
-        durationSeconds: Double,
+        durationSeconds: Double = 180,
         id: UUID = UUID(),
         title: String = "Track",
         artist: String = "Artist",

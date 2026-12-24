@@ -47,7 +47,7 @@ final class LibraryViewModel: ObservableObject {
     /// Loads the library through the repository so a managed-copy track resolves
     /// to its in-library URL, and artwork comes from the Task 2 disk cache.
     convenience init(repository: BuildRepository, artworkRoot: URL?) throws {
-        self.init(repository: repository, artworkRoot: artworkRoot)
+        self.init(rows: [], repository: repository, artworkRoot: artworkRoot)
         try reload()
     }
 

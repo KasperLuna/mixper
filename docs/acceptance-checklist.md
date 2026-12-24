@@ -1,10 +1,12 @@
 # Acceptance checklist — Fitness Playlist App v1
 
-**Status: NOT YET EXECUTED.** Authored on a Linux host (no Xcode, no Mac, no PA).
-The automated drills in `FitnessPlaylistAppTests/AcceptanceTests.swift` are
-written but were never run here; the two instructor calibration sessions below
-have never happened. **Do not claim acceptance until every box on this page is
-checked on the Mac and both sessions are recorded.**
+**Status: PART 1 GREEN; PARTS 2–3 NOT YET EXECUTED.** Authored on a Linux host.
+Part 1 (automated drills + full suite) was executed on macOS 27.0.1 / Xcode
+27.3 on 2026-12-24: `xcodebuild test -scheme FitnessPlaylistApp -destination
+'platform=macOS'` → 133 tests, 0 failures (also green via `swift test`). The two
+instructor calibration sessions below have never happened. **Do not claim
+acceptance until every box on this page is checked on the Mac and both sessions
+are recorded.**
 
 An acceptance "pass" requires all three parts:
 
@@ -24,12 +26,12 @@ xcodebuild test -scheme FitnessPlaylistApp -destination 'platform=macOS'
 
 | # | Drill | Test | Expected | Pass | Evidence (paste/notes) |
 |---|-------|------|----------|------|------------------------|
-| 1 | Simulated crash → relaunch holds paused, ≤1 s loss, zero audio | `AcceptanceTests.testCrashDrillRestoresPausedWithin1s` | `.heldPaused`, \|saved−crash\| ≤ 1 s, `play()` count 0 before explicit play | ☐ | |
-| 2 | 10⁴-track library stays responsive | `AcceptanceTests.testTenThousandTrackLibraryStaysResponsive` | search, ±2 band filter, builder load, preflight, resolve each < 1 s | ☐ | |
-| 3 | Fixture playlist loudness adjacency | `AcceptanceTests.testFixturePlaylistLoudnessAdjacency` | uncapped tracks land at −16 LUFS (adjacent ≤ ±1 LU); capped track reports shortfall > 0 | ☐ | |
-| 4 | Corrupt-ingest fuzz corpus | `IngestTests.testTruncatedFileIsNamedErrorNotCrash`, `IngestTests.testGarbageHeadersOnlyProduceUndecodable` | named `.undecodable`, zero crashes, zero tracks inserted (covered; not duplicated) | ☐ | |
-| 5 | Device-switch hold | `RecoveryTests.testDeviceChangeHoldsPausedAtPosition` | hold paused, banner names device, never auto-plays (covered) | ☐ | |
-| 6 | Full existing suite | all `FitnessPlaylistAppTests` | green, no regressions | ☐ | |
+| 1 | Simulated crash → relaunch holds paused, ≤1 s loss, zero audio | `AcceptanceTests.testCrashDrillRestoresPausedWithin1s` | `.heldPaused`, \|saved−crash\| ≤ 1 s, `play()` count 0 before explicit play | ☑ | passed 2026-12-24, Xcode 27.3 |
+| 2 | 10⁴-track library stays responsive | `AcceptanceTests.testTenThousandTrackLibraryStaysResponsive` | search, ±2 band filter, builder load, preflight, resolve each < 1 s | ☑ | passed 2026-12-24, Xcode 27.3 |
+| 3 | Fixture playlist loudness adjacency | `AcceptanceTests.testFixturePlaylistLoudnessAdjacency` | uncapped tracks land at −16 LUFS (adjacent ≤ ±1 LU); capped track reports shortfall > 0 | ☑ | passed 2026-12-24, Xcode 27.3 |
+| 4 | Corrupt-ingest fuzz corpus | `IngestTests.testTruncatedFileIsNamedErrorNotCrash`, `IngestTests.testGarbageHeadersOnlyProduceUndecodable` | named `.undecodable`, zero crashes, zero tracks inserted (covered; not duplicated) | ☑ | passed 2026-12-24, Xcode 27.3 |
+| 5 | Device-switch hold | `RecoveryTests.testDeviceChangeHoldsPausedAtPosition` | hold paused, banner names device, never auto-plays (covered) | ☑ | passed 2026-12-24, Xcode 27.3 |
+| 6 | Full existing suite | all `FitnessPlaylistAppTests` | green, no regressions | ☑ | 133 tests, 0 failures |
 
 Notes:
 - Drill timing budgets are wall-clock on CI hardware; re-run once on a quiet

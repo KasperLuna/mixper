@@ -1082,6 +1082,7 @@ final class PlaybackEngine: PlaybackControlling {
     private func playbackSeconds() -> Double {
         guard player.isPlaying,
               let nodeTime = player.lastRenderTime,
+              nodeTime.isSampleTimeValid || nodeTime.isHostTimeValid,
               let playerTime = player.playerTime(forNodeTime: nodeTime) else {
             return lastObservedPlayerSeconds
         }
@@ -1257,6 +1258,7 @@ private final class CrossRateStream {
     private let queue = DispatchQueue(label: "PlaybackEngine.CrossRateStream")
 
     private var remainingSourceFrames: Int64
+    private var remainingOutputFrames: Int64
     private var finishedReading = false
     private var flushed = false
     private var queuedChunks = 0
@@ -1288,6 +1290,12 @@ private final class CrossRateStream {
         self.onFullyScheduled = onFullyScheduled
         self.onError = onError
         self.remainingSourceFrames = frameCount
+        if converter != nil {
+            let ratio = outputFormat.sampleRate / sourceFormat.sampleRate
+            self.remainingOutputFrames = Int64((Double(frameCount) * ratio).rounded())
+        } else {
+            self.remainingOutputFrames = frameCount
+        }
         if converter == nil {
             assert(
                 sourceFormat.sampleRate == outputFormat.sampleRate
@@ -1360,14 +1368,29 @@ private final class CrossRateStream {
     }
 
     private func nextOutputBuffer() -> AVAudioPCMBuffer? {
+        // Trim converter tail/overrun to the item's nominal graph length so an
+        // item can never push the next item out by resampler latency frames.
+        guard remainingOutputFrames > 0 else {
+            finishedReading = true
+            return nil
+        }
         while !finishedReading {
             guard let input = readInputChunk() else {
                 if cancelled { return nil }
                 break
             }
-            if let output = process(input: input) { return output }
+            if let output = trimToNominalLength(process(input: input)) { return output }
         }
-        return flushOutput()
+        return trimToNominalLength(flushOutput())
+    }
+
+    private func trimToNominalLength(_ buffer: AVAudioPCMBuffer?) -> AVAudioPCMBuffer? {
+        guard let buffer, buffer.frameLength > 0, remainingOutputFrames > 0 else { return nil }
+        if Int64(buffer.frameLength) > remainingOutputFrames {
+            buffer.frameLength = AVAudioFrameCount(remainingOutputFrames)
+        }
+        remainingOutputFrames -= Int64(buffer.frameLength)
+        return buffer.frameLength > 0 ? buffer : nil
     }
 
     private func readInputChunk() -> AVAudioPCMBuffer? {

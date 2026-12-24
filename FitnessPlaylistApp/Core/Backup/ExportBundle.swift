@@ -49,7 +49,7 @@ struct ArtworkFailure: Equatable {
     var reason: String
 }
 
-struct ImportSummary: Equatable {
+struct BundleImportSummary: Equatable {
     var bundleURL: URL
     var databaseURL: URL?
     var databaseInstalled: Bool
@@ -340,7 +340,7 @@ struct ExportBundle {
         at bundleURL: URL,
         into libraryRoot: URL,
         replacingExisting: Bool = false
-    ) throws -> ImportSummary {
+    ) throws -> BundleImportSummary {
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: bundleURL.path, isDirectory: &isDirectory),
@@ -394,7 +394,7 @@ struct ExportBundle {
             currentSchemaVersion: currentVersion
         )
 
-        var summary = ImportSummary(
+        var summary = BundleImportSummary(
             bundleURL: bundleURL,
             databaseURL: nil,
             databaseInstalled: false,

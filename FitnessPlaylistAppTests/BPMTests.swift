@@ -175,7 +175,7 @@ final class BPMTests: XCTestCase {
         // Manual x2 is explicit and moves only the effective value.
         var stored = analysis(detected: result.bpmDetected)
         BeatGrid.applyOctaveShift(&stored, factor: 2)
-        XCTAssertEqual(stored.bpmDetected, 64, accuracy: 0.001)
+        XCTAssertEqual(stored.bpmDetected ?? 0, 64, accuracy: 0.001)
         XCTAssertEqual(stored.bpmEffective ?? 0, 128, accuracy: 0.001)
         XCTAssertFalse(stored.octaveAmbiguous)
     }
@@ -287,7 +287,7 @@ final class BPMTests: XCTestCase {
         stored.octaveAmbiguous = true
         BeatGrid.applyOctaveShift(&stored, factor: 3)
         XCTAssertEqual(stored.bpmEffective ?? 0, 128, accuracy: 1e-9)
-        XCTAssertEqual(stored.bpmDetected, 128, accuracy: 1e-9)
+        XCTAssertEqual(stored.bpmDetected ?? 0, 128, accuracy: 1e-9)
         XCTAssertTrue(stored.octaveAmbiguous, "a rejected shift must not clear ambiguity")
     }
 
@@ -296,7 +296,7 @@ final class BPMTests: XCTestCase {
         BeatGrid.markNoBPM(&stored)
         BeatGrid.lockEffectiveBPM(&stored, 90)
         XCTAssertEqual(stored.bpmEffective ?? 0, 90, accuracy: 1e-9)
-        XCTAssertEqual(stored.bpmDetected, 123.4, accuracy: 1e-9)
+        XCTAssertEqual(stored.bpmDetected ?? 0, 123.4, accuracy: 1e-9)
         XCTAssertEqual(stored.bpmState, .measured(confidence: .high))
     }
 

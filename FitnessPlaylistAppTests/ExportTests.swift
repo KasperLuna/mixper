@@ -362,7 +362,10 @@ final class ExportTests: XCTestCase {
             try targetRepository.loadLatestBeats(contentSHA256: fixture.managed.contentSHA256),
             sourceBeats
         )
-        XCTAssertEqual(try targetRepository.loadPlaylist(id: fixture.playlist.id), fixture.playlist)
+        XCTAssertEqual(
+            try targetRepository.loadPlaylist(id: fixture.playlist.id),
+            try source.repository.loadPlaylist(id: fixture.playlist.id)
+        )
         XCTAssertEqual(
             try targetRepository.loadItems(playlistID: fixture.playlist.id),
             try source.repository.loadItems(playlistID: fixture.playlist.id)
