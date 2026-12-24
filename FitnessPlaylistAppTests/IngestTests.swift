@@ -338,4 +338,86 @@ final class IngestTests: XCTestCase {
         }
         XCTAssertEqual(status, "missing", "UI rows follow persisted status")
     }
+
+    func testImportingIdenticalContentAfterDeleteRevivesTrackIDAndPreservesSegments() throws {
+        let (importer, store, root) = try makeImporter()
+        let repository = LibraryRepository(store: store, libraryRoot: root)
+        let source = try copyFixture("tone.wav", into: root.appendingPathComponent("original", isDirectory: true))
+        let track = try importer.importFile(at: source, mode: .copyDefault)
+        try repository.updateTrackMetadata(
+            id: track.id,
+            title: "Custom Title",
+            artist: "Custom Artist",
+            genre: "Custom Genre"
+        )
+        let duration = Double(track.durationFrames) / track.sampleRate
+        let segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: 0,
+            endSeconds: duration / 2,
+            name: "Build",
+            tag: .build
+        )
+        try repository.saveSegments(trackID: track.id, segments: [segment])
+        try repository.markTrackDeleted(id: track.id)
+
+        let replacement = try copyFixture(
+            "tone.wav",
+            into: root.appendingPathComponent("replacement", isDirectory: true)
+        )
+        let report = importer.importBatch(at: [replacement], mode: .copyDefault)
+
+        XCTAssertEqual(report.revivedTrackIDs, [track.id])
+        XCTAssertEqual(report.importedTrackIDs, [])
+        XCTAssertEqual(report.duplicatesByHash, [])
+
+        let revived = try XCTUnwrap(try repository.loadTrack(id: track.id))
+        XCTAssertEqual(revived.id, track.id)
+        XCTAssertEqual(revived.status, .present)
+        XCTAssertNil(revived.deletedAt)
+        XCTAssertNil(revived.missingSince)
+        XCTAssertEqual(revived.title, "Custom Title")
+        XCTAssertEqual(revived.artist, "Custom Artist")
+        XCTAssertEqual(revived.genre, "Custom Genre")
+        XCTAssertEqual(revived.contentSHA256, track.contentSHA256)
+        XCTAssertEqual(try repository.loadSegments(trackID: track.id), [segment])
+        let trackCount: Int = try store.dbWriter.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? 0
+        }
+        XCTAssertEqual(trackCount, 1)
+    }
+
+    func testRelinkRejectsDifferentContentHash() throws {
+        let (importer, store, root) = try makeImporter()
+        let repository = LibraryRepository(store: store, libraryRoot: root)
+        let source = try copyFixture("tone.wav", into: root.appendingPathComponent("relink-src", isDirectory: true))
+        let track = try importer.importFile(at: source, mode: .reference)
+        try repository.markTrackDeleted(id: track.id)
+
+        let different = try copyFixture("tone.aiff", into: root.appendingPathComponent("relink-other", isDirectory: true))
+        XCTAssertThrowsError(try importer.relink(trackID: track.id, to: different, mode: .reference)) { error in
+            guard case RelinkError.contentHashMismatch(let trackID, _, _) = error else {
+                return XCTFail("expected contentHashMismatch, got \(error)")
+            }
+            XCTAssertEqual(trackID, track.id)
+        }
+
+        let unchanged = try XCTUnwrap(try repository.loadTrack(id: track.id))
+        XCTAssertEqual(unchanged.status, .deleted)
+        XCTAssertEqual(unchanged.sourcePath.standardizedFileURL, source.standardizedFileURL)
+    }
+
+    func testReconcileSkipsDeletedTracks() throws {
+        let (importer, store, root) = try makeImporter()
+        let repository = LibraryRepository(store: store, libraryRoot: root)
+        let source = try copyFixture("tone.aiff", into: root.appendingPathComponent("deleted", isDirectory: true))
+        let track = try importer.importFile(at: source, mode: .reference)
+        try repository.markTrackDeleted(id: track.id)
+        try FileManager.default.removeItem(at: source)
+
+        let report = try importer.reconcile()
+        XCTAssertTrue(report.results.isEmpty)
+        XCTAssertEqual(try repository.loadTrack(id: track.id)?.status, .deleted)
+    }
 }

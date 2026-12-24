@@ -29,7 +29,7 @@ struct Join: Equatable {
 struct Playlist: Identifiable, Equatable {
     let id: UUID
     var name: String
-    var autoNormalize: Bool
+    var autoNormalize: Bool = true
     var createdAt: Date
     var updatedAt: Date
 }

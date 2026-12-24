@@ -1,0 +1,265 @@
+import Foundation
+import GRDB
+
+enum LibraryRepositoryError: Error, Equatable {
+    case trackNotFound(UUID)
+}
+
+struct LibraryRepository {
+    private let store: LibraryStore
+    private let libraryRoot: URL?
+
+    init(store: LibraryStore, libraryRoot: URL? = nil) {
+        self.store = store
+        if let libraryRoot {
+            self.libraryRoot = libraryRoot
+        } else {
+            let path = store.dbWriter.path
+            self.libraryRoot = path.hasPrefix("/")
+                ? URL(fileURLWithPath: path).deletingLastPathComponent()
+                : nil
+        }
+    }
+
+    func loadTracks(includeUnavailable: Bool = false) throws -> [Track] {
+        let sql = includeUnavailable
+            ? "SELECT * FROM track ORDER BY imported_at, id"
+            : "SELECT * FROM track WHERE status = 'present' ORDER BY imported_at, id"
+        return try store.dbWriter.read { db in
+            try Row.fetchAll(db, sql: sql).compactMap {
+                Self.track(from: $0, libraryRoot: libraryRoot)
+            }
+        }
+    }
+
+    func loadTrack(id: UUID) throws -> Track? {
+        try store.dbWriter.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM track WHERE id = ?",
+                arguments: [id.uuidString]
+            ) else { return nil }
+            return Self.track(from: row, libraryRoot: libraryRoot)
+        }
+    }
+
+    func updateTrackMetadata(id: UUID, title: String, artist: String, genre: String?) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE track SET title = ?, artist = ?, genre = ? WHERE id = ?",
+                arguments: [title, artist, genre, id.uuidString]
+            )
+        }
+    }
+
+    func markTrackDeleted(id: UUID) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                UPDATE track
+                SET status = ?, deleted_at = ?, missing_since = NULL
+                WHERE id = ?
+                """,
+                arguments: [
+                    Track.Status.deleted.rawValue,
+                    Int64(Date().timeIntervalSince1970),
+                    id.uuidString
+                ]
+            )
+        }
+    }
+
+    func updateTrackAfterLocate(id: UUID, url: URL, mode: StorageModeChoice) throws {
+        let standardized = url.standardizedFileURL
+        let modeRaw: String
+        let relPath: String?
+        switch mode {
+        case .reference:
+            modeRaw = "reference"
+            relPath = nil
+        case .copyDefault:
+            modeRaw = "copy"
+            relPath = relativePath(for: standardized)
+        }
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                UPDATE track
+                SET storage_mode = ?,
+                    source_path = ?,
+                    file_rel_path = ?,
+                    status = ?,
+                    missing_since = NULL,
+                    deleted_at = NULL
+                WHERE id = ?
+                """,
+                arguments: [
+                    modeRaw,
+                    standardized.path,
+                    relPath,
+                    Track.Status.present.rawValue,
+                    id.uuidString
+                ]
+            )
+        }
+    }
+
+    func loadSegments(trackID: UUID) throws -> [TrackSegment] {
+        try store.dbWriter.read { db in
+            try Self.segments(in: db, trackID: trackID)
+        }
+    }
+
+    func saveSegments(trackID: UUID, segments: [TrackSegment]) throws {
+        try store.dbWriter.write { db in
+            let trackDuration = try Self.trackDuration(in: db, trackID: trackID)
+            try Self.replaceSegments(
+                in: db,
+                trackID: trackID,
+                segments: segments,
+                trackDuration: trackDuration
+            )
+        }
+    }
+
+    // MARK: - Internal persistence helpers
+
+    static func segments(in db: Database, trackID: UUID) throws -> [TrackSegment] {
+        try Row.fetchAll(
+            db,
+            sql: """
+            SELECT * FROM track_segment
+            WHERE track_id = ?
+            ORDER BY start_seconds, id
+            """,
+            arguments: [trackID.uuidString]
+        ).compactMap { row in
+            guard let id = UUID(uuidString: row["id"]),
+                  let segmentTrackID = UUID(uuidString: row["track_id"]) else { return nil }
+            let tagRaw: String = row["tag"]
+            return TrackSegment(
+                id: id,
+                trackID: segmentTrackID,
+                startSeconds: row["start_seconds"],
+                endSeconds: row["end_seconds"],
+                name: row["name"],
+                tag: AnnotationTag(rawValue: tagRaw) ?? .other
+            )
+        }
+    }
+
+    static func trackDuration(in db: Database, trackID: UUID) throws -> Double {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT duration_frames, sample_rate FROM track WHERE id = ?",
+            arguments: [trackID.uuidString]
+        ) else {
+            throw LibraryRepositoryError.trackNotFound(trackID)
+        }
+        let frames: Int64 = row["duration_frames"]
+        let sampleRate: Double = row["sample_rate"]
+        return Double(frames) / sampleRate
+    }
+
+    /// Replaces all segments for a track after normalizing/clamping them and
+    /// splitting overlaps through `AnnotationRules.insertingSegment`.
+    static func replaceSegments(
+        in db: Database,
+        trackID: UUID,
+        segments: [TrackSegment],
+        trackDuration: Double
+    ) throws {
+        let ordered = segments.sorted { lhs, rhs in
+            if lhs.startSeconds != rhs.startSeconds {
+                return lhs.startSeconds < rhs.startSeconds
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        var resolved: [TrackSegment] = []
+        for var segment in ordered {
+            segment.trackID = trackID
+            resolved = try AnnotationRules.insertingSegment(
+                segment,
+                into: resolved,
+                trackDuration: trackDuration
+            )
+        }
+        try db.execute(
+            sql: "DELETE FROM track_segment WHERE track_id = ?",
+            arguments: [trackID.uuidString]
+        )
+        for segment in resolved {
+            try db.execute(
+                sql: """
+                INSERT INTO track_segment
+                    (id, track_id, start_seconds, end_seconds, name, tag)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    segment.id.uuidString,
+                    trackID.uuidString,
+                    segment.startSeconds,
+                    segment.endSeconds,
+                    segment.name,
+                    segment.tag.rawValue
+                ]
+            )
+        }
+    }
+
+    // MARK: - Row decoding
+
+    static func track(from row: Row, libraryRoot: URL?) -> Track? {
+        guard let id = UUID(uuidString: row["id"]) else { return nil }
+        let sourcePath: String = row["source_path"]
+        let modeRaw: String = row["storage_mode"]
+        let relPath: String? = row["file_rel_path"]
+
+        let storageMode: StorageMode
+        if modeRaw == "copy" {
+            let absolute: URL
+            if let relPath, relPath.hasPrefix("/") {
+                absolute = URL(fileURLWithPath: relPath)
+            } else if let relPath, let libraryRoot {
+                absolute = libraryRoot.appendingPathComponent(relPath)
+            } else {
+                absolute = URL(fileURLWithPath: sourcePath)
+            }
+            storageMode = .managedCopy(absolute)
+        } else {
+            storageMode = .reference(URL(fileURLWithPath: sourcePath))
+        }
+
+        let statusRaw: String = row["status"]
+        let importedAtRaw: Int64 = row["imported_at"]
+        let missingSinceRaw: Int64? = row["missing_since"]
+        let deletedAtRaw: Int64? = row["deleted_at"]
+
+        return Track(
+            id: id,
+            contentSHA256: row["content_sha256"],
+            title: row["title"],
+            artist: row["artist"],
+            album: row["album"],
+            year: row["year"],
+            genre: row["genre"],
+            durationFrames: row["duration_frames"],
+            sampleRate: row["sample_rate"],
+            channelCount: row["channel_count"],
+            storageMode: storageMode,
+            sourcePath: URL(fileURLWithPath: sourcePath),
+            status: Track.Status(rawValue: statusRaw) ?? .present,
+            missingSince: missingSinceRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) },
+            importedAt: Date(timeIntervalSince1970: TimeInterval(importedAtRaw)),
+            bpmTag: row["bpm_tag"],
+            deletedAt: deletedAtRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        )
+    }
+
+    private func relativePath(for url: URL) -> String? {
+        guard let root = libraryRoot?.standardizedFileURL.path else { return nil }
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix(root + "/") else { return nil }
+        return String(path.dropFirst(root.count + 1))
+    }
+}

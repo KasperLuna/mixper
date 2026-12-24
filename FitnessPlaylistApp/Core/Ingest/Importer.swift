@@ -12,8 +12,14 @@ enum ImportError: Error, Equatable {
     case copyFailed(url: URL, reason: String)
 }
 
+enum RelinkError: Error, Equatable {
+    case trackNotFound(UUID)
+    case contentHashMismatch(trackID: UUID, expected: String, actual: String)
+}
+
 struct ImportReport {
     var importedTrackIDs: [UUID] = []
+    var revivedTrackIDs: [UUID] = []
     var undecodable: [(URL, reason: String)] = []
     var duplicatesByHash: [UUID] = []
 
@@ -87,6 +93,12 @@ final class Importer {
 
     // MARK: - Import
 
+    private enum ImportDisposition {
+        case imported
+        case revived
+        case duplicate
+    }
+
     func importFile(at url: URL, mode: StorageModeChoice) throws -> Track {
         try performImport(at: url, mode: mode).track
     }
@@ -96,10 +108,13 @@ final class Importer {
         for url in urls {
             do {
                 let outcome = try performImport(at: url, mode: mode)
-                if outcome.isDuplicate {
-                    report.duplicatesByHash.append(outcome.track.id)
-                } else {
+                switch outcome.disposition {
+                case .imported:
                     report.importedTrackIDs.append(outcome.track.id)
+                case .revived:
+                    report.revivedTrackIDs.append(outcome.track.id)
+                case .duplicate:
+                    report.duplicatesByHash.append(outcome.track.id)
                 }
             } catch {
                 report.undecodable.append((url, Self.reason(for: error)))
@@ -111,12 +126,16 @@ final class Importer {
     private func performImport(
         at url: URL,
         mode: StorageModeChoice
-    ) throws -> (track: Track, isDuplicate: Bool) {
+    ) throws -> (track: Track, disposition: ImportDisposition) {
         let sourceURL = url.standardizedFileURL
         let hash = try identity.sha256(of: sourceURL)
 
         if let existing = try existingTrack(contentSHA256: hash) {
-            return (existing, true)
+            if existing.status == .present {
+                return (existing, .duplicate)
+            }
+            let revived = try revive(existing, from: sourceURL, mode: mode)
+            return (revived, .revived)
         }
 
         let probe = try probeAudio(at: sourceURL, contentSHA256: hash)
@@ -157,7 +176,87 @@ final class Importer {
             bpmTag: probe.bpmTag
         )
         try insert(track, fileRelPath: relPath)
-        return (track, false)
+        return (track, .imported)
+    }
+
+    /// Revives a deleted or missing row for identical content, preserving its
+    /// identity, metadata, and Segments while refreshing its location.
+    private func revive(
+        _ existing: Track,
+        from sourceURL: URL,
+        mode: StorageModeChoice
+    ) throws -> Track {
+        var track = existing
+        let relPath: String?
+        switch mode {
+        case .copyDefault:
+            let copied = try copyIntoLibrary(
+                sourceURL: sourceURL,
+                hash: existing.contentSHA256,
+                fileExtension: sourceURL.pathExtension.lowercased()
+            )
+            track.storageMode = .managedCopy(copied.url)
+            relPath = copied.relPath
+        case .reference:
+            track.storageMode = .reference(sourceURL)
+            relPath = nil
+        }
+        track.sourcePath = sourceURL
+        track.status = .present
+        track.missingSince = nil
+        track.deletedAt = nil
+        try updateRevivedTrack(track, fileRelPath: relPath)
+        return track
+    }
+
+    // MARK: - Relink
+
+    /// Relinks an existing (possibly deleted or missing) Track row to content
+    /// only when the exact content hash matches. Metadata and Segments stay
+    /// untouched; identity is preserved.
+    func relink(trackID: UUID, to url: URL, mode: StorageModeChoice) throws -> Track {
+        let sourceURL = url.standardizedFileURL
+        guard let existing = try trackRow(id: trackID) else {
+            throw RelinkError.trackNotFound(trackID)
+        }
+        let hash = try identity.sha256(of: sourceURL)
+        guard hash == existing.contentSHA256 else {
+            throw RelinkError.contentHashMismatch(
+                trackID: trackID,
+                expected: existing.contentSHA256,
+                actual: hash
+            )
+        }
+        return try revive(existing, from: sourceURL, mode: mode)
+    }
+
+    private func updateRevivedTrack(_ track: Track, fileRelPath: String?) throws {
+        let modeRaw: String
+        switch track.storageMode {
+        case .managedCopy: modeRaw = "copy"
+        case .reference: modeRaw = "reference"
+        }
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                UPDATE track
+                SET storage_mode = ?,
+                    source_path = ?,
+                    file_rel_path = ?,
+                    status = ?,
+                    missing_since = NULL,
+                    deleted_at = NULL
+                WHERE id = ?
+                """,
+                arguments: [
+                    modeRaw,
+                    track.sourcePath.path,
+                    fileRelPath,
+                    Track.Status.present.rawValue,
+                    track.id.uuidString
+                ]
+            )
+        }
     }
 
     // MARK: - Reconciliation
@@ -166,7 +265,7 @@ final class Importer {
         let tracks = try allTracks()
         var results: [TrackReconcileResult] = []
 
-        for var track in tracks {
+        for var track in tracks where track.status != .deleted {
             let currentURL = locationURL(for: track)
             let currentHash = try? identity.sha256(of: currentURL)
 
@@ -524,6 +623,17 @@ final class Importer {
                 db,
                 sql: "SELECT * FROM track WHERE content_sha256 = ?",
                 arguments: [contentSHA256]
+            ) else { return nil }
+            return track(from: row)
+        }
+    }
+
+    private func trackRow(id: UUID) throws -> Track? {
+        try store.dbWriter.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM track WHERE id = ?",
+                arguments: [id.uuidString]
             ) else { return nil }
             return track(from: row)
         }
