@@ -50,6 +50,22 @@ final class CutEditorViewModel: ObservableObject {
     private let repository: BuildRepository
     /// Non-nil = injected seam (tests/preview); `nil` = read the store.
     private let injectedBeats: [Beat]?
+    /// Transition value currently stored on the playlist item; updated on save.
+    private var storedTransitionOutSeconds: Double
+
+    /// Exact Double epsilon for draft-vs-stored comparisons.
+    private static let changeEpsilon = 1e-9
+
+    var hasUnsavedChanges: Bool {
+        if inFrame != baseCut.inFrame { return true }
+        if outFrame != baseCut.outFrame { return true }
+        if abs(fadeInSeconds - baseCut.fadeInSeconds) > Self.changeEpsilon { return true }
+        if abs(fadeOutSeconds - baseCut.fadeOutSeconds) > Self.changeEpsilon { return true }
+        if abs(transitionOutSeconds - storedTransitionOutSeconds) > Self.changeEpsilon {
+            return true
+        }
+        return false
+    }
 
     init(
         playlistID: UUID,
@@ -70,11 +86,14 @@ final class CutEditorViewModel: ObservableObject {
         self.outFrame = cut.outFrame
         self.fadeInSeconds = cut.fadeInSeconds
         self.fadeOutSeconds = cut.fadeOutSeconds
-        if case let .track(_, _, storedTransition) = item.kind, let storedTransition {
-            self.transitionOutSeconds = storedTransition
+        let storedTransition: Double
+        if case let .track(_, _, transition) = item.kind, let transition {
+            storedTransition = transition
         } else {
-            self.transitionOutSeconds = PlaylistScheduler.defaultTransitionOutSeconds
+            storedTransition = PlaylistScheduler.defaultTransitionOutSeconds
         }
+        self.storedTransitionOutSeconds = storedTransition
+        self.transitionOutSeconds = storedTransition
     }
 
     // MARK: - Waveform
@@ -179,6 +198,12 @@ final class CutEditorViewModel: ObservableObject {
                 transitionOutSeconds: transition
             )
             baseCut = fork
+            inFrame = fork.inFrame
+            outFrame = fork.outFrame
+            fadeInSeconds = fork.fadeInSeconds
+            fadeOutSeconds = fork.fadeOutSeconds
+            transitionOutSeconds = transition
+            storedTransitionOutSeconds = transition
             lastError = nil
             return fork
         } catch {

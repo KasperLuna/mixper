@@ -1,0 +1,278 @@
+import Foundation
+import Combine
+
+/// Song editor: cue-sheet interactions (range drag, point cue, section edits),
+/// detail drafts with trim-before-save, and a guard for unsaved cut edits.
+/// Section and detail persistence stays in `PlaylistBuilderViewModel`; this
+/// view model owns only the editor's transient selection/drag/draft state.
+@MainActor
+final class SongEditorViewModel: ObservableObject {
+    enum Mode: Equatable {
+        case cues
+        case trim
+    }
+
+    struct PendingRange: Equatable {
+        var startSeconds: Double
+        var endSeconds: Double
+    }
+
+    static let minimumRangeSeconds: Double = 2.0
+
+    @Published var mode: Mode = .cues
+    @Published var playheadSeconds: Double = 0
+    @Published private(set) var pendingRange: PendingRange?
+    @Published private(set) var cutEditor: CutEditorViewModel?
+    @Published var titleOverride: String = ""
+    @Published var subtitle: String = ""
+    @Published var brief: String = ""
+    @Published private(set) var lastError: String?
+
+    let builder: PlaylistBuilderViewModel
+
+    private var loadedItemID: UUID?
+    private var baselineDetail: SongDetail?
+    private var dragAnchorSeconds: Double?
+    private var dragCurrentSeconds: Double?
+
+    init(builder: PlaylistBuilderViewModel) {
+        self.builder = builder
+    }
+
+    var selectedEntry: PlaylistEntry? { builder.selectedTrackEntry }
+
+    var selectedSections: [SongSection] {
+        guard let itemID = selectedEntry?.item.id else { return [] }
+        return builder.sections(for: itemID)
+    }
+
+    var hasUnsavedCutChanges: Bool { cutEditor?.hasUnsavedChanges ?? false }
+
+    private var trackDuration: Double {
+        guard let track = selectedEntry?.track, track.sampleRate > 0 else { return 0 }
+        return Double(track.durationFrames) / track.sampleRate
+    }
+
+    // MARK: - Builder synchronization
+
+    func reloadFromBuilder() {
+        guard let entry = builder.selectedTrackEntry else {
+            loadedItemID = nil
+            baselineDetail = nil
+            dragAnchorSeconds = nil
+            dragCurrentSeconds = nil
+            pendingRange = nil
+            playheadSeconds = 0
+            cutEditor = nil
+            titleOverride = ""
+            subtitle = ""
+            brief = ""
+            return
+        }
+
+        let itemID = entry.item.id
+        let persisted = builder.detail(for: itemID)
+
+        if loadedItemID != itemID {
+            loadedItemID = itemID
+            applyDraft(persisted)
+            baselineDetail = persisted
+            playheadSeconds = 0
+            pendingRange = nil
+            dragAnchorSeconds = nil
+            dragCurrentSeconds = nil
+            cutEditor = builder.makeCutEditorViewModel(for: entry)
+            cutEditor?.loadWaveform()
+            cutEditor?.loadBeats()
+            return
+        }
+
+        if let baseline = baselineDetail, draftMatchesBaseline(baseline) {
+            applyDraft(persisted)
+            baselineDetail = persisted
+        }
+
+        if cutEditor == nil || cutEditor?.hasUnsavedChanges == false {
+            cutEditor = builder.makeCutEditorViewModel(for: entry)
+            cutEditor?.loadWaveform()
+            cutEditor?.loadBeats()
+        }
+    }
+
+    // MARK: - Playhead
+
+    func setPlayhead(seconds: Double) {
+        playheadSeconds = clampedTime(seconds)
+    }
+
+    // MARK: - Range drag
+
+    func beginRangeDrag(at seconds: Double) {
+        pendingRange = nil
+        let anchor = clampedTime(seconds)
+        dragAnchorSeconds = anchor
+        dragCurrentSeconds = anchor
+    }
+
+    func updateRangeDrag(to seconds: Double) {
+        guard dragAnchorSeconds != nil else { return }
+        dragCurrentSeconds = clampedTime(seconds)
+    }
+
+    func endRangeDrag() -> PendingRange? {
+        guard let anchor = dragAnchorSeconds else { return nil }
+        let current = dragCurrentSeconds ?? anchor
+        dragAnchorSeconds = nil
+        dragCurrentSeconds = nil
+
+        let start = min(anchor, current)
+        let end = max(anchor, current)
+        guard end - start >= Self.minimumRangeSeconds else {
+            pendingRange = nil
+            return nil
+        }
+        let range = PendingRange(startSeconds: start, endSeconds: end)
+        pendingRange = range
+        return range
+    }
+
+    func cancelPendingRange() {
+        pendingRange = nil
+        dragAnchorSeconds = nil
+        dragCurrentSeconds = nil
+    }
+
+    // MARK: - Section mutations
+
+    @discardableResult
+    func commitPendingRange(tag: CueTag, note: String = "") throws -> SongSection? {
+        guard let range = pendingRange, let itemID = selectedEntry?.item.id else {
+            return nil
+        }
+        do {
+            let section = try builder.addSongSection(
+                itemID: itemID,
+                startSeconds: range.startSeconds,
+                endSeconds: range.endSeconds,
+                tag: tag,
+                note: note
+            )
+            pendingRange = nil
+            lastError = nil
+            return section
+        } catch {
+            lastError = String(describing: error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    func addCueAtPlayhead() throws -> SongSection? {
+        guard let itemID = selectedEntry?.item.id else { return nil }
+        do {
+            let section = try builder.addSongSection(
+                itemID: itemID,
+                startSeconds: clampedTime(playheadSeconds),
+                endSeconds: nil,
+                tag: .none,
+                note: ""
+            )
+            lastError = nil
+            return section
+        } catch {
+            lastError = String(describing: error)
+            throw error
+        }
+    }
+
+    func updateSection(
+        id: UUID,
+        startSeconds: Double,
+        endSeconds: Double?,
+        tag: CueTag,
+        note: String
+    ) throws {
+        guard let itemID = selectedEntry?.item.id else { return }
+        do {
+            try builder.updateSongSection(
+                itemID: itemID,
+                sectionID: id,
+                startSeconds: startSeconds,
+                endSeconds: endSeconds,
+                tag: tag,
+                note: note
+            )
+            lastError = nil
+        } catch {
+            lastError = String(describing: error)
+            throw error
+        }
+    }
+
+    func deleteSection(id: UUID) throws {
+        guard let itemID = selectedEntry?.item.id else { return }
+        do {
+            try builder.deleteSongSection(itemID: itemID, sectionID: id)
+            lastError = nil
+        } catch {
+            lastError = String(describing: error)
+            throw error
+        }
+    }
+
+    // MARK: - Detail drafts
+
+    func commitDetail() throws {
+        guard let itemID = selectedEntry?.item.id else { return }
+        let trimmedTitle = titleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmedTitle.isEmpty ? nil : trimmedTitle
+        do {
+            try builder.updateSongDetail(
+                itemID: itemID,
+                titleOverride: title,
+                subtitle: subtitle,
+                brief: brief
+            )
+        } catch {
+            lastError = String(describing: error)
+            throw error
+        }
+        let persisted = builder.detail(for: itemID)
+        applyDraft(persisted)
+        baselineDetail = persisted
+        lastError = nil
+    }
+
+    // MARK: - Cut save
+
+    func saveCut() throws {
+        guard let cutEditor else { return }
+        do {
+            try cutEditor.save()
+            try builder.refresh()
+        } catch {
+            lastError = String(describing: error)
+            throw error
+        }
+        lastError = nil
+        reloadFromBuilder()
+    }
+
+    // MARK: - Helpers
+
+    private func applyDraft(_ detail: SongDetail) {
+        titleOverride = detail.titleOverride ?? ""
+        subtitle = detail.subtitle
+        brief = detail.brief
+    }
+
+    private func draftMatchesBaseline(_ detail: SongDetail) -> Bool {
+        titleOverride == (detail.titleOverride ?? "")
+            && subtitle == detail.subtitle
+            && brief == detail.brief
+    }
+
+    private func clampedTime(_ seconds: Double) -> Double {
+        min(max(seconds, 0), trackDuration)
+    }
+}
