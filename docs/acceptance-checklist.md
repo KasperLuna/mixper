@@ -39,6 +39,32 @@ Notes:
 - Any red drill is a bug in the owning Task 1–12 surface, not something to patch
   inside `AcceptanceTests`.
 
+### Manual UX verification note — Build/Live (agent-assisted, 2026-12-25)
+
+Not an acceptance session; instructor Sessions A/B remain unexecuted and unclaimed.
+Both suites passed on 2026-12-25: `swift test` and `xcodebuild test -scheme
+FitnessPlaylistApp -destination 'platform=macOS'` each ran 191 tests with 0
+failures (only pre-existing test-file `try` and QoS warnings).
+
+Agent-assisted Accessibility smoke against the built app (temporary library,
+restored afterward): verified Show in Finder for managed copy and reference,
+disabled "File missing" row action, cue drag ≥2 s / tag commit / Escape and
+click-away cancel / Add cue at playhead / numeric edit splitting an overlap /
+Undo, Trim selection prompt (Cancel/Discard) and invalid-cut rejection, Block
+create/add-child/select-child, Live entry list with active-cue NOW and current
+expansion, wired output badge, and hold-to-edit (<1.2 s stays Live, ≥1.2 s
+returns to Build).
+
+Not verified visually/audibly: class-distance legibility and theme rendering
+(no screen capture available), complete/held banners, 8 s auto-follow pause,
+wireless warning, and audible cue independence. Build pane minimum is
+1040×680, not 960×680: pane minima total 300+320+420.
+
+Observed failure: "Save cut (forks)" on a track with `cut_id` NULL (the default
+for newly added playlist tracks) fails with `SQLite error 19: FOREIGN KEY
+constraint failed` because the synthetic default cut is not persisted before
+`BuildRepository.editCut` references it as `derived_from_cut_id`.
+
 ---
 
 ## Part 2 — Session A: BPM ground truth (instructor + Mac)
