@@ -207,8 +207,98 @@ final class PlaybackProgramTests: XCTestCase {
 
         XCTAssertEqual(program.items[0].transitionOutSeconds, 0.5, accuracy: 1e-9)
         XCTAssertEqual(program.items[0].fadeOutSeconds, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(program.items[1].fadeInSeconds, 0.5, accuracy: 1e-9)
         XCTAssertEqual(program.programDuration, 20, accuracy: 1e-9)
         XCTAssertEqual(program.mainDuration, 20, accuracy: 1e-9)
+    }
+
+    func testMainDurationExcludesNonPlayableTombstoneWhenNotSkipping() {
+        let playlist = makePlaylist()
+        let trackA = makeTrack()
+        let trackTombstone = makeTrack(status: .deleted)
+        let trackC = makeTrack()
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryTombstone = makeEntry(playlistID: playlist.id, trackID: trackTombstone.id, position: 1)
+        let entryC = makeEntry(playlistID: playlist.id, trackID: trackC.id, position: 2)
+
+        let program = build(
+            playlist: playlist,
+            entries: [entryA, entryTombstone, entryC],
+            tracks: [trackA, trackTombstone, trackC],
+            skipUnavailable: false
+        )
+
+        XCTAssertEqual(program.entries.map(\.id), [entryA.id, entryTombstone.id, entryC.id])
+        XCTAssertTrue(program.entries[1].programItemIndices.isEmpty)
+        XCTAssertEqual(program.mainDuration, 39, accuracy: 1e-9)
+        XCTAssertEqual(program.programDuration, 39, accuracy: 1e-9)
+    }
+
+    func testMainDurationIgnoresFullyCutMain() {
+        let playlist = makePlaylist()
+        let trackA = makeTrack()
+        let trackB = makeTrack()
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        let cut = makeCut(playlistID: playlist.id, entryID: entryA.id, start: 0, end: 20)
+
+        let program = build(
+            playlist: playlist,
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB],
+            edits: [cut]
+        )
+
+        XCTAssertTrue(program.entries[0].programItemIndices.isEmpty)
+        XCTAssertEqual(program.entries[1].programItemIndices, [0])
+        XCTAssertEqual(program.mainDuration, 20, accuracy: 1e-9)
+        XCTAssertEqual(program.programDuration, 20, accuracy: 1e-9)
+    }
+
+    func testMainDurationClampsOverlapAfterHardCutLeavesShortLastChunk() {
+        let playlist = makePlaylist()
+        let trackA = makeTrack()
+        let trackB = makeTrack()
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        let cut = makeCut(playlistID: playlist.id, entryID: entryA.id, start: 10, end: 19.5)
+
+        let program = build(
+            playlist: playlist,
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB],
+            edits: [cut]
+        )
+
+        XCTAssertEqual(program.entries[0].programItemIndices, [0, 1])
+        XCTAssertEqual(program.items[1].durationSeconds, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(program.items[1].transitionOutSeconds, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(program.items[2].fadeInSeconds, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(program.mainDuration, 30, accuracy: 1e-9)
+        XCTAssertEqual(program.programDuration, 30, accuracy: 1e-9)
+    }
+
+    func testMainDurationClampsOverlapAfterLevelSplitsShortLastChunk() {
+        let playlist = makePlaylist()
+        let trackA = makeTrack()
+        let trackB = makeTrack()
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        let level = makeLevel(playlistID: playlist.id, entryID: entryA.id, start: 19.5, end: 20, gainDB: 3)
+
+        let program = build(
+            playlist: playlist,
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB],
+            edits: [level]
+        )
+
+        XCTAssertEqual(program.entries[0].programItemIndices, [0, 1])
+        XCTAssertEqual(program.items[1].durationSeconds, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(program.items[1].transitionOutSeconds, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(program.items[2].fadeInSeconds, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(program.mainDuration, 39.5, accuracy: 1e-9)
+        XCTAssertEqual(program.programDuration, 39.5, accuracy: 1e-9)
     }
 
     func testFadeOutInDoesNotReduceDuration() {

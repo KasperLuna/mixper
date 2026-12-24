@@ -138,13 +138,21 @@ enum PlaybackProgramBuilder {
         }
         let programDuration = max(itemTotal - overlapTotal, 0)
 
-        let effectiveDurations = Dictionary(
-            uniqueKeysWithValues: programEntries.map { ($0.entry.id, $0.effectiveDuration) }
-        )
-        let mainDuration = PlaylistTiming.mainWallClockDuration(
-            entries: programEntries.map(\.entry),
-            effectiveDurations: effectiveDurations
-        )
+        let mainChunks = playable.filter { $0.entry.role == .main }
+        var mainItemTotal = 0.0
+        for entry in mainChunks {
+            for index in entry.programItemIndices {
+                mainItemTotal += items[index].durationSeconds
+            }
+        }
+        var mainOverlapTotal = 0.0
+        for (index, entry) in playable.enumerated() where index + 1 < playable.count {
+            let next = playable[index + 1]
+            guard entry.entry.role == .main, next.entry.role == .main,
+                  let lastIndex = entry.programItemIndices.last else { continue }
+            mainOverlapTotal += max(items[lastIndex].transitionOutSeconds, 0)
+        }
+        let mainDuration = max(mainItemTotal - mainOverlapTotal, 0)
 
         return PlaybackProgram(
             items: items,
@@ -261,15 +269,7 @@ enum PlaybackProgramBuilder {
 
         for (position, programEntry) in playable.enumerated() {
             let indices = programEntry.programItemIndices
-            guard let firstIndex = indices.first, let lastIndex = indices.last else { continue }
-
-            if position > 0 {
-                let incomingJoin = playable[position - 1].join
-                items[firstIndex].fadeInSeconds = fadeIn(
-                    join: incomingJoin,
-                    duration: items[firstIndex].durationSeconds
-                )
-            }
+            guard let lastIndex = indices.last else { continue }
 
             guard position + 1 < playable.count else { continue }
             let outgoingJoin = programEntry.join
@@ -278,19 +278,25 @@ enum PlaybackProgramBuilder {
 
             switch outgoingJoin.mode {
             case .crossfade:
-                items[lastIndex].fadeOutSeconds = fadeOut(
-                    join: outgoingJoin,
-                    duration: items[lastIndex].durationSeconds
-                )
-                items[lastIndex].transitionOutSeconds = PlaylistTiming.joinOverlap(
+                let overlap = PlaylistTiming.joinOverlap(
                     join: outgoingJoin,
                     outgoingEffectiveDuration: items[lastIndex].durationSeconds,
                     incomingEffectiveDuration: items[nextFirstIndex].durationSeconds
                 )
+                items[lastIndex].fadeOutSeconds = fadeOut(
+                    join: outgoingJoin,
+                    duration: items[lastIndex].durationSeconds
+                )
+                items[lastIndex].transitionOutSeconds = overlap
+                items[nextFirstIndex].fadeInSeconds = overlap
             case .fadeOutIn:
                 items[lastIndex].fadeOutSeconds = fadeOut(
                     join: outgoingJoin,
                     duration: items[lastIndex].durationSeconds
+                )
+                items[nextFirstIndex].fadeInSeconds = fadeIn(
+                    join: outgoingJoin,
+                    duration: items[nextFirstIndex].durationSeconds
                 )
             case .hardCut:
                 break
