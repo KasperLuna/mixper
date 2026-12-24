@@ -282,6 +282,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private let playbackEngine: PlaybackControlling
     private let liveSessionFactory: LiveSessionFactory?
     private var analysesByTrack: [UUID: AudioAnalysis] = [:]
+    private var beatsByTrack: [UUID: [Beat]] = [:]
     private var peaksByContentSHA: [String: WaveformPeaks] = [:]
     private var history = PlaylistHistory<PlaylistSnapshot>()
     private var analysisMonitorCancellable: AnyCancellable?
@@ -294,6 +295,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private var livePlanTraversal: LiveTraversal?
     private var livePlanPlaylistName: String?
     private var livePlanSkipUnavailable: Bool?
+    private var pendingRestoreHold = false
     private var editReturnBaseline: (entryID: UUID, sourceSeconds: Double)?
 
     init(
@@ -355,14 +357,14 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         if let analysisMonitor {
             analysisMonitorCancellable = analysisMonitor.objectWillChange.sink { [weak self] _ in
                 Task { @MainActor in
-                    self?.refreshWaveformAvailability()
+                    self?.refreshTrackCatalog()
                 }
             }
         }
         if let waveformAvailabilityPublisher {
             waveformAvailabilityCancellable = waveformAvailabilityPublisher.sink { [weak self] _ in
                 Task { @MainActor in
-                    self?.refreshWaveformAvailability()
+                    self?.refreshTrackCatalog()
                 }
             }
         }
@@ -405,14 +407,42 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         do {
             let analysesByHash = try analysisStore.loadLatestAnalyses()
             var mapped: [UUID: AudioAnalysis] = [:]
+            var beats: [UUID: [Beat]] = [:]
             for track in tracksByID.values {
                 if let analysis = analysesByHash[track.contentSHA256] {
                     mapped[track.id] = analysis
                 }
+                if let trackBeats = try? repository.loadBeats(
+                    contentSHA256: track.contentSHA256
+                ), !trackBeats.isEmpty {
+                    beats[track.id] = trackBeats
+                }
             }
             analysesByTrack = mapped
+            beatsByTrack = beats
         } catch {
             analysesByTrack = [:]
+            beatsByTrack = [:]
+        }
+    }
+
+    /// Refreshes Tracks/analyses/beat grids while keeping Playlist snapshot,
+    /// session undo/redo history, selection, popover, and playhead intact.
+    func refreshTrackCatalog() {
+        reloadTracksAndAnalyses()
+        refreshSelectedWaveformFromCatalog()
+    }
+
+    private func refreshSelectedWaveformFromCatalog() {
+        guard let entryID = selectedEntryID,
+              let entry = snapshot.entries.first(where: { $0.id == entryID }) else { return }
+        guard let track = tracksByID[entry.trackID] else { return }
+        if waveformEditor.track != track {
+            waveformEditor.track = track
+        }
+        let peaks = loadPeaks(for: track)
+        if waveformEditor.peaks != peaks {
+            waveformEditor.peaks = peaks
         }
     }
 
@@ -444,7 +474,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 persistencePayload(restored, changingSegments: changedSegments)
             )
         } catch {
-            _ = history.redo(current: snapshot)
+            _ = history.redo(current: restored)
             errorMessage = "Could not undo: \(error.localizedDescription)"
             return
         }
@@ -466,7 +496,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 persistencePayload(restored, changingSegments: changedSegments)
             )
         } catch {
-            _ = history.undo(current: snapshot)
+            _ = history.undo(current: restored)
             errorMessage = "Could not redo: \(error.localizedDescription)"
             return
         }
@@ -749,6 +779,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             cues: snapshot.cues,
             edits: snapshot.edits,
             analyses: analysesByTrack,
+            beatsByTrack: beatsByTrack,
             skipUnavailable: false
         )
         guard program.entries.contains(where: { $0.id == entry.id }) else { return nil }
@@ -1861,15 +1892,33 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             if lhs.position != rhs.position { return lhs.position < rhs.position }
             return lhs.id.uuidString < rhs.id.uuidString
         }
-        let durations = Dictionary(uniqueKeysWithValues: ordered.map { entry in
-            let available = tracksByID[entry.trackID]?.status == .present
-            return (entry.id, available ? effectiveDuration(for: entry.id) : 0)
+        let program = playbackProgram(skipUnavailable: true)
+        let items = program.items
+        var durations: [UUID: Double] = [:]
+        var boundaries: [UUID: PlaylistChunkBoundaries] = [:]
+        var resolvedJoins: [UUID: Join] = [:]
+        for entry in program.entries {
+            resolvedJoins[entry.id] = entry.join
+            let chunks = entry.programItemIndices.filter { items.indices.contains($0) }
+            guard let first = chunks.first, let last = chunks.last else { continue }
+            durations[entry.id] = chunks.reduce(0.0) { total, index in
+                total + max(items[index].durationSeconds, 0)
+            }
+            boundaries[entry.id] = PlaylistChunkBoundaries(
+                firstChunkDuration: max(items[first].durationSeconds, 0),
+                lastChunkDuration: max(items[last].durationSeconds, 0)
+            )
+        }
+        let allDurations = Dictionary(uniqueKeysWithValues: ordered.map { entry in
+            (entry.id, durations[entry.id] ?? 0)
         })
         return PlaylistTiming.classClock(
             entries: ordered,
-            effectiveDurations: durations,
+            effectiveDurations: allDurations,
             currentEntryID: entryID,
-            effectivePosition: effectivePosition
+            effectivePosition: effectivePosition,
+            chunkBoundaries: boundaries,
+            resolvedJoins: resolvedJoins
         )
     }
 
@@ -1932,6 +1981,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             cues: snapshot.cues,
             edits: snapshot.edits,
             analyses: analysesByTrack,
+            beatsByTrack: beatsByTrack,
             skipUnavailable: skipUnavailable
         )
     }
@@ -1965,15 +2015,22 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     func continueWithoutUnavailable() {
         guard let dialog = preflightDialog, dialog.canContinueWithoutUnavailable else { return }
         preflightDialog = nil
-        enterLive(skipUnavailable: true)
+        if pendingRestoreHold {
+            pendingRestoreHold = false
+            _ = restoreLiveHold(skipUnavailable: true)
+        } else {
+            enterLive(skipUnavailable: true)
+        }
     }
 
     func dismissPreflightDialog() {
         preflightDialog = nil
+        pendingRestoreHold = false
     }
 
     func requestEditMode() {
         preflightDialog = nil
+        pendingRestoreHold = false
         guard mode == .live else { return }
         returnToEditFromLive()
     }
@@ -2044,6 +2101,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             return
         }
         let hadLiveSession = liveViewModel != nil
+        let existingLive = liveViewModel
         // Compare the rebuilt program/traversal, not only the Playlist snapshot:
         // Track availability/status (deleted, missing, relinked) lives outside
         // the snapshot, so skip/relink changes must still invalidate the plan.
@@ -2076,7 +2134,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 && abs(baseline.sourceSeconds - editPreview.sourcePosition) < 0.01
         }()
         let seed: LivePosition?
-        if hadLiveSession && baselineUnchanged {
+        if existingLive == nil || (hadLiveSession && baselineUnchanged) {
+            seed = nil
+        } else if live.isComplete {
             seed = nil
         } else {
             seed = editSeed(for: plan)
@@ -2096,6 +2156,27 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             entryID: selectedEntryID,
             effectivePosition: max(raw, 0)
         )
+    }
+
+    /// Presents the preflight dialog for a launch restore when unavailable
+    /// entries exist, so restore never silently skips tombstones. Returns true
+    /// when a dialog was presented.
+    @discardableResult
+    func presentRestorePreflightIfNeeded() -> Bool {
+        let result = preflight()
+        guard !result.unavailableEntryIDs.isEmpty else { return false }
+        pendingRestoreHold = true
+        preflightDialog = makePreflightDialog(from: result)
+        return true
+    }
+
+    /// Returns whether the journaled logical entry still exists in this
+    /// Playlist and is not a tombstone.
+    func journaledEntryIsPlayable(entryID: UUID) -> Bool {
+        guard let entry = snapshot.entries.first(where: { $0.id == entryID }) else {
+            return false
+        }
+        return tracksByID[entry.trackID]?.status == .present
     }
 
     /// Attaches a launch-restored Live hold. Uses the injected session factory
@@ -2127,10 +2208,16 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             return liveSessionFactory(plan)
         }
         let journal = PlaybackJournal(store: store)
+        let outputProvider = SystemOutputDeviceProvider()
+        let trackRepository = repository
         let controller = RecoveryController(
             engine: playbackEngine,
             journal: journal,
-            clock: DispatchRecoveryClock()
+            clock: DispatchRecoveryClock(),
+            trackName: { trackID in
+                (try? trackRepository.loadTrack(id: trackID))?.title
+            },
+            outputName: { outputProvider.currentOutput().name }
         )
         return LiveViewModel(
             controller: controller,
@@ -2165,6 +2252,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             cues: snapshot.cues,
             segmentsByTrack: snapshot.segmentsByTrack,
             edits: snapshot.edits,
+            analyses: analysesByTrack,
+            autoNormalize: snapshot.playlist.autoNormalize,
             skipUnavailable: skipUnavailable
         )
         return LiveLaunchPlan(
@@ -2205,13 +2294,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     private func trackDuration(forTrackID trackID: UUID) -> Double? {
-        var track = tracksByID[trackID]
-        if track == nil {
-            track = try? repository.loadTrack(id: trackID)
-            if let loaded = track {
-                tracksByID[trackID] = loaded
-            }
-        }
+        let track = tracksByID[trackID] ?? (try? repository.loadTrack(id: trackID))
         guard let track,
               track.sampleRate.isFinite,
               track.sampleRate > 0,

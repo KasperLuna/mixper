@@ -76,6 +76,12 @@ struct ManifestTrack: Codable, Equatable {
         case reference
     }
 
+    enum Availability: String, Codable, Equatable {
+        case present
+        case missing
+        case deleted
+    }
+
     var id: UUID
     var contentSHA256: String
     var storageMode: Storage
@@ -89,6 +95,62 @@ struct ManifestTrack: Codable, Equatable {
     var durationFrames: Int64
     var sampleRate: Double
     var channelCount: Int
+    var status: Availability
+
+    init(
+        id: UUID,
+        contentSHA256: String,
+        storageMode: Storage,
+        relativePath: String?,
+        sourcePath: String?,
+        title: String,
+        artist: String,
+        album: String?,
+        year: Int?,
+        genre: String?,
+        durationFrames: Int64,
+        sampleRate: Double,
+        channelCount: Int,
+        status: Availability = .present
+    ) {
+        self.id = id
+        self.contentSHA256 = contentSHA256
+        self.storageMode = storageMode
+        self.relativePath = relativePath
+        self.sourcePath = sourcePath
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.year = year
+        self.genre = genre
+        self.durationFrames = durationFrames
+        self.sampleRate = sampleRate
+        self.channelCount = channelCount
+        self.status = status
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        contentSHA256 = try container.decode(String.self, forKey: .contentSHA256)
+        storageMode = try container.decode(Storage.self, forKey: .storageMode)
+        relativePath = try container.decodeIfPresent(String.self, forKey: .relativePath)
+        sourcePath = try container.decodeIfPresent(String.self, forKey: .sourcePath)
+        title = try container.decode(String.self, forKey: .title)
+        artist = try container.decode(String.self, forKey: .artist)
+        album = try container.decodeIfPresent(String.self, forKey: .album)
+        year = try container.decodeIfPresent(Int.self, forKey: .year)
+        genre = try container.decodeIfPresent(String.self, forKey: .genre)
+        durationFrames = try container.decode(Int64.self, forKey: .durationFrames)
+        sampleRate = try container.decode(Double.self, forKey: .sampleRate)
+        channelCount = try container.decode(Int.self, forKey: .channelCount)
+        status = try container.decodeIfPresent(Availability.self, forKey: .status) ?? .present
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, contentSHA256, storageMode, relativePath, sourcePath, title, artist,
+             album, year, genre, durationFrames, sampleRate, channelCount, status
+    }
 }
 
 struct ManifestPlaylist: Codable, Equatable {
@@ -322,7 +384,8 @@ struct ExportBundle {
                     genre: track.genre,
                     durationFrames: track.durationFrames,
                     sampleRate: track.sampleRate,
-                    channelCount: track.channelCount
+                    channelCount: track.channelCount,
+                    status: ManifestTrack.Availability(rawValue: track.status) ?? .present
                 )
             )
 
@@ -513,7 +576,9 @@ struct ExportBundle {
                         ))
                     }
                 }
-                if actualHash != track.contentSHA256 {
+                let missingAllowedForUnavailable = track.status != .present
+                    && actualHash == nil
+                if actualHash != track.contentSHA256 && !missingAllowedForUnavailable {
                     summary.managedAudioFailures.append(
                         ManagedAudioFailure(
                             trackID: track.id,
@@ -819,6 +884,7 @@ struct ExportBundle {
         var storageMode: String
         var sourcePath: String
         var fileRelPath: String?
+        var status: String
     }
 
     private func loadTrackRows() throws -> [TrackRow] {
@@ -841,7 +907,8 @@ struct ExportBundle {
                     channelCount: row["channel_count"],
                     storageMode: row["storage_mode"],
                     sourcePath: row["source_path"],
-                    fileRelPath: row["file_rel_path"]
+                    fileRelPath: row["file_rel_path"],
+                    status: row["status"]
                 )
             }
         }

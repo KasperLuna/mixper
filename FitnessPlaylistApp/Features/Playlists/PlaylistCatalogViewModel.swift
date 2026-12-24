@@ -29,6 +29,7 @@ final class PlaylistCatalogViewModel: ObservableObject {
     private let playlistRepository: PlaylistRepository
     private let artworkCache: ArtworkCache?
     private var tracksByID: [UUID: Track] = [:]
+    private var beatsByTrack: [UUID: [Beat]] = [:]
 
     init(
         store: LibraryStore,
@@ -56,6 +57,15 @@ final class PlaylistCatalogViewModel: ObservableObject {
             let snapshots = try playlistRepository.loadAllSnapshots()
             let tracks = try repository.loadTracks(includeUnavailable: true)
             tracksByID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+            var beats: [UUID: [Beat]] = [:]
+            for track in tracks {
+                if let trackBeats = try? repository.loadBeats(
+                    contentSHA256: track.contentSHA256
+                ), !trackBeats.isEmpty {
+                    beats[track.id] = trackBeats
+                }
+            }
+            beatsByTrack = beats
             cards = snapshots.map(makeCard)
             errorMessage = nil
         } catch {
@@ -83,6 +93,7 @@ final class PlaylistCatalogViewModel: ObservableObject {
             cues: snapshot.cues,
             edits: snapshot.edits,
             analyses: [:],
+            beatsByTrack: beatsByTrack,
             skipUnavailable: true
         )
         return PlaylistCatalogCard(

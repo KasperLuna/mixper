@@ -101,6 +101,12 @@ final class LiveTests: XCTestCase {
         func currentOutput() -> LiveOutputInfo { info }
     }
 
+    private final class MutableOutput: LiveOutputProviding {
+        var info: LiveOutputInfo
+        init(_ info: LiveOutputInfo) { self.info = info }
+        func currentOutput() -> LiveOutputInfo { info }
+    }
+
     private final class TestClock {
         var now = Date(timeIntervalSinceReferenceDate: 0)
     }
@@ -224,7 +230,8 @@ final class LiveTests: XCTestCase {
             sourceMapping: mapping,
             programItemIndices: [],
             isTombstone: isTombstone,
-            isSkipped: isTombstone
+            isSkipped: isTombstone,
+            autoGainDB: nil
         )
     }
 
@@ -232,6 +239,7 @@ final class LiveTests: XCTestCase {
         entries: [PlaylistEntry],
         tracks: [Track],
         edits: [PlaylistEdit] = [],
+        analyses: [UUID: AudioAnalysis] = [:],
         skipUnavailable: Bool = false
     ) -> PlaybackProgram {
         PlaybackProgramBuilder.build(
@@ -241,7 +249,7 @@ final class LiveTests: XCTestCase {
             segments: [:],
             cues: [],
             edits: edits,
-            analyses: [:],
+            analyses: analyses,
             skipUnavailable: skipUnavailable
         )
     }
@@ -250,15 +258,36 @@ final class LiveTests: XCTestCase {
         PlaybackJournal(store: try LibraryStore.makeInMemoryForTesting())
     }
 
+    private func makeFailingJournal() throws -> PlaybackJournal {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        try store.dbWriter.write { db in
+            try db.execute(sql: "DROP TABLE playback_state")
+        }
+        return PlaybackJournal(store: store, assertOnError: false)
+    }
+
     private func makeViewModel(
         program: PlaybackProgram?,
         engine: FakeEngine,
-        journal: PlaybackJournal,
+        journal: PlaybackJournal? = nil,
         traversal: LiveTraversal? = nil,
         output: LiveOutputInfo = LiveOutputInfo(name: "System output", kind: .wired),
+        outputProvider: LiveOutputProviding? = nil,
         clock: TestClock = TestClock()
     ) -> LiveViewModel {
-        let recovery = RecoveryController(engine: engine, journal: journal, clock: NoopClock())
+        let resolvedJournal: PlaybackJournal
+        if let journal {
+            resolvedJournal = journal
+        } else {
+            resolvedJournal = try! PlaybackJournal(store: LibraryStore.makeInMemoryForTesting())
+        }
+        let provider = outputProvider ?? FakeOutput(info: output)
+        let recovery = RecoveryController(
+            engine: engine,
+            journal: resolvedJournal,
+            clock: NoopClock(),
+            outputName: { provider.currentOutput().name }
+        )
         let resolvedTraversal: LiveTraversal
         if let traversal {
             resolvedTraversal = traversal
@@ -277,7 +306,7 @@ final class LiveTests: XCTestCase {
                 notes: "",
                 traversal: resolvedTraversal
             ),
-            outputProvider: FakeOutput(info: output),
+            outputProvider: provider,
             sleep: FakeSleep(),
             now: { clock.now }
         )
@@ -1172,5 +1201,146 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(engine3.playCount, 0)
         XCTAssertEqual(viewModel3.currentEffectivePosition, 0, accuracy: 1e-9)
         XCTAssertEqual(viewModel3.currentSourceSeconds, 0, accuracy: 1e-9)
+    }
+
+
+    // MARK: - Final review fix-wave regressions
+
+    func testJournalSaveFailureBannerIsAlarmWithJournalReason() throws {
+        let engine = FakeEngine()
+        let journal = try makeFailingJournal()
+        let track = makeTrack(durationSeconds: 30)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let viewModel = makeViewModel(program: program, engine: engine, journal: journal)
+
+        viewModel.beginLive()
+
+        let state = viewModel.viewState
+        XCTAssertEqual(state.banner.kind, .interruption)
+        XCTAssertTrue(state.banner.isAlarm)
+        XCTAssertTrue(
+            state.banner.message?.lowercased().contains("journal") ?? false,
+            state.banner.message ?? ""
+        )
+        XCTAssertEqual(engine.playCount, 0, "prepare never plays audio")
+    }
+
+    func testDeviceChangeNamesOutputAndRefreshesBadgeWhileHeld() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(durationSeconds: 60)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let provider = MutableOutput(
+            LiveOutputInfo(name: "USB DAC", kind: .wired)
+        )
+        let viewModel = makeViewModel(
+            program: program,
+            engine: engine,
+            journal: journal,
+            outputProvider: provider
+        )
+        viewModel.beginLive()
+        viewModel.resume()
+        XCTAssertEqual(viewModel.output.name, "USB DAC")
+        XCTAssertEqual(viewModel.output.latencyClass, "wired — low latency")
+
+        provider.info = LiveOutputInfo(name: "AirPods Pro", kind: .bluetooth)
+        engine.fire(.deviceChanged)
+        viewModel.tick()
+
+        XCTAssertEqual(viewModel.output.name, "AirPods Pro")
+        XCTAssertTrue(viewModel.isWireless)
+        let state = viewModel.viewState
+        XCTAssertEqual(state.outputName, "AirPods Pro")
+        XCTAssertTrue(state.banner.isAlarm)
+        XCTAssertTrue(
+            state.banner.message?.contains("AirPods Pro") ?? false,
+            state.banner.message ?? ""
+        )
+        XCTAssertTrue(state.banner.message?.contains("0:00") ?? false)
+    }
+
+    func testReplaceProgramPreservesCompleteFromEditRoundTrip() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(durationSeconds: 30)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let viewModel = makeViewModel(program: program, engine: engine, journal: journal)
+        viewModel.beginLive()
+        viewModel.resume()
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 30
+        engine.isPlaying = false
+        viewModel.tick()
+        viewModel.tick()
+        XCTAssertEqual(viewModel.state, .complete)
+
+        let cut = makeCut(playlistID: playlistID, entryID: entry.id, start: 5, end: 10)
+        let editedProgram = buildProgram(entries: [entry], tracks: [track], edits: [cut])
+        let info = LiveProgramInfo(
+            playlistName: "Morning Class",
+            notes: "",
+            traversal: LiveTraversal.make(program: editedProgram, skipUnavailable: true)
+        )
+        viewModel.replaceProgram(editedProgram, info: info)
+
+        XCTAssertEqual(viewModel.state, .complete)
+        XCTAssertEqual(engine.playCount, 1)
+    }
+
+    func testLiveViewStateShowsAutoGainOnRowsAndCueSheet() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(title: "Main", durationSeconds: 20)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let analysis = AudioAnalysis(
+            contentSHA256: track.contentSHA256,
+            analyzerVersion: "test",
+            bpmTag: nil,
+            bpmDetected: nil,
+            bpmEffective: nil,
+            bpmState: .unmeasured,
+            bpmLocked: false,
+            octaveAmbiguous: false,
+            integratedLUFS: -20,
+            truePeakDBTP: -2,
+            appliedGainDB: 3.5,
+            peakLimited: false,
+            loudnessShortfallLU: nil
+        )
+        let analyses = [track.id: analysis]
+        let program = buildProgram(entries: [entry], tracks: [track], analyses: analyses)
+        XCTAssertEqual(program.entries.first?.autoGainDB ?? 0, 3.5, accuracy: 0.0001)
+        let traversal = LiveTraversal.make(
+            program: program,
+            playlistEntries: [entry],
+            tracks: [track.id: track],
+            analyses: analyses,
+            autoNormalize: true,
+            skipUnavailable: true
+        )
+        let viewModel = makeViewModel(
+            program: program,
+            engine: engine,
+            journal: journal,
+            traversal: traversal
+        )
+        viewModel.beginLive()
+        let state = viewModel.viewState
+        XCTAssertEqual(state.entries.first?.autoGainDB ?? 0, 3.5, accuracy: 0.0001)
+        XCTAssertEqual(state.cueSheet.first?.autoGainDB ?? 0, 3.5, accuracy: 0.0001)
+
+        let offTraversal = LiveTraversal.make(
+            program: program,
+            playlistEntries: [entry],
+            tracks: [track.id: track],
+            analyses: analyses,
+            autoNormalize: false,
+            skipUnavailable: true
+        )
+        XCTAssertNil(offTraversal.entries.first?.autoGainDB)
     }
 }

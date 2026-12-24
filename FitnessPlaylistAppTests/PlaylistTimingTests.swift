@@ -165,4 +165,56 @@ final class PlaylistTimingTests: XCTestCase {
         XCTAssertEqual(label.editText, "0:10")
         XCTAssertEqual(label.liveText, "0:10")
     }
+
+
+    func testMainWallClockDurationUsesChunkBoundariesAndResolvedJoin() {
+        let mainA = PlaylistEntry(
+            id: UUID(),
+            playlistID: p,
+            trackID: UUID(),
+            role: .main,
+            position: 0,
+            titleOverride: nil,
+            subtitle: "",
+            brief: "",
+            join: Join(mode: .crossfade, outSeconds: 2, inSeconds: 2, beatSnap: false)
+        )
+        let mainB = PlaylistEntry(
+            id: UUID(),
+            playlistID: p,
+            trackID: UUID(),
+            role: .main,
+            position: 1,
+            titleOverride: nil,
+            subtitle: "",
+            brief: "",
+            join: .crossfade1s
+        )
+        let total = PlaylistTiming.mainWallClockDuration(
+            entries: [mainA, mainB],
+            effectiveDurations: [mainA.id: 4, mainB.id: 4],
+            chunkBoundaries: [
+                mainA.id: PlaylistChunkBoundaries(firstChunkDuration: 3.5, lastChunkDuration: 0.5),
+                mainB.id: PlaylistChunkBoundaries(firstChunkDuration: 4, lastChunkDuration: 4)
+            ]
+        )
+        XCTAssertEqual(total, 7.5, accuracy: 1e-9)
+
+        let beatSnapped = PlaylistTiming.resolvedJoin(
+            Join(mode: .crossfade, outSeconds: 4, inSeconds: 4, beatSnap: true),
+            beats: [
+                Beat(timeSeconds: 0, isDownbeat: true),
+                Beat(timeSeconds: 0.46875, isDownbeat: false)
+            ]
+        )
+        XCTAssertEqual(beatSnapped.outSeconds, 4.21875, accuracy: 1e-9)
+        XCTAssertEqual(
+            PlaylistTiming.resolvedJoin(
+                Join(mode: .crossfade, outSeconds: 4, inSeconds: 4, beatSnap: true),
+                beats: []
+            ).outSeconds,
+            4,
+            accuracy: 1e-9
+        )
+    }
 }

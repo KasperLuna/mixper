@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 @testable import FitnessPlaylistApp
 
 @MainActor
@@ -19,6 +20,27 @@ final class SourceFolderTests: XCTestCase {
 
     private final class LiveFlag {
         var isActive = false
+    }
+
+    private struct FixtureBPMDetector: BPMDetecting {
+        var analyzerVersion: String = "fixture-bpm-v1"
+        func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {}
+        func finish() throws -> BPMResult {
+            BPMResult(
+                beats: [Beat(timeSeconds: 0.1, isDownbeat: true)],
+                bpmDetected: 128,
+                confidence: .high,
+                octaveAmbiguous: false
+            )
+        }
+    }
+
+    private struct FixtureLoudness: LoudnessMeasuring {
+        var analyzerVersion: String = "fixture-loudness-v1"
+        func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {}
+        func finish() throws -> LoudnessResult {
+            LoudnessResult(integratedLUFS: -14, truePeakDBTP: -1)
+        }
     }
 
     private final class SummaryCollector {
@@ -420,5 +442,117 @@ final class SourceFolderTests: XCTestCase {
         try await coordinator.addFolder(url: folder, mode: .reference)
 
         XCTAssertEqual(queue.snapshot().queued, 1)
+    }
+
+
+    func testRescanRevivesDeletedTrackPreservingMetadataSegmentsCuesAndEdits() async throws {
+        let environment = try makeEnvironment()
+        let folder = try makeFolder(environment, name: "Revive")
+        try copyFixture("tone.wav", to: folder.appendingPathComponent("a.wav"))
+        let queue = AnalysisQueue(
+            store: environment.store,
+            libraryRoot: environment.libraryRoot,
+            analyzerVersion: "fixture-v1",
+            bpmDetectorFactory: { FixtureBPMDetector() },
+            loudnessMeasurerFactory: { FixtureLoudness() }
+        )
+        let coordinator = SourceFolderCoordinator(
+            store: environment.store,
+            libraryRoot: environment.libraryRoot,
+            importer: environment.importer,
+            analysisQueue: queue
+        )
+        let collector = SummaryCollector()
+        coordinator.onImportSummary = { collector.summaries.append($0) }
+
+        try await coordinator.addFolder(url: folder, mode: .reference)
+        queue.waitUntilIdle()
+        let track = try XCTUnwrap(try environment.repository.loadTracks().first)
+        let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
+
+        let segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: 0.02,
+            endSeconds: 0.10,
+            name: "Build",
+            tag: .build
+        )
+        try environment.repository.saveSegments(trackID: track.id, segments: [segment])
+        let playlistRepository = PlaylistRepository(store: environment.store)
+        let playlist = try playlistRepository.createPlaylist(name: "Class")
+        let entry = PlaylistEntry(
+            id: UUID(),
+            playlistID: playlist.id,
+            trackID: track.id,
+            role: .main,
+            position: 0,
+            titleOverride: "Saved Title",
+            subtitle: "Sub",
+            brief: "Brief",
+            join: .crossfade1s
+        )
+        let cue = PlaylistCue(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            startSeconds: 0.05,
+            endSeconds: nil,
+            text: "Cue",
+            tag: .drop
+        )
+        let edit = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            kind: .hardCut,
+            startSeconds: 0.04,
+            endSeconds: 0.08,
+            gainDB: 0
+        )
+        try playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: [entry],
+                cues: [cue],
+                edits: [edit],
+                segmentsByTrack: [track.id: [segment]]
+            )
+        )
+        let originalSnapshot = try playlistRepository.loadSnapshot(playlistID: playlist.id)
+
+        try environment.repository.markTrackDeleted(id: track.id)
+        try await environment.store.dbWriter.write { db in
+            try db.execute(
+                sql: "DELETE FROM audio_analysis WHERE content_sha256 = ?",
+                arguments: [track.contentSHA256]
+            )
+        }
+        let summariesBefore = collector.summaries.count
+        await coordinator.scanNow(id: folderID)
+        queue.waitUntilIdle()
+
+        XCTAssertEqual(collector.summaries.count, summariesBefore + 1)
+        let summary = try XCTUnwrap(collector.latest)
+        XCTAssertEqual(summary.revivedTrackIDs, [track.id])
+        XCTAssertTrue(summary.importedTrackIDs.isEmpty)
+
+        let revived = try XCTUnwrap(try environment.repository.loadTrack(id: track.id))
+        XCTAssertEqual(revived.status, .present)
+        XCTAssertEqual(revived.title, track.title)
+        XCTAssertEqual(revived.contentSHA256, track.contentSHA256)
+        XCTAssertEqual(try environment.repository.loadSegments(trackID: track.id), [segment])
+        XCTAssertEqual(
+            try playlistRepository.loadSnapshot(playlistID: playlist.id),
+            originalSnapshot
+        )
+        let analysisCount = try await environment.store.dbWriter.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM audio_analysis WHERE content_sha256 = ?",
+                arguments: [track.contentSHA256]
+            ) ?? 0
+        }
+        XCTAssertGreaterThan(analysisCount, 0, "revived Track is re-enqueued for analysis")
     }
 }

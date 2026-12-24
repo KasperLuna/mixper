@@ -555,4 +555,71 @@ final class LiveTraversalTests: XCTestCase {
         )
         XCTAssertFalse(traversal.playableEntries.contains { $0.id == mainB.id })
     }
+
+
+    // MARK: - Final review fix-wave regressions
+
+    func testChunkLocationAtBoundarySelectsNextChunkZero() throws {
+        let playlist = makePlaylist()
+        let track = makeTrack(durationSeconds: 20)
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlist.id, entryID: entry.id, start: 5, end: 10)
+        let program = build(
+            playlist: playlist,
+            entries: [entry],
+            tracks: [track],
+            edits: [cut]
+        )
+        let traversal = LiveTraversal.make(program: program, skipUnavailable: true)
+        // Two chunks: 5s and 10s. Effective 5 is the start of chunk 2.
+        let location = try XCTUnwrap(
+            traversal.chunkLocation(entryID: entry.id, effectivePosition: 5)
+        )
+        XCTAssertEqual(location.chunkIndex, 1)
+        XCTAssertEqual(location.localPosition, 0, accuracy: 1e-9)
+        let end = try XCTUnwrap(
+            traversal.chunkLocation(entryID: entry.id, effectivePosition: 15)
+        )
+        XCTAssertEqual(end.chunkIndex, 1)
+        XCTAssertEqual(end.localPosition, 10, accuracy: 1e-9)
+    }
+
+    func testClassRemainingClampsLongCrossfadeToShortEdgeChunk() throws {
+        let playlist = makePlaylist()
+        let trackA = makeTrack(durationSeconds: 4)
+        let trackB = makeTrack(durationSeconds: 4)
+        let crossfade2 = Join(mode: .crossfade, outSeconds: 2, inSeconds: 2, beatSnap: false)
+        let entryA = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackA.id,
+            position: 0,
+            join: crossfade2
+        )
+        let entryB = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackB.id,
+            position: 1,
+            join: crossfade2
+        )
+        let cut = makeCut(playlistID: playlist.id, entryID: entryA.id, start: 2, end: 3.5)
+        let program = build(
+            playlist: playlist,
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB],
+            edits: [cut]
+        )
+        let traversal = LiveTraversal.make(program: program, skipUnavailable: true)
+
+        XCTAssertEqual(program.mainDuration, 6.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            traversal.classRemaining(entryID: entryA.id, effectivePosition: 0),
+            6.0,
+            accuracy: 1e-9
+        )
+        XCTAssertEqual(
+            traversal.classRemaining(entryID: entryB.id, effectivePosition: 0),
+            4,
+            accuracy: 1e-9
+        )
+    }
 }

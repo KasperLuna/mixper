@@ -42,7 +42,7 @@ struct LiveOutputInfo: Equatable {
         switch kind {
         case .bluetooth: return "wireless — latency"
         case .airplay: return "wireless — high latency"
-        case .wired: return "wired"
+        case .wired: return "wired — low latency"
         case .unknown: return "unknown latency"
         }
     }
@@ -213,6 +213,7 @@ struct LiveTracklistRow: Identifiable, Equatable {
     let isUnavailable: Bool
     let isSkipped: Bool
     let cautionText: String?
+    let autoGainDB: Double?
 }
 
 struct LiveCueSheetEntry: Identifiable, Equatable {
@@ -225,6 +226,7 @@ struct LiveCueSheetEntry: Identifiable, Equatable {
     let isUnavailable: Bool
     let isSkipped: Bool
     let cautionText: String?
+    let autoGainDB: Double?
     let cues: [LiveCueRow]
     let heroText: String
     let activeCueText: String?
@@ -288,6 +290,7 @@ final class LiveViewModel: ObservableObject {
     static let followPauseSeconds: TimeInterval = 8
     private static let pollInterval: TimeInterval = 0.2
     private static let endEpsilon: Double = 0.05
+    private static let boundaryEpsilon: Double = 0.000_001
 
     @Published private(set) var state: State = .complete
     @Published private(set) var currentTitle: String = ""
@@ -460,6 +463,16 @@ final class LiveViewModel: ObservableObject {
                   effectivePosition: target.effectivePosition
               ) else { return false }
         lastEndObservation = nil
+        if isEndOfLastChunk(
+            chunkIndex: location.chunkIndex,
+            localPosition: location.localPosition
+        ) {
+            lastPosition = (target.entryID, target.effectivePosition)
+            state = .complete
+            holdKind = .ready
+            refresh()
+            return true
+        }
         controller.prepareLive(
             playlistID: playlistID,
             program: program.items,
@@ -468,9 +481,16 @@ final class LiveViewModel: ObservableObject {
         )
         lastPosition = (target.entryID, target.effectivePosition)
         state = Self.map(controller.state)
-        holdKind = .ready
+        holdKind = controller.holdAlarm ? .interruption : .ready
         refresh()
         return true
+    }
+
+    private func isEndOfLastChunk(chunkIndex: Int, localPosition: Double) -> Bool {
+        guard let program, !program.items.isEmpty else { return false }
+        guard chunkIndex == program.items.count - 1 else { return false }
+        let duration = max(program.items[chunkIndex].durationSeconds, 0)
+        return duration <= 0 || localPosition >= duration - Self.boundaryEpsilon
     }
 
     /// Replaces the Live program after edits (Task 14 rebuild path). Keeps the
@@ -486,6 +506,7 @@ final class LiveViewModel: ObservableObject {
             ?? lastPosition.map {
                 LivePosition(entryID: $0.entryID, effectivePosition: $0.effectivePosition)
             }
+        let wasComplete = state == .complete
         let wasActive = activated
         if wasActive { deactivate() }
         program = newProgram
@@ -507,11 +528,23 @@ final class LiveViewModel: ObservableObject {
         guard let newProgram, !newProgram.items.isEmpty,
               !traversal.playableEntries.isEmpty else {
             lastPosition = preserved.map { ($0.entryID, $0.effectivePosition) }
-            resetPresentation()
+            if wasComplete {
+                state = .complete
+            } else {
+                resetPresentation()
+            }
             return
         }
         guard sessionStarted else {
             lastPosition = preserved.map { ($0.entryID, $0.effectivePosition) }
+            return
+        }
+        if wasComplete {
+            lastPosition = preserved.map { ($0.entryID, $0.effectivePosition) }
+            state = .complete
+            holdKind = .ready
+            refresh()
+            if wasActive { activate() }
             return
         }
         let target = preserved.flatMap(normalizedSeed) ?? defaultStartPosition()
@@ -526,9 +559,26 @@ final class LiveViewModel: ObservableObject {
         sessionStarted = true
         activate()
         syncFromController()
+        if case let .heldPaused(_, snapshot) = state,
+           isRestoredSnapshotAtProgramEnd(snapshot) {
+            requiresRestoreBeforeResume = false
+            state = .complete
+            holdKind = .ready
+            refresh()
+            return
+        }
         holdKind = .relaunchRestored
         refresh()
         capturePositionFromHeldSnapshot()
+    }
+
+    private func isRestoredSnapshotAtProgramEnd(_ snapshot: PlaybackSnapshot) -> Bool {
+        guard let entryID = snapshot.entryID,
+              let effective = snapshot.effectivePositionSeconds,
+              let entry = traversal.entry(forEntryID: entryID),
+              !entry.isTombstone else { return false }
+        guard traversal.playableEntries.last?.id == entry.id else { return false }
+        return effective >= entry.effectiveDuration - Self.boundaryEpsilon
     }
 
     /// Ends the active Live attachment: timer, sleep assertion, output refresh
@@ -562,7 +612,7 @@ final class LiveViewModel: ObservableObject {
         case .playing:
             controller.pause()
             syncFromController()
-            holdKind = .userPaused
+            holdKind = controller.holdAlarm ? .interruption : .userPaused
             refresh()
         case .heldPaused:
             resume()
@@ -791,8 +841,15 @@ final class LiveViewModel: ObservableObject {
         let previous = state
         let mapped = Self.map(controller.state)
         state = mapped
-        if case .heldPaused = mapped, case .playing = previous {
-            holdKind = .interruption
+        if case .heldPaused = mapped {
+            if controller.holdAlarm {
+                holdKind = .interruption
+            } else if case .playing = previous {
+                holdKind = .interruption
+            }
+            if case .playing = previous {
+                refreshOutput()
+            }
         }
     }
 
@@ -1019,7 +1076,8 @@ extension LiveViewState {
                 isCurrent: entry.id == currentID,
                 isUnavailable: entry.isTombstone,
                 isSkipped: entry.isSkipped,
-                cautionText: entry.isTombstone ? "Unavailable" : nil
+                cautionText: entry.isTombstone ? "Unavailable" : nil,
+                autoGainDB: entry.autoGainDB
             )
         }
 
@@ -1052,6 +1110,7 @@ extension LiveViewState {
                 isUnavailable: entry.isTombstone,
                 isSkipped: entry.isSkipped,
                 cautionText: entry.isTombstone ? "Unavailable" : nil,
+                autoGainDB: entry.autoGainDB,
                 cues: rows,
                 heroText: rowHero,
                 activeCueText: isCurrent ? activeCue.map(cueText) : nil,

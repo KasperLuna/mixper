@@ -146,6 +146,7 @@ final class SourceFolderCoordinator {
 
         let importer = self.importer
         var importedTrackIDs: [UUID] = []
+        var revivedTrackIDs: [UUID] = []
         var duplicateTrackIDs: [UUID] = []
         var undecodable: [(url: URL, reason: String)] = []
         var stoppedForLive = false
@@ -163,6 +164,7 @@ final class SourceFolderCoordinator {
                 }
             }
             importedTrackIDs.append(contentsOf: single.importedTrackIDs)
+            revivedTrackIDs.append(contentsOf: single.revivedTrackIDs)
             duplicateTrackIDs.append(contentsOf: single.duplicatesByHash)
             undecodable.append(contentsOf: single.undecodable.map { (url: $0.0, reason: $0.1) })
 
@@ -191,12 +193,14 @@ final class SourceFolderCoordinator {
 
         let summary = ImportSummary(
             importedTrackIDs: importedTrackIDs,
+            revivedTrackIDs: revivedTrackIDs,
             duplicateTrackIDs: duplicateTrackIDs,
             undecodable: undecodable
         )
         onImportSummary?(summary)
-        if let analysisQueue, !summary.importedTrackIDs.isEmpty {
-            analysisQueue.enqueue(trackIDs: summary.importedTrackIDs, priority: .batch)
+        let analyzeIDs = summary.importedTrackIDs + summary.revivedTrackIDs
+        if let analysisQueue, !analyzeIDs.isEmpty {
+            analysisQueue.enqueue(trackIDs: analyzeIDs, priority: .batch)
         }
     }
 
@@ -209,8 +213,16 @@ final class SourceFolderCoordinator {
         repository: LibraryRepository
     ) -> PreparedScan {
         let urls = SourceFolderScanner.audioFileURLs(recursivelyUnder: folder.path)
-        let existingHashes = Set(
-            (try? repository.loadTracks(includeUnavailable: true))?.map(\.contentSHA256) ?? []
+        let tracks = (try? repository.loadTracks(includeUnavailable: true)) ?? []
+        // Only present content hashes suppress import; deleted/missing Tracks
+        // must revisit the importer so identical content can auto-relink/revive.
+        let presentHashes = Set(
+            tracks.filter { $0.status == .present }.map(\.contentSHA256)
+        )
+        let unavailablePaths = Set(
+            tracks.filter { $0.status != .present }.map {
+                $0.sourcePath.standardizedFileURL.path
+            }
         )
         var identity = FileIdentity()
         var updated = cache
@@ -220,10 +232,11 @@ final class SourceFolderCoordinator {
             let path = url.path
             let stamp = try? FileIdentity.stamp(of: url)
             if let stamp {
-                if updated.processed[path] == stamp { continue }
+                if updated.processed[path] == stamp,
+                   !unavailablePaths.contains(url.standardizedFileURL.path) { continue }
                 if updated.failed[path] == stamp { continue }
             }
-            if let hash = try? identity.sha256(of: url), existingHashes.contains(hash) {
+            if let hash = try? identity.sha256(of: url), presentHashes.contains(hash) {
                 if let stamp {
                     updated.processed[path] = stamp
                     updated.failed.removeValue(forKey: path)

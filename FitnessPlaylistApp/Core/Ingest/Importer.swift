@@ -30,6 +30,7 @@ struct ImportReport {
 /// so a failed file is always named and never silently skipped.
 struct ImportSummary {
     var importedTrackIDs: [UUID] = []
+    var revivedTrackIDs: [UUID] = []
     var duplicateTrackIDs: [UUID] = []
     var undecodable: [(url: URL, reason: String)] = []
 

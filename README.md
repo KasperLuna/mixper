@@ -32,7 +32,7 @@ macOS 14+, arm64, bundle id `com.kasperluna.FitnessPlaylistApp`.
 
 ## Acceptance status
 
-**Not yet achieved.** The automated suite (306 tests) is green via `swift test`
+**Not yet achieved.** The automated suite (330 tests) is green via `swift test`
 and `xcodebuild test` on macOS 27.0.1 / Xcode 27.3 (2026-12-25). The manual
 redesign UX/audio checklist in `docs/acceptance-checklist.md` has **not** been
 executed; no manual visual, gesture, or audible verification is claimed. Still

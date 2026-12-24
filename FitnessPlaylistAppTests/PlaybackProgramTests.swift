@@ -128,6 +128,7 @@ final class PlaybackProgramTests: XCTestCase {
         cues: [PlaylistCue] = [],
         edits: [PlaylistEdit] = [],
         analyses: [UUID: AudioAnalysis] = [:],
+        beatsByTrack: [UUID: [Beat]] = [:],
         skipUnavailable: Bool = false
     ) -> PlaybackProgram {
         let tracksByID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
@@ -139,6 +140,7 @@ final class PlaybackProgramTests: XCTestCase {
             cues: cues,
             edits: edits,
             analyses: analyses,
+            beatsByTrack: beatsByTrack,
             skipUnavailable: skipUnavailable
         )
     }
@@ -591,5 +593,58 @@ final class PlaybackProgramTests: XCTestCase {
         XCTAssertTrue(program.items.isEmpty)
         XCTAssertEqual(program.entries.first?.effectiveDuration, 0)
         XCTAssertEqual(program.programDuration, 0)
+    }
+
+
+    // MARK: - Final review fix-wave regressions
+
+    func testBeatSnapQuantizesCrossfadeAndFadeUsingStoredBeatsWithFallback() {
+        let playlist = makePlaylist()
+        let trackA = makeTrack()
+        let trackB = makeTrack()
+        let beats = [
+            Beat(timeSeconds: 0, isDownbeat: true),
+            Beat(timeSeconds: 0.46875, isDownbeat: false)
+        ]
+        let byteSnap = Join(mode: .crossfade, outSeconds: 4, inSeconds: 4, beatSnap: true)
+        let entryA = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackA.id,
+            position: 0,
+            join: byteSnap
+        )
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+
+        let snapped = build(
+            playlist: playlist,
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB],
+            beatsByTrack: [trackA.id: beats]
+        )
+        XCTAssertEqual(snapped.entries[0].join.outSeconds, 4.21875, accuracy: 1e-9)
+        XCTAssertEqual(snapped.items[0].transitionOutSeconds, 4.21875, accuracy: 1e-9)
+        XCTAssertEqual(snapped.mainDuration, 40 - 4.21875, accuracy: 1e-9)
+
+        let fallback = build(
+            playlist: playlist,
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB]
+        )
+        XCTAssertEqual(fallback.entries[0].join.outSeconds, 4, accuracy: 1e-9)
+        XCTAssertEqual(fallback.items[0].transitionOutSeconds, 4, accuracy: 1e-9)
+        XCTAssertEqual(fallback.mainDuration, 36, accuracy: 1e-9)
+
+        let fade = Join(mode: .fadeOutIn, outSeconds: 1.0, inSeconds: 1.0, beatSnap: true)
+        var fadeEntry = entryA
+        fadeEntry.join = fade
+        let faded = build(
+            playlist: playlist,
+            entries: [fadeEntry, entryB],
+            tracks: [trackA, trackB],
+            beatsByTrack: [trackA.id: beats]
+        )
+        XCTAssertEqual(faded.items[0].fadeOutSeconds, 0.9375, accuracy: 1e-9)
+        XCTAssertEqual(faded.items[1].fadeInSeconds, 0.9375, accuracy: 1e-9)
+        XCTAssertEqual(faded.mainDuration, 40, accuracy: 1e-9)
     }
 }

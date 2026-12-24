@@ -40,6 +40,7 @@ enum PlaybackProgramBuilder {
         cues: [PlaylistCue],
         edits: [PlaylistEdit],
         analyses: [UUID: AudioAnalysis],
+        beatsByTrack: [UUID: [Beat]] = [:],
         skipUnavailable: Bool
     ) -> PlaybackProgram {
         let ordered = entries.sorted { lhs, rhs in
@@ -64,6 +65,10 @@ enum PlaybackProgramBuilder {
             let mapping = PlaylistTiming.mapping(trackDuration: trackDuration, edits: entryEdits)
             let analysis = analyses[track.id]
             let autoGainDB = autoGain(for: track, playlist: playlist, analyses: analyses)
+            let resolvedJoin = PlaylistTiming.resolvedJoin(
+                entry.join,
+                beats: beatsByTrack[track.id] ?? []
+            )
 
             var levelOffsets: [Range<Double>: Double] = [:]
             var levelRanges: [(range: Range<Double>, gainDB: Double)] = []
@@ -121,7 +126,7 @@ enum PlaybackProgramBuilder {
                 cues: entryCues,
                 segments: entrySegments,
                 programItemIndices: itemIndices,
-                join: entry.join,
+                join: resolvedJoin,
                 autoGainDB: autoGainDB,
                 levelOffsets: levelOffsets
             ))
@@ -138,21 +143,28 @@ enum PlaybackProgramBuilder {
         }
         let programDuration = max(itemTotal - overlapTotal, 0)
 
-        let mainChunks = playable.filter { $0.entry.role == .main }
-        var mainItemTotal = 0.0
-        for entry in mainChunks {
-            for index in entry.programItemIndices {
-                mainItemTotal += items[index].durationSeconds
+        var chunkDurations: [UUID: Double] = [:]
+        var chunkBoundaries: [UUID: PlaylistChunkBoundaries] = [:]
+        var resolvedJoins: [UUID: Join] = [:]
+        for entry in playable {
+            let indices = entry.programItemIndices.filter { items.indices.contains($0) }
+            guard let firstIndex = indices.first, let lastIndex = indices.last else { continue }
+            let duration = indices.reduce(0.0) { total, index in
+                total + max(items[index].durationSeconds, 0)
             }
+            chunkDurations[entry.id] = duration
+            chunkBoundaries[entry.id] = PlaylistChunkBoundaries(
+                firstChunkDuration: max(items[firstIndex].durationSeconds, 0),
+                lastChunkDuration: max(items[lastIndex].durationSeconds, 0)
+            )
+            resolvedJoins[entry.id] = entry.join
         }
-        var mainOverlapTotal = 0.0
-        for (index, entry) in playable.enumerated() where index + 1 < playable.count {
-            let next = playable[index + 1]
-            guard entry.entry.role == .main, next.entry.role == .main,
-                  let lastIndex = entry.programItemIndices.last else { continue }
-            mainOverlapTotal += max(items[lastIndex].transitionOutSeconds, 0)
-        }
-        let mainDuration = max(mainItemTotal - mainOverlapTotal, 0)
+        let mainDuration = PlaylistTiming.mainWallClockDuration(
+            entries: playable.map(\.entry),
+            effectiveDurations: chunkDurations,
+            chunkBoundaries: chunkBoundaries,
+            resolvedJoins: resolvedJoins
+        )
 
         return PlaybackProgram(
             items: items,

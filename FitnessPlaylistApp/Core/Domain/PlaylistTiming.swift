@@ -97,6 +97,14 @@ struct PlaylistClassClock: Equatable {
     let remaining: Double
 }
 
+/// Audible chunk edge durations for one Playlist Entry. Crossfade overlap is
+/// clamped to the outgoing entry's last audible chunk and the incoming entry's
+/// first audible chunk, matching the actual PlaybackProgram items.
+struct PlaylistChunkBoundaries: Equatable {
+    let firstChunkDuration: Double
+    let lastChunkDuration: Double
+}
+
 struct CueTimestampLabel: Equatable {
     let sourceText: String
     let effectiveText: String?
@@ -120,26 +128,72 @@ enum PlaylistTiming {
         mapping(trackDuration: trackDuration, edits: edits).effectiveDuration
     }
 
+    /// Single clamped crossfade-overlap source. Only Crossfade overlaps;
+    /// Fade out/in and Hard Cut do not. Callers pass the outgoing/incoming
+    /// audible boundary durations (last/first chunk) so Program, class clock,
+    /// and durations agree when a cut or level split makes an edge chunk short.
+    static func clampedJoinOverlap(
+        join: Join,
+        outgoingBoundaryDuration: Double,
+        incomingBoundaryDuration: Double
+    ) -> Double {
+        guard join.mode == .crossfade else { return 0 }
+        let requested = join.outSeconds.isFinite ? join.outSeconds : 0
+        return min(
+            max(requested, 0),
+            max(outgoingBoundaryDuration, 0),
+            max(incomingBoundaryDuration, 0)
+        )
+    }
+
     /// Join overlap only for Crossfade; Fade out/in and Hard Cut do not overlap.
     static func joinOverlap(
         join: Join,
         outgoingEffectiveDuration: Double,
         incomingEffectiveDuration: Double
     ) -> Double {
-        guard join.mode == .crossfade else { return 0 }
-        return min(
-            max(join.outSeconds, 0),
-            max(outgoingEffectiveDuration, 0),
-            max(incomingEffectiveDuration, 0)
+        clampedJoinOverlap(
+            join: join,
+            outgoingBoundaryDuration: outgoingEffectiveDuration,
+            incomingBoundaryDuration: incomingEffectiveDuration
         )
+    }
+
+    /// Applies optional beat-snap to a Join. Crossfade length and each Fade
+    /// out/in duration are quantized to whole beats of the outgoing Track's
+    /// stored grid; an empty/unusable grid falls back to the original values.
+    static func resolvedJoin(_ join: Join, beats: [Beat]) -> Join {
+        guard join.beatSnap, !beats.isEmpty else { return join }
+        var resolved = join
+        func quantize(_ seconds: Double) -> Double {
+            guard seconds.isFinite, seconds > 0 else { return 0 }
+            return BeatGrid.quantizeCrossfade(seconds: seconds, beats: beats)
+        }
+        switch join.mode {
+        case .hardCut:
+            resolved.outSeconds = 0
+            resolved.inSeconds = 0
+        case .crossfade:
+            let quantized = quantize(join.outSeconds)
+            resolved.outSeconds = quantized
+            resolved.inSeconds = quantized
+        case .fadeOutIn:
+            resolved.outSeconds = quantize(join.outSeconds)
+            resolved.inSeconds = quantize(join.inSeconds)
+        }
+        return resolved
     }
 
     /// Scheduled wall-clock duration for the Main section: sum of effective
     /// Main durations minus Main→Main crossfade overlaps only. Walk-in and
-    /// Walk-out entries and their boundary joins are excluded.
+    /// Walk-out entries and their boundary joins are excluded. When chunk
+    /// boundaries/resolved joins are supplied, overlap uses the same clamped
+    /// source as PlaybackProgram.
     static func mainWallClockDuration(
         entries: [PlaylistEntry],
-        effectiveDurations: [UUID: Double]
+        effectiveDurations: [UUID: Double],
+        chunkBoundaries: [UUID: PlaylistChunkBoundaries] = [:],
+        resolvedJoins: [UUID: Join] = [:]
     ) -> Double {
         let mains = entries
             .filter { entry in
@@ -156,10 +210,14 @@ enum PlaylistTiming {
         var total = durations.reduce(0, +)
         if mains.count > 1 {
             for index in 0..<(mains.count - 1) {
-                total -= joinOverlap(
-                    join: mains[index].join,
-                    outgoingEffectiveDuration: durations[index],
-                    incomingEffectiveDuration: durations[index + 1]
+                let outgoing = mains[index]
+                let incoming = mains[index + 1]
+                total -= clampedJoinOverlap(
+                    join: resolvedJoins[outgoing.id] ?? outgoing.join,
+                    outgoingBoundaryDuration: chunkBoundaries[outgoing.id]?.lastChunkDuration
+                        ?? durations[index],
+                    incomingBoundaryDuration: chunkBoundaries[incoming.id]?.firstChunkDuration
+                        ?? durations[index + 1]
                 )
             }
         }
@@ -175,7 +233,9 @@ enum PlaylistTiming {
         entries: [PlaylistEntry],
         effectiveDurations: [UUID: Double],
         currentEntryID: UUID?,
-        effectivePosition: Double
+        effectivePosition: Double,
+        chunkBoundaries: [UUID: PlaylistChunkBoundaries] = [:],
+        resolvedJoins: [UUID: Join] = [:]
     ) -> PlaylistClassClock {
         let clamp: (Double) -> Double = { value in
             guard value.isFinite else { return 0 }
@@ -192,7 +252,12 @@ enum PlaylistTiming {
         let durations = Dictionary(
             uniqueKeysWithValues: mains.map { ($0.id, clamp(effectiveDurations[$0.id] ?? 0)) }
         )
-        let total = mainWallClockDuration(entries: mains, effectiveDurations: durations)
+        let total = mainWallClockDuration(
+            entries: mains,
+            effectiveDurations: durations,
+            chunkBoundaries: chunkBoundaries,
+            resolvedJoins: resolvedJoins
+        )
 
         var offsets: [UUID: Double] = [:]
         var cursor = 0.0
@@ -200,11 +265,13 @@ enum PlaylistTiming {
             offsets[main.id] = cursor
             guard index + 1 < mains.count else { continue }
             let duration = durations[main.id] ?? 0
-            let nextDuration = durations[mains[index + 1].id] ?? 0
-            let overlap = joinOverlap(
-                join: main.join,
-                outgoingEffectiveDuration: duration,
-                incomingEffectiveDuration: nextDuration
+            let next = mains[index + 1]
+            let overlap = clampedJoinOverlap(
+                join: resolvedJoins[main.id] ?? main.join,
+                outgoingBoundaryDuration: chunkBoundaries[main.id]?.lastChunkDuration
+                    ?? duration,
+                incomingBoundaryDuration: chunkBoundaries[next.id]?.firstChunkDuration
+                    ?? (durations[next.id] ?? 0)
             )
             cursor += max(duration - overlap, 0)
         }

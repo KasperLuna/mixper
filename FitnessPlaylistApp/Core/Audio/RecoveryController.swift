@@ -78,6 +78,11 @@ final class RecoveryController {
     private let journal: PlaybackJournal
     private let clock: RecoveryClock
     private let trackName: (UUID) -> String?
+    private let outputName: () -> String
+
+    /// True when the current held state is an alarm (journal save/read
+    /// failure or unavailable journaled entry), not a normal user pause.
+    private(set) var holdAlarm = false
 
     private var playlistID = UUID()
     private var program: [ResolvedItem] = []
@@ -94,12 +99,14 @@ final class RecoveryController {
         engine: PlaybackControlling,
         journal: PlaybackJournal,
         clock: RecoveryClock = DispatchRecoveryClock(),
-        trackName: @escaping (UUID) -> String? = { _ in nil }
+        trackName: @escaping (UUID) -> String? = { _ in nil },
+        outputName: @escaping () -> String = { "System output" }
     ) {
         self.engine = engine
         self.journal = journal
         self.clock = clock
         self.trackName = trackName
+        self.outputName = outputName
         engine.onInterruption = { [weak self] interruption in
             self?.handle(interruption)
         }
@@ -129,9 +136,11 @@ final class RecoveryController {
         let snapshot = liveSnapshot()
         if let error = persist(snapshot) {
             engine.pause()
+            holdAlarm = true
             state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
             return
         }
+        holdAlarm = false
         startTicking()
     }
 
@@ -165,8 +174,10 @@ final class RecoveryController {
         let heldReason = reason
             ?? "Paused at \(formatted(displayPosition(for: snapshot))). Press play to resume."
         if let error = persist(snapshot) {
+            holdAlarm = true
             state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
         } else {
+            holdAlarm = false
             state = .heldPaused(reason: heldReason, snapshot: snapshot)
         }
     }
@@ -178,8 +189,10 @@ final class RecoveryController {
         engine.pause()
         stopTicking()
         if let error = persist(snapshot) {
+            holdAlarm = true
             state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
         } else {
+            holdAlarm = false
             state = .heldPaused(
                 reason: "Paused at \(formatted(displayPosition(for: snapshot))). Press play to resume.",
                 snapshot: snapshot
@@ -191,9 +204,17 @@ final class RecoveryController {
     /// press; a no-op when already playing.
     func resumeFromHold() {
         guard case let .heldPaused(_, snapshot) = state else { return }
-        let point = restorePoint(for: snapshot)
+        guard let point = restorePoint(for: snapshot) else {
+            holdAlarm = true
+            state = .heldPaused(
+                reason: unavailableEntryReason(),
+                snapshot: snapshot
+            )
+            return
+        }
         let generation = interruptionGeneration
         state = .playing
+        holdAlarm = false
         engine.startAt(itemIndex: point.index, positionSeconds: point.position)
         guard interruptionGeneration == generation else { return }
         guard case .playing = state else { return }
@@ -204,6 +225,7 @@ final class RecoveryController {
         let live = liveSnapshot()
         if let error = persist(live) {
             engine.pause()
+            holdAlarm = true
             state = .heldPaused(reason: journalFailureReason(error), snapshot: live)
             return
         }
@@ -222,11 +244,13 @@ final class RecoveryController {
         engine.pause()
         stopTicking()
         if let error = persist(snapshot) {
+            holdAlarm = true
             state = .heldPaused(
                 reason: "\(base) The position could not be saved to the journal: \(error.localizedDescription).",
                 snapshot: snapshot
             )
         } else {
+            holdAlarm = false
             state = .heldPaused(reason: base, snapshot: snapshot)
         }
     }
@@ -247,6 +271,7 @@ final class RecoveryController {
         let snapshot = journal.load()
         if let error = journal.takeLastError() {
             lastLaunchJournalError = error
+            holdAlarm = true
             state = .heldPaused(
                 reason: "Could not read the saved playback position (journal error: \(error.localizedDescription)). Nothing is playing; press play when ready.",
                 snapshot: idleSnapshot()
@@ -258,7 +283,8 @@ final class RecoveryController {
 
         playlistID = snapshot.playlistID
         let point = restorePoint(for: snapshot)
-        let display = snapshot.effectivePositionSeconds ?? point.position
+        let display = snapshot.effectivePositionSeconds ?? point?.position ?? snapshot.positionSeconds
+        holdAlarm = false
         state = .heldPaused(
             reason: "Session was interrupted — paused at \(formatted(display)). Press play to resume.",
             snapshot: snapshot
@@ -275,11 +301,19 @@ final class RecoveryController {
         stopTicking()
         self.playlistID = snapshot.playlistID
         self.program = program
-        let point = restorePoint(for: snapshot)
+        guard let point = restorePoint(for: snapshot) else {
+            holdAlarm = true
+            state = .heldPaused(
+                reason: unavailableEntryReason(),
+                snapshot: snapshot
+            )
+            return false
+        }
         let generation = interruptionGeneration
         engine.startAt(itemIndex: point.index, positionSeconds: point.position)
         guard interruptionGeneration == generation else { return false }
         let display = snapshot.effectivePositionSeconds ?? point.position
+        holdAlarm = false
         state = .heldPaused(
             reason: "Paused at \(formatted(display)). Press play to resume.",
             snapshot: snapshot
@@ -305,6 +339,7 @@ final class RecoveryController {
         if let error = persist(snapshot) {
             engine.pause()
             stopTicking()
+            holdAlarm = true
             state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
         }
     }
@@ -373,7 +408,10 @@ final class RecoveryController {
     }
 
     /// Maps a journaled snapshot to the point audio should resume from.
-    private func restorePoint(for snapshot: PlaybackSnapshot) -> (index: Int, position: Double) {
+    /// Returns nil when the snapshot names a logical entry that no longer has
+    /// any chunks in the program (removed/unavailable); callers show a clear
+    /// unavailable state instead of remapping to an arbitrary item index.
+    private func restorePoint(for snapshot: PlaybackSnapshot) -> (index: Int, position: Double)? {
         guard !program.isEmpty else {
             return (max(snapshot.itemIndex, 0), max(snapshot.positionSeconds, 0))
         }
@@ -392,15 +430,14 @@ final class RecoveryController {
         if let entryID = snapshot.entryID,
            let effective = snapshot.effectivePositionSeconds {
             let chunks = program.indices.filter { program[$0].sourceItemID == entryID }
-            if !chunks.isEmpty {
-                var remaining = max(effective, 0)
-                for (offset, index) in chunks.enumerated() {
-                    let duration = max(program[index].durationSeconds, 0)
-                    if remaining <= duration || offset == chunks.count - 1 {
-                        return (index, min(remaining, duration))
-                    }
-                    remaining -= duration
+            guard !chunks.isEmpty else { return nil }
+            var remaining = max(effective, 0)
+            for (offset, index) in chunks.enumerated() {
+                let duration = max(program[index].durationSeconds, 0)
+                if remaining < duration || offset == chunks.count - 1 {
+                    return (index, min(remaining, duration))
                 }
+                remaining -= duration
             }
         }
         let index = min(max(snapshot.itemIndex, 0), program.count - 1)
@@ -426,9 +463,9 @@ final class RecoveryController {
         let at = formatted(positionSeconds)
         switch interruption {
         case .deviceChanged:
-            return "Output device changed — paused at \(at). Press play to resume."
+            return "Output device changed to “\(outputName())” — paused at \(at). Press play to resume."
         case .outputUnavailable:
-            return "No audio output available — paused at \(at). Press play to resume."
+            return "No audio output available on “\(outputName())” — paused at \(at). Press play to resume."
         case .engineStopped:
             return "Audio playback stopped — paused at \(at). Press play to resume."
         case .fileMissing(let trackID):
@@ -439,6 +476,10 @@ final class RecoveryController {
 
     private func journalFailureReason(_ error: Error) -> String {
         "Playback paused: the position could not be saved to the journal (\(error.localizedDescription)). Fix storage before relying on resume."
+    }
+
+    private func unavailableEntryReason() -> String {
+        "Saved position is in an entry that is no longer available in this Playlist. Nothing is playing; press play when ready."
     }
 
     private func formatted(_ seconds: Double) -> String {

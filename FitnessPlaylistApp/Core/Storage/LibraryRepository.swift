@@ -44,6 +44,37 @@ struct LibraryRepository {
         }
     }
 
+    /// Returns the beat grid for the Track's content from the latest
+    /// analyzer version that has beat rows (an analysis row with the newest
+    /// analyzed_at wins, then analyzer_version as a stable tiebreaker).
+    func loadBeats(contentSHA256: String) throws -> [Beat] {
+        try store.dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT b.analyzer_version, b.time_seconds, b.is_downbeat
+                FROM beat b
+                LEFT JOIN audio_analysis a
+                  ON a.content_sha256 = b.content_sha256
+                 AND a.analyzer_version = b.analyzer_version
+                WHERE b.content_sha256 = ?
+                ORDER BY COALESCE(a.analyzed_at, -1) DESC,
+                         b.analyzer_version DESC,
+                         b.time_seconds ASC
+                """,
+                arguments: [contentSHA256]
+            )
+            guard let version: String = rows.first?["analyzer_version"] else { return [] }
+            return rows.compactMap { row in
+                let rowVersion: String = row["analyzer_version"]
+                guard rowVersion == version else { return nil }
+                let time: Double = row["time_seconds"]
+                let downbeat: Int64 = row["is_downbeat"]
+                return Beat(timeSeconds: time, isDownbeat: downbeat != 0)
+            }
+        }
+    }
+
     func updateTrackMetadata(id: UUID, title: String, artist: String, genre: String?) throws {
         try store.dbWriter.write { db in
             try db.execute(

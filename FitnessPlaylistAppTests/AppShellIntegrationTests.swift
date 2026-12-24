@@ -155,6 +155,7 @@ final class AppShellIntegrationTests: XCTestCase {
                 )
             },
             runBackgroundWork: false,
+            playbackJournalAssertOnError: false,
             updater: AppUpdater(defaults: defaults)
         )
         let shell = AppShell(dependencies: dependencies)
@@ -477,11 +478,10 @@ final class AppShellIntegrationTests: XCTestCase {
         XCTAssertEqual(saved.entryID, unwrappedEntry.id)
         XCTAssertEqual(saved.effectivePositionSeconds ?? -1, 0.12, accuracy: 0.001)
 
-        environment.shell.closeWorkspace()
-        XCTAssertNil(environment.shell.workspace)
-
+        // Simulate a crash/quit: no explicit Back, so the journal stays.
         let relaunch = try makeEnvironment(store: environment.store, root: environment.root)
         defer { relaunch.shell.closeWorkspace() }
+        environment.shell.closeWorkspace()
 
         XCTAssertEqual(relaunch.shell.startTab, .playlists)
         let restoredWorkspace = try XCTUnwrap(relaunch.shell.workspace)
@@ -499,5 +499,154 @@ final class AppShellIntegrationTests: XCTestCase {
         restoredLive.resume()
         XCTAssertEqual(relaunch.liveEngine.playCount, 1, "resume is explicit")
         XCTAssertEqual(restoredLive.state, .playing)
+    }
+
+    func testExplicitBackClearsJournalSoRelaunchOpensLibraryFresh() throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, _) = try makePlaylist(
+            name: "Back Clears",
+            trackID: track.id,
+            in: environment
+        )
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        workspace.requestMode(.live)
+        let live = try XCTUnwrap(workspace.liveViewModel)
+        live.resume()
+        live.togglePlayPause()
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertNotNil(try PlaybackJournal(store: environment.store).load())
+
+        environment.shell.closeWorkspace()
+        XCTAssertNil(try PlaybackJournal(store: environment.store).load())
+
+        let relaunch = try makeEnvironment(store: environment.store, root: environment.root)
+        defer { relaunch.shell.closeWorkspace() }
+        XCTAssertEqual(relaunch.shell.startTab, .library)
+        XCTAssertNil(relaunch.shell.workspace)
+        XCTAssertEqual(relaunch.liveEngine.playCount, 0)
+        XCTAssertTrue(relaunch.liveEngine.startAtCalls.isEmpty)
+    }
+
+
+    // MARK: - Final review fix-wave regressions
+
+    func testLaunchReconcileFlagsDeletedSourceAndRestoreShowsPreflight() throws {
+        let environment = try makeEnvironment()
+        let trackA = try importFixture("tone.wav", into: environment)
+        let trackBSource = try copyFixture("tone.aiff", into: environment)
+        let trackB = try environment.importer.importFile(
+            at: trackBSource,
+            mode: .reference
+        )
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Restore Missing")
+        let entryA = PlaylistEntry(
+            id: UUID(),
+            playlistID: playlist.id,
+            trackID: trackA.id,
+            role: .main,
+            position: 0,
+            titleOverride: nil,
+            subtitle: "",
+            brief: "",
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let entryB = PlaylistEntry(
+            id: UUID(),
+            playlistID: playlist.id,
+            trackID: trackB.id,
+            role: .main,
+            position: 1,
+            titleOverride: nil,
+            subtitle: "",
+            brief: "",
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        try environment.playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: [entryA, entryB],
+                cues: [],
+                edits: [],
+                segmentsByTrack: [:]
+            )
+        )
+
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        workspace.requestMode(.live)
+        let live = try XCTUnwrap(workspace.liveViewModel)
+        live.resume()
+        environment.liveEngine.currentItemIndex = 1
+        environment.liveEngine.currentPositionSeconds = 0.5
+        live.tick()
+        live.togglePlayPause()
+        XCTAssertNotEqual(live.state, .playing)
+        let saved = try XCTUnwrap(PlaybackJournal(store: environment.store).load())
+        XCTAssertEqual(saved.entryID, entryB.id)
+
+        // Simulate the journaled Track's source vanishing before the next launch.
+        try FileManager.default.removeItem(at: trackBSource)
+        let relaunch = try makeEnvironment(store: environment.store, root: environment.root)
+        defer { relaunch.shell.closeWorkspace() }
+        environment.shell.closeWorkspace()
+
+        let restoredWorkspace = try XCTUnwrap(relaunch.shell.workspace)
+        XCTAssertEqual(restoredWorkspace.mode, .edit, "restore waits for explicit preflight")
+        XCTAssertNil(restoredWorkspace.liveViewModel, "must not remap to the other entry")
+        XCTAssertNotNil(restoredWorkspace.preflightDialog, "preflight lists the unavailable journaled entry")
+        XCTAssertEqual(
+            restoredWorkspace.preflight().unavailableEntryIDs,
+            [entryB.id]
+        )
+        XCTAssertTrue(
+            restoredWorkspace.tracklistSections
+                .flatMap(\.rows)
+                .first { $0.id == entryB.id }?
+                .isUnavailable ?? false
+        )
+        XCTAssertNotNil(relaunch.shell.launchRestoreNotice)
+        XCTAssertEqual(relaunch.liveEngine.playCount, 0)
+        XCTAssertTrue(relaunch.liveEngine.startAtCalls.isEmpty)
+        let libraryTrackB = try XCTUnwrap(
+            try relaunch.libraryRepository.loadTrack(id: trackB.id)
+        )
+        XCTAssertEqual(libraryTrackB.status, .missing, "launch reconcile marks missing source")
+        let catalogCard = try XCTUnwrap(relaunch.shell.catalog?.cards.first { $0.id == playlist.id })
+        XCTAssertTrue(catalogCard.hasUnavailable)
+    }
+
+    func testLaunchJournalReadErrorSurfacesInShell() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        try store.dbWriter.write { db in
+            try db.execute(sql: "DROP TABLE playback_state")
+        }
+        let environment = try makeEnvironment(store: store)
+        XCTAssertNotNil(environment.shell.launchJournalError)
+        XCTAssertTrue(
+            environment.shell.launchJournalError?.lowercased().contains("journal") ?? false,
+            environment.shell.launchJournalError ?? ""
+        )
+        XCTAssertEqual(environment.shell.startTab, .library)
+        XCTAssertNil(environment.shell.workspace)
+    }
+
+    func testShellImportRefreshesOpenWorkspaceTrackCatalog() async throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, _) = try makePlaylist(
+            name: "Catalog Refresh",
+            trackID: track.id,
+            in: environment
+        )
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        let newSource = try copyFixture("tone.aiff", into: environment)
+
+        let summary = await environment.shell.importFiles([newSource], mode: .reference)
+        XCTAssertEqual(summary.importedTrackIDs.count, 1)
+        let importedID = try XCTUnwrap(summary.importedTrackIDs.first)
+        XCTAssertNotNil(workspace.tracksByID[importedID])
     }
 }

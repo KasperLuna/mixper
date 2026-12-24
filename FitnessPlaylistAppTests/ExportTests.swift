@@ -943,7 +943,28 @@ final class ExportTests: XCTestCase {
                 segmentsByTrack: [:]
             )
         )
-        try libraryRepository.markTrackDeleted(id: track.id)
+        try MainActor.assumeIsolated {
+            let library = LibraryViewModel(
+                store: environment.store,
+                repository: libraryRepository,
+                playlistRepository: playlistRepository,
+                importer: environment.importer,
+                trashHandler: { try FileManager.default.removeItem(at: $0) }
+            )
+            library.selection = [track.id]
+            library.deleteSelection()
+            library.confirmDeleteSelection()
+        }
+        let deletedTrack = try XCTUnwrap(try libraryRepository.loadTrack(id: track.id))
+        XCTAssertEqual(deletedTrack.status, .deleted)
+        if case let .managedCopy(managedURL) = deletedTrack.storageMode {
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: managedURL.path),
+                "deleting through the Library trashes the managed copy"
+            )
+        } else {
+            XCTFail("expected managed copy")
+        }
 
         let bundleURL = makeBundleURL()
         let exportSummary = try ExportBundle(
@@ -954,7 +975,8 @@ final class ExportTests: XCTestCase {
         let manifest = try ExportManifest.load(
             from: bundleURL.appendingPathComponent("manifest.json")
         )
-        XCTAssertTrue(manifest.tracks.contains { $0.id == track.id })
+        let manifestTrack = try XCTUnwrap(manifest.tracks.first { $0.id == track.id })
+        XCTAssertEqual(manifestTrack.status, .deleted)
 
         let targetRoot = try makeTargetRoot()
         let importSummary = try ExportBundle.importBundle(
@@ -979,5 +1001,58 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(restored.entries, [entry])
         XCTAssertEqual(restored.cues, [cue])
         XCTAssertEqual(restored.edits, [cut])
+    }
+
+    func testMissingManagedAudioForPresentTrackStillBlocksImport() throws {
+        let environment = try makeEnvironment(label: "PresentMissingAudio")
+        let track = try importTrack("tone.wav", mode: .copyDefault, into: environment)
+        let bundleURL = makeBundleURL()
+        _ = try ExportBundle(store: environment.store, libraryRoot: environment.root)
+            .export(to: bundleURL)
+        let manifest = try ExportManifest.load(
+            from: bundleURL.appendingPathComponent("manifest.json")
+        )
+        let manifestTrack = try XCTUnwrap(manifest.tracks.first { $0.id == track.id })
+        XCTAssertEqual(manifestTrack.status, .present)
+        let relativePath = try XCTUnwrap(manifestTrack.relativePath)
+        try FileManager.default.removeItem(
+            at: bundleURL.appendingPathComponent(relativePath)
+        )
+
+        let targetRoot = try makeTargetRoot()
+        let summary = try ExportBundle.importBundle(at: bundleURL, into: targetRoot)
+
+        XCTAssertFalse(summary.databaseInstalled)
+        XCTAssertEqual(summary.managedAudioFailures.map(\.trackID), [track.id])
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: targetRoot.appendingPathComponent("Library.sqlite").path
+            )
+        )
+    }
+
+    func testLegacyManifestTrackDefaultsToPresent() throws {
+        let data = Data(
+            """
+            {
+              "schemaVersion": 5,
+              "exportedAt": "2026-12-25T00:00:00Z",
+              "tracks": [{
+                "id": "00000000-0000-0000-0000-000000000001",
+                "contentSHA256": "abc",
+                "storageMode": "managedCopy",
+                "title": "Legacy",
+                "artist": "",
+                "durationFrames": 100,
+                "sampleRate": 100,
+                "channelCount": 1
+              }]
+            }
+            """.utf8
+        )
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let manifest = try decoder.decode(ExportManifest.self, from: data)
+        XCTAssertEqual(manifest.tracks.first?.status, .present)
     }
 }

@@ -584,6 +584,11 @@ struct LiveView: View {
                         .background(Color.white.opacity(0.2), in: Capsule())
                 }
             }
+            if let gain = row.autoGainDB {
+                Text("Auto \(String(format: "%+.1f", gain)) dB")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
@@ -613,6 +618,9 @@ struct LiveView: View {
         var parts: [String] = [row.title, row.roleLabel, row.effectiveDurationText]
         if row.isUnavailable { parts.append("Unavailable") }
         if row.isCurrent { parts.append("Now playing") }
+        if let gain = row.autoGainDB {
+            parts.append("auto gain \(String(format: "%+.1f", gain)) dB")
+        }
         if !row.subtitle.isEmpty { parts.append(row.subtitle) }
         return parts.joined(separator: ", ")
     }
@@ -706,6 +714,12 @@ struct LiveView: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(LivePalette.caution)
             }
+            if let gain = entry.autoGainDB {
+                Text("Auto \(String(format: "%+.1f", gain)) dB")
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
+                    .accessibilityLabel("Auto gain \(String(format: "%+.1f", gain)) dB")
+            }
             heroRow(entry)
             if let next = nextLineText(for: entry) {
                 Text(next)
@@ -785,6 +799,11 @@ struct LiveView: View {
                 Label(caution, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(LivePalette.caution)
+            }
+            if let gain = entry.autoGainDB {
+                Text("Auto \(String(format: "%+.1f", gain)) dB")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
             }
             ForEach(entry.cues) { cue in
                 cueRow(cue, isCurrentEntry: false)

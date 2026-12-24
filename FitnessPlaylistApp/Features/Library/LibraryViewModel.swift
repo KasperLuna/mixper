@@ -479,6 +479,7 @@ final class LibraryViewModel: ObservableObject {
         let report = importer.importBatch(at: urls, mode: mode)
         let summary = ImportSummary(
             importedTrackIDs: report.importedTrackIDs,
+            revivedTrackIDs: report.revivedTrackIDs,
             duplicateTrackIDs: report.duplicatesByHash,
             undecodable: report.undecodable.map { (url: $0.0, reason: $0.1) }
         )

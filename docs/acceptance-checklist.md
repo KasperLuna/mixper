@@ -4,7 +4,7 @@
 MAC SPIKES NOT YET EXECUTED.** Automated verification ran on macOS 27.0.1 /
 Xcode 27.3 on 2026-12-25: `swift test` and
 `xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`
-→ 306 tests, 0 failures. No manual visual, gesture, or audible verification of
+→ 330 tests, 0 failures. No manual visual, gesture, or audible verification of
 the redesign has been performed. The two instructor calibration sessions below
 have never happened. **Do not claim acceptance until every box on this page is
 checked on the Mac and both sessions are recorded.**
@@ -60,7 +60,8 @@ These boxes are intentionally unchecked; no agent manual verification is claimed
   and shown as in-cut; Live cue sheet shows cue timestamps/active cue/remaining.
 - ☐ **Joins**: Crossfade, Fade out/in, and Hard cut joins are editable between
   ordered entries, render their labels, affect `PlaybackProgram`/class clocks,
-  and survive reopen/export.
+  survive reopen/export, and Beat snap quantizes durations to stored beat-grid
+  beats (falling back to the entered duration when no grid exists).
 - ☐ **Auto Normalize**: Toggle is on by default, persists per Playlist, shows
   applied gain in Edit and Live, and switching it off removes automatic gain.
 - ☐ **Tombstones**: Deleting a Track or removing its referenced file leaves
@@ -98,17 +99,20 @@ These boxes are intentionally unchecked; no agent manual verification is claimed
   entry after 8 s.
 - ☐ **Output warning**: Wired badge names device/low latency; Bluetooth/AirPlay
   shows worded Wireless warning with device/latency; mid-play device change
-  holds paused with alarm banner naming device/position and requires explicit
-  Resume.
+  holds paused with alarm banner naming the new device and position and
+  requires explicit Resume (the badge refreshes to the new device while held).
 - ☐ **Live waveform**: Full-source read-only waveform shows Hard Cut zebra,
   Level spans/badges, Segments, and Cues; pending peaks shows pending; tombstone
   entries show Unavailable and never show another entry’s peaks.
-- ☐ **Relaunch restore**: Kill/relaunch mid-Live restores paused with the
-  restored hold alarm/banner and preserved logical position; zero audio before
-  explicit Resume; a fresh launch with no journal opens on the Track Library tab
-  and never autoplays.
+- ☐ **Relaunch restore**: Kill/relaunch (or quit; not explicit Back) mid-Live
+  restores paused with the restored hold alarm/banner and preserved logical
+  position; zero audio before explicit Resume; explicit Back clears the saved
+  session so a later launch opens on the Track Library tab; a launch whose
+  reconciled source is missing opens Edit with the unavailable preflight and no
+  Live session (never remaps to another entry); a fresh launch with no journal
+  opens on the Track Library tab and never autoplays.
 - ☐ **Completion**: End of program shows “Class complete” and stays terminal
-  through hold-to-edit and Live re-entry without autoplay.
+  through hold-to-edit, edits, and Live re-entry without autoplay.
 - ☐ **Edit↔Live round trip with cut edit**: Editing a Hard Cut in Edit and
   re-entering Live stays paused at preserved Effective Time with cut-shifted
   Source mapping and never autoplays.

@@ -148,13 +148,15 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
     private func makeViewModel(
         playlistID: UUID,
         environment: Environment,
-        engine: PlaybackControlling? = nil
+        engine: PlaybackControlling? = nil,
+        analysisMonitor: AnalysisMonitor? = nil
     ) -> PlaylistWorkspaceViewModel {
         PlaylistWorkspaceViewModel(
             playlistID: playlistID,
             store: environment.store,
             repository: environment.libraryRepository,
             playlistRepository: environment.playlistRepository,
+            analysisMonitor: analysisMonitor,
             playbackEngine: engine ?? PlaybackEngine()
         )
     }
@@ -979,8 +981,13 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(engine.playCount, 0, "entering Live never autoplays")
         XCTAssertNotEqual(live.state, .playing)
         XCTAssertEqual(live.currentProgramEntryID, entry.id)
-        XCTAssertEqual(live.currentEffectivePosition, 5, accuracy: 0.01)
-        XCTAssertEqual(live.currentSourceSeconds, 5, accuracy: 0.01)
+        XCTAssertEqual(
+            live.currentEffectivePosition,
+            0,
+            accuracy: 0.01,
+            "first Go Live starts at sequence start, not the Edit playhead"
+        )
+        XCTAssertEqual(live.currentSourceSeconds, 0, accuracy: 0.01)
 
         live.resume()
         XCTAssertEqual(engine.playCount, 1)
@@ -2035,4 +2042,289 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(vm.classRemaining(for: walkOut.id, effectivePosition: 3), 0, accuracy: 1e-6)
     }
 
+
+
+    // MARK: - Final review fix-wave regressions
+
+    func testFirstGoLiveIgnoresEditSelectionAndStartsAtSequenceStart() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 12, frequency: 220, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let walkIn = makeEntry(
+            playlistID: playlist.id,
+            trackID: track.id,
+            role: .walkIn,
+            position: 0,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let main = makeEntry(
+            playlistID: playlist.id,
+            trackID: track.id,
+            role: .main,
+            position: 1,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        try save(playlist: playlist, entries: [walkIn, main], into: env)
+
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        vm.selectEntry(id: main.id)
+        vm.editPreview.seek(effectiveTime: 5)
+
+        vm.requestLiveMode()
+
+        XCTAssertEqual(vm.mode, .live)
+        let live = try XCTUnwrap(vm.liveViewModel)
+        XCTAssertEqual(engine.playCount, 0)
+        XCTAssertEqual(live.currentProgramEntryID, walkIn.id)
+        XCTAssertEqual(live.currentEffectivePosition, 0, accuracy: 0.001)
+    }
+
+    func testFailedUndoSaveRestoresHistoryStacksAndFailedRedoToo() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 4, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        try save(playlist: playlist, entries: [entry], into: env)
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        XCTAssertTrue(vm.setPresentation(entryID: entry.id, title: "A", subtitle: "", brief: ""))
+        XCTAssertTrue(vm.setPresentation(entryID: entry.id, title: "B", subtitle: "", brief: ""))
+        let stateB = vm.snapshot
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertFalse(vm.canRedo)
+
+        try env.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                CREATE TRIGGER fail_playlist_entry_insert
+                BEFORE INSERT ON playlist_entry
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated save failure');
+                END
+                """
+            )
+        }
+        vm.undo()
+        XCTAssertEqual(vm.snapshot, stateB, "failed undo must not change the snapshot")
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertFalse(vm.canRedo, "failed undo must not create a redo entry")
+
+        try env.store.dbWriter.write { db in
+            try db.execute(sql: "DROP TRIGGER fail_playlist_entry_insert")
+        }
+        vm.undo()
+        XCTAssertEqual(vm.snapshot.entries.first?.titleOverride, "A")
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertTrue(vm.canRedo)
+
+        try env.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                CREATE TRIGGER fail_playlist_entry_insert
+                BEFORE INSERT ON playlist_entry
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated save failure');
+                END
+                """
+            )
+        }
+        vm.redo()
+        XCTAssertEqual(vm.snapshot.entries.first?.titleOverride, "A")
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertTrue(vm.canRedo, "failed redo must preserve the redo entry")
+
+        try env.store.dbWriter.write { db in
+            try db.execute(sql: "DROP TRIGGER fail_playlist_entry_insert")
+        }
+        vm.redo()
+        XCTAssertEqual(vm.snapshot, stateB)
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertFalse(vm.canRedo)
+    }
+
+    func testEditAfterCompleteRoundTripKeepsLiveComplete() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 20, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(
+            playlistID: playlist.id,
+            trackID: track.id,
+            position: 0,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        try save(playlist: playlist, entries: [entry], into: env)
+
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+        XCTAssertEqual(engine.playCount, 1)
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 20
+        live.tick()
+        live.tick()
+        XCTAssertEqual(live.state, .complete)
+
+        live.onUnlock?()
+        XCTAssertEqual(vm.mode, .edit)
+        XCTAssertTrue(vm.insertHardCut(entryID: entry.id, startSeconds: 2, endSeconds: 4))
+
+        vm.requestLiveMode()
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .complete, "completion stays terminal after edit and re-entry")
+        XCTAssertEqual(engine.playCount, 1, "re-entry never autoplays")
+    }
+
+    func testClassClockAndMainDurationUseChunkClampedJoinOverlap() throws {
+        let env = try makeEnvironment()
+        let trackA = try importTrack(seconds: 4, frequency: 220, into: env)
+        let trackB = try importTrack(seconds: 4, frequency: 330, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let crossfade2 = Join(mode: .crossfade, outSeconds: 2, inSeconds: 2, beatSnap: false)
+        let mainA = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackA.id,
+            position: 0,
+            join: crossfade2
+        )
+        let mainB = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackB.id,
+            position: 1,
+            join: crossfade2
+        )
+        let cut = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: mainA.id,
+            kind: .hardCut,
+            startSeconds: 2,
+            endSeconds: 3.5,
+            gainDB: 0
+        )
+        try save(playlist: playlist, entries: [mainA, mainB], edits: [cut], into: env)
+
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        // A is 2.5s effective (0-2, 3.5-4) with a 0.5s last chunk; the 2s
+        // crossfade clamps to 0.5: 2.5 + 4 - 0.5 = 6.0.
+        XCTAssertEqual(vm.mainDuration, 6.0, accuracy: 0.0001)
+        let clock = vm.classClock(for: mainA.id, effectivePosition: 0)
+        XCTAssertEqual(clock.mainWallClockDuration, 6.0, accuracy: 0.0001)
+        XCTAssertEqual(clock.remaining, 6.0, accuracy: 0.0001)
+        XCTAssertEqual(vm.classRemaining(for: mainB.id, effectivePosition: 0), 4, accuracy: 0.0001)
+
+        let plan = vm.liveLaunchPlan(skipUnavailable: true)
+        XCTAssertEqual(plan.program.mainDuration, 6.0, accuracy: 0.0001)
+        XCTAssertEqual(
+            plan.traversal.classRemaining(entryID: mainA.id, effectivePosition: 0),
+            6.0,
+            accuracy: 0.0001
+        )
+    }
+
+    func testAnalysisCompletionRefreshUpdatesGainAndProgramWithoutWipingState() async throws {
+        let env = try makeEnvironment()
+        let trackA = try importTrack(seconds: 4, frequency: 220, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        try save(playlist: playlist, entries: [entry], into: env)
+
+        let queue = AnalysisQueue(
+            store: env.store,
+            libraryRoot: env.libraryRoot,
+            analyzerVersion: "test",
+            bpmDetectorFactory: { fatalError("not used") },
+            loudnessMeasurerFactory: { fatalError("not used") }
+        )
+        let monitor = AnalysisMonitor(queue: queue)
+        let vm = makeViewModel(
+            playlistID: playlist.id,
+            environment: env,
+            analysisMonitor: monitor
+        )
+        vm.selectEntry(id: entry.id)
+        XCTAssertTrue(vm.setPresentation(entryID: entry.id, title: "Warm", subtitle: "", brief: ""))
+        let popover = WorkspaceWaveformPopover.cueForm(
+            range: TimeRange(start: 1, end: 2),
+            cueID: nil
+        )
+        vm.waveformPopover = popover
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertNil(vm.tracklistSections[1].rows.first?.autoGainDB)
+
+        try await env.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO audio_analysis (
+                    content_sha256, analyzer_version, bpm_state, applied_gain_db, analyzed_at
+                ) VALUES (?, 'test', 'measured_high', 3.5, 1)
+                """,
+                arguments: [trackA.contentSHA256]
+            )
+        }
+        monitor.objectWillChange.send()
+        for _ in 0..<30 where vm.tracklistSections[1].rows.first?.autoGainDB == nil {
+            await Task.yield()
+        }
+
+        let row = try XCTUnwrap(vm.tracklistSections[1].rows.first)
+        XCTAssertEqual(row.autoGainDB ?? 0, 3.5, accuracy: 0.0001)
+        XCTAssertEqual(vm.playbackProgram().entries.first?.autoGainDB ?? 0, 3.5, accuracy: 0.0001)
+        XCTAssertEqual(
+            vm.liveLaunchPlan(skipUnavailable: true).program.entries.first?.autoGainDB ?? 0,
+            3.5,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(vm.selectedEntryID, entry.id)
+        XCTAssertEqual(vm.waveformPopover, popover)
+        XCTAssertTrue(vm.canUndo, "library refresh must not wipe session history")
+
+        // Imports while the workspace is open refresh the Add Tracks catalog
+        // without disturbing selection, popover, or history.
+        let trackB = try importTrack(seconds: 4, frequency: 330, into: env)
+        vm.refreshTrackCatalog()
+        XCTAssertNotNil(vm.tracksByID[trackB.id])
+        XCTAssertEqual(vm.selectedEntryID, entry.id)
+        XCTAssertEqual(vm.waveformPopover, popover)
+        XCTAssertTrue(vm.canUndo)
+    }
+
+    func testBeatSnapQuantizesStoredBeatGridAndFallsBackWithoutGrid() throws {
+        let env = try makeEnvironment()
+        let trackA = try importTrack(seconds: 20, frequency: 220, into: env)
+        let trackB = try importTrack(seconds: 20, frequency: 330, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let join = Join(mode: .crossfade, outSeconds: 4, inSeconds: 4, beatSnap: true)
+        let mainA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0, join: join)
+        let mainB = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackB.id,
+            position: 1,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        try save(playlist: playlist, entries: [mainA, mainB], into: env)
+
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        XCTAssertEqual(vm.mainDuration, 36, accuracy: 0.0001, "no grid falls back to 4s")
+
+        try env.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO beat (content_sha256, analyzer_version, time_seconds, is_downbeat)
+                VALUES (?, 'test', 0, 1), (?, 'test', 0.46875, 0)
+                """,
+                arguments: [trackA.contentSHA256, trackA.contentSHA256]
+            )
+        }
+        vm.refreshTrackCatalog()
+        // 4.0s at 128 BPM quantizes to 9 beats = 4.21875s.
+        XCTAssertEqual(vm.mainDuration, 40 - 4.21875, accuracy: 0.0001)
+        XCTAssertEqual(
+            vm.classClock(for: mainA.id, effectivePosition: 0).mainWallClockDuration,
+            40 - 4.21875,
+            accuracy: 0.0001
+        )
+    }
 }

@@ -21,6 +21,7 @@ struct AppShellDependencies {
     var liveSleep: LiveSleepAsserting
     var makeAnalysisQueue: (LibraryStore, URL) -> AnalysisQueue
     var runBackgroundWork: Bool
+    var playbackJournalAssertOnError: Bool
     var updater: AppUpdater
     var now: () -> Date
 
@@ -34,6 +35,7 @@ struct AppShellDependencies {
         liveSleep: LiveSleepAsserting = ProcessInfoSleepAssertion(),
         makeAnalysisQueue: ((LibraryStore, URL) -> AnalysisQueue)? = nil,
         runBackgroundWork: Bool = true,
+        playbackJournalAssertOnError: Bool = true,
         updater: AppUpdater = AppUpdater(),
         now: @escaping () -> Date = { Date() }
     ) {
@@ -55,6 +57,7 @@ struct AppShellDependencies {
             )
         }
         self.runBackgroundWork = runBackgroundWork
+        self.playbackJournalAssertOnError = playbackJournalAssertOnError
         self.updater = updater
         self.now = now
     }
@@ -72,6 +75,8 @@ final class AppShell: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var updatesFrozen: Bool
     @Published private(set) var lastImportSummary: ImportSummary?
+    @Published private(set) var launchJournalError: String?
+    @Published private(set) var launchRestoreNotice: String?
     @Published private(set) var inspector: TrackInspectorViewModel?
     @Published var startTab: StartTab = .library
     @Published private(set) var workspace: PlaylistWorkspaceViewModel?
@@ -223,6 +228,7 @@ final class AppShell: ObservableObject {
         guard importMenuEnabled, let library else { return ImportSummary() }
         let summary = await library.importFiles(urls: urls, mode: mode)
         lastImportSummary = summary
+        workspace?.refreshTrackCatalog()
         return summary
     }
 
@@ -231,6 +237,7 @@ final class AppShell: ObservableObject {
         guard importMenuEnabled, let library else { return ImportSummary() }
         let summary = await library.importFromDrop(urls: urls)
         lastImportSummary = summary
+        workspace?.refreshTrackCatalog()
         return summary
     }
 
@@ -259,22 +266,26 @@ final class AppShell: ObservableObject {
     }
 
     private func teardownWorkspace() {
-        guard let workspace else { return }
-        workspace.onModeChanged = nil
-        workspace.onSegmentsChanged = nil
-        if let live = workspace.liveViewModel {
-            if case .playing = live.state {
-                live.togglePlayPause()
+        if let workspace {
+            workspace.onModeChanged = nil
+            workspace.onSegmentsChanged = nil
+            if let live = workspace.liveViewModel {
+                if case .playing = live.state {
+                    live.togglePlayPause()
+                }
+                live.deactivate()
             }
-            live.deactivate()
+            workspace.editPreview.pause()
+            workspace.editPreview.reset()
         }
-        workspace.editPreview.pause()
-        workspace.editPreview.reset()
         liveEngine.pause()
         liveEngine.duck(false)
         analysisQueue?.setLiveActive(false)
         self.workspace = nil
         inspector = nil
+        // Explicit Back / close discards the saved Live session; crash or quit
+        // preserves it so the next launch can restore the paused hold.
+        liveJournal?.clear()
     }
 
     private func makeWorkspace(playlistID: UUID) -> PlaylistWorkspaceViewModel? {
@@ -339,21 +350,51 @@ final class AppShell: ObservableObject {
     }
 
     private func restoreLiveSessionIfApplicable() {
-        guard let controller = liveRecoveryController,
-              let snapshot = controller.restoreHeldStateOnLaunch() else { return }
+        guard let controller = liveRecoveryController else { return }
+        let snapshot = controller.restoreHeldStateOnLaunch()
+        if let error = controller.lastLaunchJournalError {
+            launchJournalError = "Could not read the saved playback position (journal error: \(error.localizedDescription)). Nothing is playing; press play when ready."
+        }
+        guard let snapshot else { return }
         guard let playlistRepository,
               let playlist = try? playlistRepository.loadPlaylist(id: snapshot.playlistID),
               let workspace = makeWorkspace(playlistID: playlist.id) else {
+            launchRestoreNotice = "The saved Live session's Playlist is no longer available. Nothing is playing."
             liveJournal?.clear()
             return
         }
         self.workspace = workspace
-        if workspace.restoreLiveHold(skipUnavailable: true) {
+        startTab = .playlists
+
+        if let entryID = snapshot.entryID {
+            guard workspace.snapshot.entries.contains(where: { $0.id == entryID }) else {
+                launchRestoreNotice = "The saved Live position was in an entry that was removed from this Playlist. Nothing is playing."
+                liveJournal?.clear()
+                return
+            }
+            guard workspace.journaledEntryIsPlayable(entryID: entryID) else {
+                workspace.selectEntry(id: entryID)
+                workspace.presentRestorePreflightIfNeeded()
+                launchRestoreNotice = "The saved Live Track is unavailable. Nothing is playing until its file is restored and you press Go Live."
+                liveJournal?.clear()
+                return
+            }
+        }
+
+        if workspace.presentRestorePreflightIfNeeded() {
+            if let entryID = snapshot.entryID {
+                workspace.selectEntry(id: entryID)
+            }
+            return
+        }
+
+        if workspace.restoreLiveHold(skipUnavailable: false) {
             startTab = .playlists
         } else {
             workspace.onModeChanged = nil
             workspace.onSegmentsChanged = nil
             self.workspace = nil
+            launchRestoreNotice = "The saved Live session could not be restored. Nothing is playing."
             liveJournal?.clear()
         }
     }
@@ -377,6 +418,10 @@ final class AppShell: ObservableObject {
         self.playlistRepository = playlistRepository
         let importer = Importer(store: store, libraryRoot: root)
         self.importer = importer
+
+        // Reconcile missing/restored source files at launch before building
+        // the catalog/workspace or restoring a journaled Live session.
+        _ = try? importer.reconcile()
 
         let queue = dependencies.makeAnalysisQueue(store, root)
         let monitor = AnalysisMonitor(queue: queue)
@@ -420,15 +465,20 @@ final class AppShell: ObservableObject {
             self?.openTrackInspector(trackID: trackID, focus: focus)
         }
 
-        let journal = PlaybackJournal(store: store)
+        let journal = PlaybackJournal(
+            store: store,
+            assertOnError: dependencies.playbackJournalAssertOnError
+        )
         let trackRepository = repository
+        let outputProvider = dependencies.liveOutputProvider
         let controller = RecoveryController(
             engine: liveEngine,
             journal: journal,
             clock: dependencies.recoveryClock,
             trackName: { trackID in
                 (try? trackRepository.loadTrack(id: trackID))?.title
-            }
+            },
+            outputName: { outputProvider.currentOutput().name }
         )
         self.liveJournal = journal
         self.liveRecoveryController = controller
@@ -452,20 +502,13 @@ final class AppShell: ObservableObject {
             Task { @MainActor in
                 self?.lastImportSummary = summary
                 self?.library?.refresh()
+                self?.workspace?.refreshTrackCatalog()
             }
         }
 
         guard dependencies.runBackgroundWork else { return }
         queue.enqueueStale()
         coordinator.start()
-
-        let libraryForReconcile = library
-        Task.detached(priority: .utility) {
-            _ = try? importer.reconcile()
-            await MainActor.run {
-                libraryForReconcile.refresh()
-            }
-        }
     }
 
     /// Presents the Track Inspector. Library routes both context actions through
@@ -487,7 +530,7 @@ final class AppShell: ObservableObject {
         inspector.onTracksChanged = { [weak self] in
             self?.library?.refresh()
             self?.catalog?.reload()
-            self?.workspace?.reload()
+            self?.workspace?.refreshTrackCatalog()
         }
         inspector.onSegmentsChanged = { [weak self] _, _ in
             self?.library?.refresh()
@@ -509,7 +552,7 @@ final class AppShell: ObservableObject {
 
     func locateTrack(id: UUID) {
         library?.locate(trackID: id)
-        workspace?.reload()
+        workspace?.refreshTrackCatalog()
     }
 
     nonisolated static func defaultLibraryRoot() -> URL {
@@ -526,6 +569,33 @@ struct AppShellView: View {
     @ObservedObject var shell: AppShell
 
     var body: some View {
+        VStack(spacing: 0) {
+            if let launchJournalError = shell.launchJournalError {
+                launchBanner(launchJournalError, systemImage: "exclamationmark.triangle.fill")
+            }
+            if let launchRestoreNotice = shell.launchRestoreNotice {
+                launchBanner(launchRestoreNotice, systemImage: "info.circle.fill")
+            }
+            content
+        }
+    }
+
+    private func launchBanner(_ message: String, systemImage: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.callout.weight(.semibold))
+                .textSelection(.enabled)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.12))
+    }
+
+    private var content: some View {
         Group {
             if let errorMessage = shell.errorMessage {
                 VStack(spacing: 12) {

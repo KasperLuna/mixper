@@ -375,6 +375,7 @@ final class RecoveryTests: XCTestCase {
         let returned = controller.restoreHeldStateOnLaunch()
 
         XCTAssertNil(returned)
+        XCTAssertNotNil(controller.lastLaunchJournalError)
         let held = try XCTUnwrap(heldState(controller.state))
         XCTAssertTrue(held.reason.lowercased().contains("journal"), held.reason)
         XCTAssertEqual(engine.playCount, 0)
@@ -557,5 +558,90 @@ final class RecoveryTests: XCTestCase {
         held = try XCTUnwrap(heldState(controller.state))
         XCTAssertTrue(held.reason.contains("0:25"), held.reason)
         XCTAssertFalse(held.reason.contains("0:15"), held.reason)
+    }
+
+
+    // MARK: - Final review fix-wave regressions
+
+    func testRestoreNamesOutputDeviceOnDeviceChange() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let controller = RecoveryController(
+            engine: engine,
+            journal: journal,
+            clock: FakeClock(),
+            outputName: { "Studio Monitors" }
+        )
+        controller.beginLive(
+            playlistID: playlistID,
+            program: [makeItem(durationSeconds: 30)],
+            startAt: 0
+        )
+        engine.currentPositionSeconds = 7
+        engine.fire(.deviceChanged)
+
+        let held = try XCTUnwrap(heldState(controller.state))
+        XCTAssertTrue(held.reason.contains("Studio Monitors"), held.reason)
+        XCTAssertTrue(held.reason.contains("0:07"), held.reason)
+    }
+
+    func testJournalRestoreAtChunkBoundarySelectsNextChunkZero() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let entry = UUID()
+        let program = [
+            makeChunk(sourceItemID: entry, inFrame: 0, outFrame: 500),
+            makeChunk(sourceItemID: entry, inFrame: 1_000, outFrame: 1_500)
+        ]
+        let snapshot = PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: 0,
+            positionSeconds: 0,
+            inCrossfade: false,
+            savedAt: Date(),
+            entryID: entry,
+            effectivePositionSeconds: 5,
+            sourcePositionSeconds: 5
+        )
+        journal.save(snapshot)
+        let controller = makeController(engine: engine, journal: journal)
+        _ = controller.restoreHeldStateOnLaunch()
+        controller.restore(snapshot: snapshot, program: program)
+
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 0, accuracy: 1e-9)
+    }
+
+    func testRestoreMissingJournaledEntryDoesNotRemapToArbitraryItem() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let entryA = UUID()
+        let entryB = UUID()
+        let entryC = UUID()
+        let program = [
+            makeChunk(sourceItemID: entryA, inFrame: 0, outFrame: 1_000),
+            makeChunk(sourceItemID: entryC, inFrame: 1_000, outFrame: 2_000)
+        ]
+        let snapshot = PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: 0,
+            positionSeconds: 4,
+            inCrossfade: false,
+            savedAt: Date(),
+            entryID: entryB,
+            effectivePositionSeconds: 4,
+            sourcePositionSeconds: 4
+        )
+        journal.save(snapshot)
+        let controller = makeController(engine: engine, journal: journal)
+        _ = controller.restoreHeldStateOnLaunch()
+        let restored = controller.restore(snapshot: snapshot, program: program)
+
+        XCTAssertFalse(restored)
+        XCTAssertTrue(engine.startAtCalls.isEmpty, "must not start the wrong Track")
+        XCTAssertEqual(engine.playCount, 0)
+        XCTAssertTrue(controller.holdAlarm)
+        let held = try XCTUnwrap(heldState(controller.state))
+        XCTAssertTrue(held.reason.lowercased().contains("available"), held.reason)
     }
 }

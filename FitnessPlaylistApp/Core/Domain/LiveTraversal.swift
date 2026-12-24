@@ -29,6 +29,7 @@ struct LiveEntry: Identifiable, Equatable {
     let programItemIndices: [Int]
     let isTombstone: Bool
     let isSkipped: Bool
+    let autoGainDB: Double?
 }
 
 /// Effective-time presentation and navigation over a `PlaybackProgram`.
@@ -41,12 +42,14 @@ struct LiveTraversal: Equatable {
     let items: [ResolvedItem]
     let programDuration: Double
     private let chunkEntryIndices: [Int]
+    private let resolvedJoins: [UUID: Join]
 
     static let empty = LiveTraversal(
         entries: [],
         items: [],
         programDuration: 0,
-        chunkEntryIndices: []
+        chunkEntryIndices: [],
+        resolvedJoins: [:]
     )
 
     var unavailableCount: Int {
@@ -64,6 +67,8 @@ struct LiveTraversal: Equatable {
         cues: [PlaylistCue] = [],
         segmentsByTrack: [UUID: [TrackSegment]] = [:],
         edits: [PlaylistEdit] = [],
+        analyses: [UUID: AudioAnalysis] = [:],
+        autoNormalize: Bool = true,
         skipUnavailable: Bool = false
     ) -> LiveTraversal {
         let programEntries = Dictionary(
@@ -106,6 +111,9 @@ struct LiveTraversal: Equatable {
             let entrySegments = programEntry?.segments
                 ?? segmentsByTrack[entry.trackID]
                 ?? []
+            let autoGainDB: Double? = autoNormalize
+                ? analyses[entry.trackID]?.appliedGainDB
+                : nil
             let providedCues = cues.filter { $0.entryID == entry.id }
             let entrySourceCues: [PlaylistCue]
             if !providedCues.isEmpty {
@@ -141,7 +149,8 @@ struct LiveTraversal: Equatable {
                 sourceMapping: mapping,
                 programItemIndices: programEntry?.programItemIndices ?? [],
                 isTombstone: isTombstone,
-                isSkipped: isTombstone && (skipUnavailable || programEntry == nil)
+                isSkipped: isTombstone && (skipUnavailable || programEntry == nil),
+                autoGainDB: autoGainDB
             )
         }
 
@@ -164,7 +173,10 @@ struct LiveTraversal: Equatable {
             entries: entries,
             items: program.items,
             programDuration: programRangeDuration(program.items),
-            chunkEntryIndices: chunkEntryIndices
+            chunkEntryIndices: chunkEntryIndices,
+            resolvedJoins: Dictionary(
+                uniqueKeysWithValues: program.entries.map { ($0.id, $0.join) }
+            )
         )
     }
 
@@ -226,7 +238,7 @@ struct LiveTraversal: Equatable {
         var remaining = max(effectivePosition, 0)
         for (offset, chunkIndex) in chunks.enumerated() {
             let duration = max(items[chunkIndex].durationSeconds, 0)
-            if remaining <= duration || offset == chunks.count - 1 {
+            if remaining < duration || offset == chunks.count - 1 {
                 return (chunkIndex, min(remaining, duration))
             }
             remaining -= duration
@@ -273,16 +285,29 @@ struct LiveTraversal: Equatable {
     // MARK: - Class clock
 
     func classRemaining(entryID: UUID, effectivePosition: Double) -> Double {
-        let effectiveDurations = Dictionary(
-            uniqueKeysWithValues: entries.map { entry in
-                (entry.id, entry.isTombstone ? 0 : entry.effectiveDuration)
+        var effectiveDurations: [UUID: Double] = [:]
+        var chunkBoundaries: [UUID: PlaylistChunkBoundaries] = [:]
+        for entry in entries {
+            let chunks = entry.programItemIndices.filter { items.indices.contains($0) }
+            if !entry.isTombstone, let first = chunks.first, let last = chunks.last {
+                effectiveDurations[entry.id] = chunks.reduce(0.0) { total, index in
+                    total + max(items[index].durationSeconds, 0)
+                }
+                chunkBoundaries[entry.id] = PlaylistChunkBoundaries(
+                    firstChunkDuration: max(items[first].durationSeconds, 0),
+                    lastChunkDuration: max(items[last].durationSeconds, 0)
+                )
+            } else {
+                effectiveDurations[entry.id] = entry.isTombstone ? 0 : entry.effectiveDuration
             }
-        )
+        }
         return PlaylistTiming.classClock(
             entries: entries.map(\.entry),
             effectiveDurations: effectiveDurations,
             currentEntryID: entryID,
-            effectivePosition: effectivePosition
+            effectivePosition: effectivePosition,
+            chunkBoundaries: chunkBoundaries,
+            resolvedJoins: resolvedJoins
         ).remaining
     }
 
