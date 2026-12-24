@@ -10,7 +10,7 @@ enum StartTab: Hashable {
 struct StartPageView: View {
     @ObservedObject var library: LibraryViewModel
     @ObservedObject var catalog: PlaylistCatalogViewModel
-    @State private var tab: StartTab = .library
+    @Binding var tab: StartTab
 
     var body: some View {
         VStack(spacing: 0) {

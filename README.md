@@ -1,8 +1,12 @@
 # Fitness Playlist App
 
 Fully local macOS app for building and running fitness-class playlists from
-DRM-free audio files. See `docs/superpowers/specs/2026-12-13-fitness-playlist-design.md`
-and `docs/superpowers/plans/2026-12-13-fitness-playlist-v1.md`.
+DRM-free audio files. The app is organized around a Start Page (Track Library
+and Playlists tabs), the Playlist Workspace (Edit Mode preview plus locked Live
+playback via preflight), and a local SQLite library with non-destructive Edits
+and shared Track Segments. See
+`docs/superpowers/specs/2026-12-25-track-library-playlist-workspace-design.md`
+and `CONTEXT.md`.
 
 ## Build
 
@@ -14,22 +18,30 @@ and `docs/superpowers/plans/2026-12-13-fitness-playlist-v1.md`.
 xcodegen generate
 swift build
 swift test
-xcodebuild test -scheme FitnessPlaylistApp -destination 'platform=macOS'
+xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'
 ```
+
+Test suites cover storage/foreign keys, repositories, import/analysis/source
+folders, Track Library and Track Inspector, Playlist catalog/workspace/waveform
+edits, Edit preview, Live traversal/safety, recovery/journal, backup/export,
+updater, and `AppShellIntegrationTests` for navigation, Live gating, and
+relaunch restore.
 
 The app target is ad-hoc signed (`CODE_SIGN_IDENTITY = "-"`), non-sandboxed,
 macOS 14+, arm64, bundle id `com.kasperluna.FitnessPlaylistApp`.
 
 ## Acceptance status
 
-**Not yet achieved.** The automated suite (199 tests, including all four
-`AcceptanceTests` drills) is green on macOS 27.0.1 / Xcode 27.3 (2026-12-24)
-via both `swift test` and `xcodebuild test`. Still pending: the two instructor
-calibration sessions (BPM ground truth, live rehearsal), the ONNX Runtime /
-BeatThis! wiring spike, and the Sparkle-vs-custom-updater spike. The runbooks,
-session record tables, and the BPM measurement script
-(`docs/acceptance/measure-bpm.js`) are in `docs/acceptance-checklist.md`.
-**No class-critical use before every box there passes.**
+**Not yet achieved.** The automated suite (304 tests) is green via `swift test`
+and `xcodebuild test` on macOS 27.0.1 / Xcode 27.3 (2026-12-25). The manual
+redesign UX/audio checklist in `docs/acceptance-checklist.md` has **not** been
+executed; no manual visual, gesture, or audible verification is claimed. Still
+pending: that manual pass, the two instructor calibration sessions (BPM ground
+truth, live rehearsal), the ONNX Runtime / BeatThis! wiring spike, and the
+Sparkle-vs-custom-updater spike. The runbooks, session record tables, and the
+BPM measurement script (`docs/acceptance/measure-bpm.js`) are in
+`docs/acceptance-checklist.md`. **No class-critical use before every box there
+passes.**
 
 ## Pinned versions
 
@@ -51,11 +63,16 @@ step) and `bs1770-swift-v1`. No invented exact versions.
 
 GRDB + SQLite in WAL mode, `synchronous=FULL`, `foreign_keys=ON`. Migrations run
 on every open and stamp `library_setting.schema_version`. Backups use `VACUUM INTO`
-(never copy a live WAL). Schema is **v3**: `audio_analysis.bpm_locked` pins a
-manual BPM lock across analyzer-version reanalysis, and `track.bpm_tag` stores
-the file's embedded BPM tag read at ingest. Schema tables: `track`,
-`audio_analysis`, `waveform_peaks`, `beat`, `playlist`, `playlist_item`, `cut`,
-`edit_event`, `import_source`, `library_setting`, `playback_state`.
+(never copy a live WAL). Schema is **v5** (a destructive cutover for local
+disposable data): `playlist_entry` stores roles/positions/presentation/Join,
+`playlist_cue` and `playlist_edit` store Entry-bound Cues and Edits,
+`track_segment` stores shared Track Segments, `source_folder` stores configured
+Source Folders, and `playback_state` journals logical entry/effective/source
+positions. `audio_analysis.bpm_locked` pins a manual BPM lock across
+analyzer-version reanalysis, and `track.bpm_tag` stores the file's embedded BPM
+tag read at ingest. Schema tables: `track`, `track_segment`, `audio_analysis`,
+`waveform_peaks`, `beat`, `playlist`, `playlist_entry`, `playlist_cue`,
+`playlist_edit`, `source_folder`, `library_setting`, `playback_state`.
 
 ## Gatekeeper (first launch on each Mac)
 
@@ -82,9 +99,9 @@ manual check still runs.
 
 Menu commands: **Check for Updates…** (manual check → confirm → install),
 **Roll Back to Previous Version…**, and **Export Diagnostics…** (save panel).
-Check/Roll Back are disabled during Live and while a check/install is in flight.
-The Build screen shows an "Updates frozen" badge whenever the freeze toggle is
-on (the toggle itself stays in the app menu; no separate Settings screen).
+Check/Roll Back and the Import menu items are disabled during Live and while a
+check/install is in flight. The freeze toggle lives in the app menu; no separate
+Settings screen or frozen badge is shown in the redesign.
 
 **Sparkle was not adopted now.** The Mac step must run the deferred spike before
 switching, because a wrong choice strands updates. Switch-to-Sparkle criteria:

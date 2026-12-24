@@ -250,6 +250,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 editPreview.pause()
             }
             syncWaveformEditor()
+            onModeChanged?(mode)
         }
     }
     @Published private(set) var tracksByID: [UUID: Track] = [:]
@@ -265,6 +266,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     /// Fired when this workspace changes track-level Segments, including via
     /// undo/redo, so other Playlists using the Track can refresh.
     var onSegmentsChanged: ((UUID, [TrackSegment]) -> Void)?
+    /// Fired on Edit↔Live transitions so the owning shell can coordinate
+    /// engines, analysis pause, and Source Folder imports.
+    var onModeChanged: ((WorkspaceMode) -> Void)?
 
     var canUndo: Bool { history.canUndo }
     var canRedo: Bool { history.canRedo }
@@ -2092,6 +2096,30 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             entryID: selectedEntryID,
             effectivePosition: max(raw, 0)
         )
+    }
+
+    /// Attaches a launch-restored Live hold. Uses the injected session factory
+    /// (the AppShell's controller is already in the restored `.heldPaused`
+    /// state) and presents the relaunch hold without loading or playing audio
+    /// until the user explicitly resumes.
+    @discardableResult
+    func restoreLiveHold(skipUnavailable: Bool = true) -> Bool {
+        editPreview.pause()
+        let plan = liveLaunchPlan(skipUnavailable: skipUnavailable)
+        guard !plan.program.items.isEmpty,
+              !plan.traversal.playableEntries.isEmpty else { return false }
+        let live = makeLiveSession(for: plan)
+        live.onUnlock = { [weak self] in
+            self?.returnToEditFromLive()
+        }
+        liveViewModel = live
+        livePlanProgram = plan.program
+        livePlanTraversal = plan.traversal
+        livePlanPlaylistName = plan.playlistName
+        livePlanSkipUnavailable = skipUnavailable
+        live.presentRestoredHold()
+        mode = .live
+        return true
     }
 
     private func makeLiveSession(for plan: LiveLaunchPlan) -> LiveViewModel {

@@ -15,11 +15,11 @@ struct FitnessPlaylistApp: App {
                     shell.importAudioFiles(mode: .copyDefault)
                 }
                 .keyboardShortcut("o", modifiers: .command)
-                .disabled(shell.isLiveActive)
+                .disabled(!shell.importMenuEnabled)
                 Button("Import Audio Files as References…") {
                     shell.importAudioFiles(mode: .reference)
                 }
-                .disabled(shell.isLiveActive)
+                .disabled(!shell.importMenuEnabled)
             }
             CommandGroup(after: .appInfo) {
                 Toggle("Freeze Updates", isOn: Binding(

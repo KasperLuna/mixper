@@ -3,33 +3,109 @@ import AppKit
 import Combine
 import UniformTypeIdentifiers
 
-/// Composition root for the single-window app. Task 1 keeps a minimal Start
-/// page placeholder while owning the update/diagnostics infrastructure and
-/// import plumbing; later tasks build the real Track Library and Playlists UI.
+enum AppShellError: Error, Equatable {
+    case unavailable
+}
+
+/// Injectable composition seam. Production uses Application Support, real
+/// audio engines, the system output provider, and background analysis/scanning.
+/// Tests pass an in-memory store, temp library root, fake engines/clock, and
+/// disable background timers so no user data or audio hardware is touched.
+struct AppShellDependencies {
+    var libraryRoot: URL
+    var makeStore: (URL) throws -> LibraryStore
+    var previewEngine: PlaybackControlling
+    var liveEngine: PlaybackControlling
+    var recoveryClock: RecoveryClock
+    var liveOutputProvider: LiveOutputProviding
+    var liveSleep: LiveSleepAsserting
+    var makeAnalysisQueue: (LibraryStore, URL) -> AnalysisQueue
+    var runBackgroundWork: Bool
+    var updater: AppUpdater
+    var now: () -> Date
+
+    init(
+        libraryRoot: URL = AppShell.defaultLibraryRoot(),
+        makeStore: ((URL) throws -> LibraryStore)? = nil,
+        previewEngine: PlaybackControlling = PlaybackEngine(),
+        liveEngine: PlaybackControlling = PlaybackEngine(),
+        recoveryClock: RecoveryClock = DispatchRecoveryClock(),
+        liveOutputProvider: LiveOutputProviding = SystemOutputDeviceProvider(),
+        liveSleep: LiveSleepAsserting = ProcessInfoSleepAssertion(),
+        makeAnalysisQueue: ((LibraryStore, URL) -> AnalysisQueue)? = nil,
+        runBackgroundWork: Bool = true,
+        updater: AppUpdater = AppUpdater(),
+        now: @escaping () -> Date = { Date() }
+    ) {
+        self.libraryRoot = libraryRoot
+        self.makeStore = makeStore ?? { root in
+            try LibraryStore(path: root.appendingPathComponent("Library.sqlite"))
+        }
+        self.previewEngine = previewEngine
+        self.liveEngine = liveEngine
+        self.recoveryClock = recoveryClock
+        self.liveOutputProvider = liveOutputProvider
+        self.liveSleep = liveSleep
+        self.makeAnalysisQueue = makeAnalysisQueue ?? { store, root in
+            AnalysisQueue(
+                store: store,
+                libraryRoot: root,
+                bpmDetectorFactory: { BeatThisBPMDetector() },
+                loudnessMeasurerFactory: { LoudnessAnalyzer() }
+            )
+        }
+        self.runBackgroundWork = runBackgroundWork
+        self.updater = updater
+        self.now = now
+    }
+
+    static func production() -> AppShellDependencies {
+        AppShellDependencies()
+    }
+}
+
+/// Composition root for the single-window app. Owns persistence, background
+/// services, the Start Page tabs, the current Playlist workspace, and both
+/// audio engines (Edit preview vs Live) so no concurrent playback can occur.
 @MainActor
 final class AppShell: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var updatesFrozen: Bool
     @Published private(set) var lastImportSummary: ImportSummary?
     @Published private(set) var inspector: TrackInspectorViewModel?
+    @Published var startTab: StartTab = .library
+    @Published private(set) var workspace: PlaylistWorkspaceViewModel?
 
     let updateFlow: UpdateFlowController
     private(set) var library: LibraryViewModel?
     private(set) var catalog: PlaylistCatalogViewModel?
-    var isLiveActive: Bool { false }
+    private(set) var store: LibraryStore?
+    private(set) var repository: LibraryRepository?
+    private(set) var playlistRepository: PlaylistRepository?
+    private(set) var importer: Importer?
+    private(set) var analysisQueue: AnalysisQueue?
+    private(set) var analysisMonitor: AnalysisMonitor?
+    private(set) var sourceFolderCoordinator: SourceFolderCoordinator?
+    private(set) var liveJournal: PlaybackJournal?
+    private(set) var liveRecoveryController: RecoveryController?
 
+    var isLiveActive: Bool { workspace?.mode == .live }
+    var importMenuEnabled: Bool { !isLiveActive }
+
+    let previewEngine: PlaybackControlling
+    let liveEngine: PlaybackControlling
+    private let dependencies: AppShellDependencies
     private let updater: AppUpdater
+    private let libraryRoot: URL
     private let recentErrorKinds = RecentErrorKinds()
     private var updateFlowCancellable: AnyCancellable?
-    private var store: LibraryStore?
-    private var repository: LibraryRepository?
-    private var importer: Importer?
-    private var analysisQueue: AnalysisQueue?
-    private var analysisMonitor: AnalysisMonitor?
-    private var sourceFolderCoordinator: SourceFolderCoordinator?
 
-    init() {
-        let updater = AppUpdater()
+    init(dependencies: AppShellDependencies = .production()) {
+        self.dependencies = dependencies
+        self.libraryRoot = dependencies.libraryRoot
+        self.previewEngine = dependencies.previewEngine
+        self.liveEngine = dependencies.liveEngine
+        let updater = dependencies.updater
         self.updater = updater
         self.updatesFrozen = updater.freezeUpdates
         self.updateFlow = UpdateFlowController(updater: updater)
@@ -112,6 +188,12 @@ final class AppShell: ObservableObject {
         }
     }
 
+    @discardableResult
+    func exportLibrary(to bundleURL: URL) throws -> ExportSummary {
+        guard let store else { throw AppShellError.unavailable }
+        return try ExportBundle(store: store, libraryRoot: libraryRoot).export(to: bundleURL)
+    }
+
     private func presentAlert(title: String, message: String) {
         let alert = NSAlert()
         alert.messageText = title
@@ -123,6 +205,7 @@ final class AppShell: ObservableObject {
     // MARK: - Import
 
     func importAudioFiles(mode: StorageModeChoice) {
+        guard importMenuEnabled else { return }
         let panel = NSOpenPanel()
         panel.title = mode == .reference ? "Import Audio Files (Reference)" : "Import Audio Files"
         panel.prompt = "Import"
@@ -137,8 +220,16 @@ final class AppShell: ObservableObject {
 
     @discardableResult
     func importFiles(_ urls: [URL], mode: StorageModeChoice) async -> ImportSummary {
-        guard let library else { return ImportSummary() }
+        guard importMenuEnabled, let library else { return ImportSummary() }
         let summary = await library.importFiles(urls: urls, mode: mode)
+        lastImportSummary = summary
+        return summary
+    }
+
+    @discardableResult
+    func importDroppedFiles(_ urls: [URL]) async -> ImportSummary {
+        guard importMenuEnabled, let library else { return ImportSummary() }
+        let summary = await library.importFromDrop(urls: urls)
         lastImportSummary = summary
         return summary
     }
@@ -148,13 +239,128 @@ final class AppShell: ObservableObject {
         library?.dismissImportSummary()
     }
 
+    // MARK: - Navigation
+
+    /// Opens a Playlist in the workspace, always in Edit Mode. Called from the
+    /// catalog's `onOpenPlaylist` callback and its create/open actions.
+    func openPlaylist(id: UUID) {
+        teardownWorkspace()
+        guard let workspace = makeWorkspace(playlistID: id) else { return }
+        self.workspace = workspace
+        startTab = .playlists
+    }
+
+    /// Back from the workspace returns to the Start Page on the Playlists tab.
+    func closeWorkspace() {
+        teardownWorkspace()
+        startTab = .playlists
+        catalog?.reload()
+        library?.refresh()
+    }
+
+    private func teardownWorkspace() {
+        guard let workspace else { return }
+        workspace.onModeChanged = nil
+        workspace.onSegmentsChanged = nil
+        if let live = workspace.liveViewModel {
+            if case .playing = live.state {
+                live.togglePlayPause()
+            }
+            live.deactivate()
+        }
+        workspace.editPreview.pause()
+        workspace.editPreview.reset()
+        liveEngine.pause()
+        liveEngine.duck(false)
+        analysisQueue?.setLiveActive(false)
+        self.workspace = nil
+        inspector = nil
+    }
+
+    private func makeWorkspace(playlistID: UUID) -> PlaylistWorkspaceViewModel? {
+        guard let store, let repository, let playlistRepository else { return nil }
+        let workspace = PlaylistWorkspaceViewModel(
+            playlistID: playlistID,
+            store: store,
+            repository: repository,
+            playlistRepository: playlistRepository,
+            analysisMonitor: analysisMonitor,
+            playbackEngine: previewEngine,
+            liveSessionFactory: { [weak self] plan in
+                guard let self else {
+                    preconditionFailure("AppShell deallocated while starting Live")
+                }
+                return self.makeLiveSession(for: plan)
+            }
+        )
+        workspace.onSegmentsChanged = { [weak self] _, _ in
+            self?.library?.refresh()
+            self?.catalog?.reload()
+        }
+        workspace.onModeChanged = { [weak self] mode in
+            self?.workspaceModeDidChange(mode)
+        }
+        return workspace
+    }
+
+    private func makeLiveSession(for plan: LiveLaunchPlan) -> LiveViewModel {
+        guard let controller = liveRecoveryController else {
+            preconditionFailure("Live recovery controller unavailable")
+        }
+        return LiveViewModel(
+            controller: controller,
+            engine: liveEngine,
+            playlistID: plan.playlistID,
+            program: plan.program,
+            info: plan.info,
+            outputProvider: dependencies.liveOutputProvider,
+            sleep: dependencies.liveSleep,
+            now: dependencies.now
+        )
+    }
+
+    private func workspaceModeDidChange(_ mode: WorkspaceMode) {
+        switch mode {
+        case .live:
+            workspace?.editPreview.pause()
+            workspace?.editPreview.reset()
+            analysisQueue?.setLiveActive(true)
+            liveEngine.duck(false)
+        case .edit:
+            workspace?.liveViewModel?.deactivate()
+            liveEngine.pause()
+            liveEngine.duck(false)
+            analysisQueue?.setLiveActive(false)
+        }
+    }
+
+    private func restoreLiveSessionIfApplicable() {
+        guard let controller = liveRecoveryController,
+              let snapshot = controller.restoreHeldStateOnLaunch() else { return }
+        guard let playlistRepository,
+              let playlist = try? playlistRepository.loadPlaylist(id: snapshot.playlistID),
+              let workspace = makeWorkspace(playlistID: playlist.id) else {
+            liveJournal?.clear()
+            return
+        }
+        self.workspace = workspace
+        if workspace.restoreLiveHold(skipUnavailable: true) {
+            startTab = .playlists
+        } else {
+            workspace.onModeChanged = nil
+            workspace.onSegmentsChanged = nil
+            self.workspace = nil
+            liveJournal?.clear()
+        }
+    }
+
     // MARK: - Composition
 
     private func setUp() throws {
-        let root = Self.libraryRoot()
+        let root = libraryRoot
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        let store = try LibraryStore(path: root.appendingPathComponent("Library.sqlite"))
+        let store = try dependencies.makeStore(root)
         self.store = store
         let errorKinds = recentErrorKinds
         updateFlow.diagnostics = DiagnosticsExport(
@@ -164,22 +370,18 @@ final class AppShell: ObservableObject {
         let repository = LibraryRepository(store: store, libraryRoot: root)
         self.repository = repository
         let playlistRepository = PlaylistRepository(store: store)
+        self.playlistRepository = playlistRepository
         let importer = Importer(store: store, libraryRoot: root)
         self.importer = importer
 
-        let queue = AnalysisQueue(
-            store: store,
-            libraryRoot: root,
-            bpmDetectorFactory: { BeatThisBPMDetector() },
-            loudnessMeasurerFactory: { LoudnessAnalyzer() }
-        )
+        let queue = dependencies.makeAnalysisQueue(store, root)
         let monitor = AnalysisMonitor(queue: queue)
         let coordinator = SourceFolderCoordinator(
             store: store,
             libraryRoot: root,
             importer: importer,
             analysisQueue: queue,
-            isLiveActive: { false }
+            isLiveActive: { [weak self] in self?.isLiveActive ?? false }
         )
         let library = LibraryViewModel(
             store: store,
@@ -200,15 +402,34 @@ final class AppShell: ObservableObject {
             playlistRepository: playlistRepository
         )
         self.catalog = catalog
+
         library.onPlaylistsChanged = { [weak catalog] in
             catalog?.reload()
         }
         catalog.onPlaylistsChanged = { [weak self] in
             self?.library?.refresh()
         }
-        self.library?.onOpenInspector = { [weak self] trackID, focus in
+        catalog.onOpenPlaylist = { [weak self] playlistID in
+            self?.openPlaylist(id: playlistID)
+        }
+        library.onOpenInspector = { [weak self] trackID, focus in
             self?.openTrackInspector(trackID: trackID, focus: focus)
         }
+
+        let journal = PlaybackJournal(store: store)
+        let trackRepository = repository
+        let controller = RecoveryController(
+            engine: liveEngine,
+            journal: journal,
+            clock: dependencies.recoveryClock,
+            trackName: { trackID in
+                (try? trackRepository.loadTrack(id: trackID))?.title
+            }
+        )
+        self.liveJournal = journal
+        self.liveRecoveryController = controller
+
+        restoreLiveSessionIfApplicable()
 
         // Set ONCE. Queue callbacks are delivered off-main; every callback hops
         // to the main actor before touching a view model.
@@ -230,6 +451,7 @@ final class AppShell: ObservableObject {
             }
         }
 
+        guard dependencies.runBackgroundWork else { return }
         queue.enqueueStale()
         coordinator.start()
 
@@ -260,9 +482,12 @@ final class AppShell: ObservableObject {
         )
         inspector.onTracksChanged = { [weak self] in
             self?.library?.refresh()
+            self?.catalog?.reload()
+            self?.workspace?.reload()
         }
         inspector.onSegmentsChanged = { [weak self] _, _ in
             self?.library?.refresh()
+            self?.catalog?.reload()
         }
         self.inspector = inspector
     }
@@ -271,7 +496,18 @@ final class AppShell: ObservableObject {
         inspector = nil
     }
 
-    private static func libraryRoot() -> URL {
+    // MARK: - Workspace track actions
+
+    func showInFinder(track: Track) {
+        library?.reveal(trackID: track.id)
+    }
+
+    func locateTrack(id: UUID) {
+        library?.locate(trackID: id)
+        workspace?.reload()
+    }
+
+    nonisolated static func defaultLibraryRoot() -> URL {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -296,8 +532,26 @@ struct AppShellView: View {
                         .multilineTextAlignment(.center)
                 }
                 .padding(40)
+            } else if let workspace = shell.workspace {
+                PlaylistWorkspaceView(
+                    viewModel: workspace,
+                    onBack: { shell.closeWorkspace() },
+                    onShowInFinder: { shell.showInFinder(track: $0) },
+                    onLocateTrack: { shell.locateTrack(id: $0) },
+                    onShowTrackInfo: { trackID in
+                        shell.openTrackInspector(
+                            trackID: trackID,
+                            focus: .info,
+                            openedFromPlaylist: true
+                        )
+                    }
+                )
             } else if let library = shell.library, let catalog = shell.catalog {
-                StartPageView(library: library, catalog: catalog)
+                StartPageView(
+                    library: library,
+                    catalog: catalog,
+                    tab: $shell.startTab
+                )
             } else {
                 Text("Loading Track Library…")
                     .foregroundStyle(.secondary)

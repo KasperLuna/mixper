@@ -1,0 +1,391 @@
+import XCTest
+import AVFoundation
+@testable import FitnessPlaylistApp
+
+@MainActor
+final class AppShellIntegrationTests: XCTestCase {
+    // MARK: - Fakes
+
+    private final class FakeEngine: PlaybackControlling, PlaybackActivityReporting, VolumeControlling {
+        var onInterruption: ((Interruption) -> Void)?
+        var currentPositionSeconds: Double = 0
+        var currentItemIndex: Int = 0
+        var programDurationSeconds: Double = 0
+        var isPlaying = false
+        var playCount = 0
+        var pauseCount = 0
+        var volumeCalls: [Double] = []
+        var duckCalls: [Bool] = []
+        var loadCalls: [(program: [ResolvedItem], startAt: Int)] = []
+        var startAtCalls: [(itemIndex: Int, positionSeconds: Double)] = []
+
+        func load(program: [ResolvedItem], startAt index: Int) {
+            loadCalls.append((program, index))
+            currentItemIndex = index
+            currentPositionSeconds = 0
+            isPlaying = false
+        }
+
+        func play() {
+            playCount += 1
+            isPlaying = true
+        }
+
+        func pause() {
+            pauseCount += 1
+            isPlaying = false
+        }
+
+        func duck(_ on: Bool) {
+            duckCalls.append(on)
+        }
+
+        func jumpToItem(_ index: Int) {
+            currentItemIndex = index
+            currentPositionSeconds = 0
+        }
+
+        func restartCurrentItem() {
+            currentPositionSeconds = 0
+        }
+
+        func startAt(itemIndex: Int, positionSeconds: Double) {
+            startAtCalls.append((itemIndex, positionSeconds))
+            currentItemIndex = itemIndex
+            currentPositionSeconds = positionSeconds
+            isPlaying = false
+        }
+
+        func setMasterGainDB(_ db: Double) {
+            volumeCalls.append(db)
+        }
+    }
+
+    private final class NoopClock: RecoveryClock {
+        var now = Date(timeIntervalSinceReferenceDate: 0)
+        func startTicking(every interval: TimeInterval, _ tick: @escaping () -> Void) {}
+        func stopTicking() {}
+    }
+
+    private struct StaticOutput: LiveOutputProviding {
+        var info = LiveOutputInfo(name: "Test Output", kind: .wired)
+        func currentOutput() -> LiveOutputInfo { info }
+    }
+
+    private final class FakeSleep: LiveSleepAsserting {
+        var beginCount = 0
+        var endCount = 0
+        func begin() { beginCount += 1 }
+        func end() { endCount += 1 }
+    }
+
+    private struct FixtureBPMDetector: BPMDetecting {
+        var analyzerVersion: String = "fixture-bpm-v1"
+        func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {}
+        func finish() throws -> BPMResult {
+            BPMResult(
+                beats: [Beat(timeSeconds: 0.05, isDownbeat: true)],
+                bpmDetected: 128,
+                confidence: .high,
+                octaveAmbiguous: false
+            )
+        }
+    }
+
+    private struct FixtureLoudnessMeasurer: LoudnessMeasuring {
+        var analyzerVersion: String = "fixture-loudness-v1"
+        func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {}
+        func finish() throws -> LoudnessResult {
+            LoudnessResult(integratedLUFS: -14, truePeakDBTP: -1)
+        }
+    }
+
+    private struct Environment {
+        let shell: AppShell
+        let store: LibraryStore
+        let root: URL
+        let libraryRoot: URL
+        let importer: Importer
+        let libraryRepository: LibraryRepository
+        let playlistRepository: PlaylistRepository
+        let previewEngine: FakeEngine
+        let liveEngine: FakeEngine
+    }
+
+    private var fixturesDirectory: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures", isDirectory: true)
+    }
+
+    private func makeEnvironment(
+        store existingStore: LibraryStore? = nil,
+        root existingRoot: URL? = nil
+    ) throws -> Environment {
+        let store = try existingStore ?? LibraryStore.makeInMemoryForTesting()
+        let root = existingRoot ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppShellIntegration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if existingRoot == nil {
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        }
+
+        let previewEngine = FakeEngine()
+        let liveEngine = FakeEngine()
+        let defaultsName = "AppShellIntegrationTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: defaultsName) }
+
+        let dependencies = AppShellDependencies(
+            libraryRoot: root,
+            makeStore: { _ in store },
+            previewEngine: previewEngine,
+            liveEngine: liveEngine,
+            recoveryClock: NoopClock(),
+            liveOutputProvider: StaticOutput(),
+            liveSleep: FakeSleep(),
+            makeAnalysisQueue: { store, libraryRoot in
+                AnalysisQueue(
+                    store: store,
+                    libraryRoot: libraryRoot,
+                    analyzerVersion: "fixture-v1",
+                    bpmDetectorFactory: { FixtureBPMDetector() },
+                    loudnessMeasurerFactory: { FixtureLoudnessMeasurer() }
+                )
+            },
+            runBackgroundWork: false,
+            updater: AppUpdater(defaults: defaults)
+        )
+        let shell = AppShell(dependencies: dependencies)
+        return Environment(
+            shell: shell,
+            store: store,
+            root: root,
+            libraryRoot: root,
+            importer: Importer(store: store, libraryRoot: root),
+            libraryRepository: LibraryRepository(store: store, libraryRoot: root),
+            playlistRepository: PlaylistRepository(store: store),
+            previewEngine: previewEngine,
+            liveEngine: liveEngine
+        )
+    }
+
+    private func copyFixture(_ name: String, into environment: Environment) throws -> URL {
+        let directory = environment.root
+            .appendingPathComponent("source-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent(name)
+        try FileManager.default.copyItem(
+            at: fixturesDirectory.appendingPathComponent(name),
+            to: destination
+        )
+        return destination
+    }
+
+    @discardableResult
+    private func importFixture(
+        _ name: String,
+        mode: StorageModeChoice = .reference,
+        into environment: Environment
+    ) throws -> Track {
+        let source = try copyFixture(name, into: environment)
+        return try environment.importer.importFile(at: source, mode: mode)
+    }
+
+    private func makePlaylist(
+        name: String,
+        trackID: UUID?,
+        in environment: Environment
+    ) throws -> (Playlist, PlaylistEntry?) {
+        let playlist = try environment.playlistRepository.createPlaylist(name: name)
+        guard let trackID else { return (playlist, nil) }
+        let entry = PlaylistEntry(
+            id: UUID(),
+            playlistID: playlist.id,
+            trackID: trackID,
+            role: .main,
+            position: 0,
+            titleOverride: nil,
+            subtitle: "",
+            brief: "",
+            join: .crossfade1s
+        )
+        try environment.playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: [entry],
+                cues: [],
+                edits: [],
+                segmentsByTrack: [:]
+            )
+        )
+        return (playlist, entry)
+    }
+
+    // MARK: - Tests
+
+    func testAppShellStartsOnLibraryTab() throws {
+        let environment = try makeEnvironment()
+
+        XCTAssertEqual(environment.shell.startTab, .library)
+        XCTAssertNil(environment.shell.workspace)
+        XCTAssertNil(environment.shell.errorMessage)
+        XCTAssertNotNil(environment.shell.library)
+        XCTAssertNotNil(environment.shell.catalog)
+        XCTAssertFalse(environment.shell.isLiveActive)
+        XCTAssertTrue(environment.shell.importMenuEnabled)
+        XCTAssertTrue(environment.shell.library?.rows.isEmpty ?? false)
+    }
+
+    func testOpenPlaylistDefaultsEditAndBackReturnsToCatalog() throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, _) = try makePlaylist(
+            name: "Morning Class",
+            trackID: track.id,
+            in: environment
+        )
+
+        environment.shell.catalog?.open(playlistID: playlist.id)
+
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        XCTAssertEqual(workspace.playlistID, playlist.id)
+        XCTAssertEqual(workspace.mode, .edit)
+        XCTAssertEqual(environment.shell.startTab, .playlists)
+        XCTAssertFalse(environment.shell.isLiveActive)
+
+        environment.shell.closeWorkspace()
+
+        XCTAssertNil(environment.shell.workspace)
+        XCTAssertEqual(environment.shell.startTab, .playlists)
+        XCTAssertFalse(environment.shell.isLiveActive)
+        XCTAssertTrue(
+            environment.shell.catalog?.cards.contains { $0.id == playlist.id } ?? false
+        )
+        XCTAssertTrue(environment.shell.library?.rows.contains { $0.id == track.id } ?? false)
+    }
+
+    func testImportMenuDisabledWhileLiveActive() async throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, _) = try makePlaylist(
+            name: "Live Safety",
+            trackID: track.id,
+            in: environment
+        )
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        defer { environment.shell.closeWorkspace() }
+
+        XCTAssertTrue(environment.shell.importMenuEnabled)
+        XCTAssertFalse(environment.shell.isLiveActive)
+
+        workspace.requestMode(.live)
+        XCTAssertEqual(workspace.mode, .live)
+        XCTAssertNotNil(workspace.liveViewModel)
+        XCTAssertTrue(environment.shell.isLiveActive)
+        XCTAssertFalse(environment.shell.importMenuEnabled)
+
+        let blockedSource = try copyFixture("tone.aiff", into: environment)
+        let blockedSummary = await environment.shell.importFiles(
+            [blockedSource],
+            mode: .reference
+        )
+        XCTAssertTrue(blockedSummary.importedTrackIDs.isEmpty)
+        XCTAssertEqual(
+            try environment.libraryRepository.loadTracks(includeUnavailable: true).count,
+            1
+        )
+
+        workspace.requestMode(.edit)
+        XCTAssertEqual(workspace.mode, .edit)
+        XCTAssertFalse(environment.shell.isLiveActive)
+        XCTAssertTrue(environment.shell.importMenuEnabled)
+        XCTAssertGreaterThanOrEqual(environment.liveEngine.pauseCount, 1)
+
+        workspace.requestMode(.live)
+        XCTAssertTrue(environment.shell.isLiveActive)
+        environment.shell.closeWorkspace()
+        XCTAssertNil(environment.shell.workspace)
+        XCTAssertFalse(environment.shell.isLiveActive)
+        XCTAssertTrue(environment.shell.importMenuEnabled)
+        XCTAssertGreaterThanOrEqual(environment.liveEngine.pauseCount, 2)
+
+        let allowedSummary = await environment.shell.importFiles(
+            [blockedSource],
+            mode: .reference
+        )
+        XCTAssertEqual(allowedSummary.importedTrackIDs.count, 1)
+        environment.shell.analysisQueue?.waitUntilIdle()
+        XCTAssertEqual(
+            try environment.libraryRepository.loadTracks(includeUnavailable: true).count,
+            2
+        )
+    }
+
+    func testCatalogCreateThenOpenEdit() throws {
+        let environment = try makeEnvironment()
+
+        let playlistID = try XCTUnwrap(environment.shell.catalog?.createPlaylist())
+
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        XCTAssertEqual(workspace.playlistID, playlistID)
+        XCTAssertEqual(workspace.mode, .edit)
+        XCTAssertEqual(workspace.snapshot.playlist.id, playlistID)
+        XCTAssertTrue(workspace.snapshot.playlist.autoNormalize)
+        XCTAssertEqual(environment.shell.startTab, .playlists)
+        XCTAssertEqual(environment.shell.catalog?.cards.map(\.id), [playlistID])
+        XCTAssertEqual(environment.liveEngine.playCount, 0)
+    }
+
+    func testRelaunchRestoresHeldLivePausedWithoutAutoplay() throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, entry) = try makePlaylist(
+            name: "Restore Class",
+            trackID: track.id,
+            in: environment
+        )
+        let unwrappedEntry = try XCTUnwrap(entry)
+
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        workspace.requestMode(.live)
+        let live = try XCTUnwrap(workspace.liveViewModel)
+        live.resume()
+        XCTAssertEqual(live.state, .playing)
+        XCTAssertEqual(environment.liveEngine.playCount, 1)
+
+        environment.liveEngine.currentItemIndex = 0
+        environment.liveEngine.currentPositionSeconds = 0.12
+        live.togglePlayPause()
+        XCTAssertNotEqual(live.state, .playing)
+        let saved = try XCTUnwrap(PlaybackJournal(store: environment.store).load())
+        XCTAssertEqual(saved.playlistID, playlist.id)
+        XCTAssertEqual(saved.entryID, unwrappedEntry.id)
+        XCTAssertEqual(saved.effectivePositionSeconds ?? -1, 0.12, accuracy: 0.001)
+
+        environment.shell.closeWorkspace()
+        XCTAssertNil(environment.shell.workspace)
+
+        let relaunch = try makeEnvironment(store: environment.store, root: environment.root)
+        defer { relaunch.shell.closeWorkspace() }
+
+        XCTAssertEqual(relaunch.shell.startTab, .playlists)
+        let restoredWorkspace = try XCTUnwrap(relaunch.shell.workspace)
+        XCTAssertEqual(restoredWorkspace.playlistID, playlist.id)
+        XCTAssertEqual(restoredWorkspace.mode, .live)
+        let restoredLive = try XCTUnwrap(restoredWorkspace.liveViewModel)
+        XCTAssertNotEqual(restoredLive.state, .playing)
+        XCTAssertEqual(relaunch.liveEngine.playCount, 0, "relaunch must never autoplay")
+        XCTAssertTrue(relaunch.liveEngine.startAtCalls.isEmpty)
+        XCTAssertEqual(restoredLive.viewState.banner.kind, .restoredHold)
+        XCTAssertTrue(restoredLive.viewState.banner.isAlarm)
+        XCTAssertEqual(restoredLive.currentProgramEntryID, unwrappedEntry.id)
+        XCTAssertEqual(restoredLive.currentEffectivePosition, 0.12, accuracy: 0.001)
+
+        restoredLive.resume()
+        XCTAssertEqual(relaunch.liveEngine.playCount, 1, "resume is explicit")
+        XCTAssertEqual(restoredLive.state, .playing)
+    }
+}

@@ -287,6 +287,8 @@ final class ExportTests: XCTestCase {
         let manifest = try ExportManifest.load(
             from: fixture.bundleURL.appendingPathComponent("manifest.json")
         )
+        XCTAssertEqual(manifest.schemaVersion, 5)
+        XCTAssertEqual(manifest.schemaVersion, LibraryStore.schemaVersion)
         XCTAssertEqual(manifest.playlists, [])
         XCTAssertEqual(manifest.itemCount, 0)
         XCTAssertEqual(manifest.cutIDs, [])
@@ -296,8 +298,11 @@ final class ExportTests: XCTestCase {
         )
         XCTAssertEqual(manifest.analysisKeys.count, 2)
         XCTAssertEqual(manifest.beatCount, 2)
-        XCTAssertEqual(manifest.songDetailCount, 0)
-        XCTAssertEqual(manifest.songSectionCount, 0)
+        XCTAssertEqual(manifest.trackSegmentCount, 0)
+        XCTAssertEqual(manifest.playlistCueCount, 0)
+        XCTAssertEqual(manifest.playlistEditCount, 0)
+        XCTAssertEqual(manifest.joins, [])
+        XCTAssertEqual(manifest.sourceFolderCount, 0)
 
         let audioRoot = fixture.bundleURL.appendingPathComponent("Audio", isDirectory: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: audioRoot.path))
@@ -332,6 +337,10 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(summary.restoredCutCount, 0)
         XCTAssertEqual(summary.restoredAnalysisCount, 2)
         XCTAssertEqual(summary.restoredBeatCount, 2)
+        XCTAssertEqual(summary.restoredSegmentCount, 0)
+        XCTAssertEqual(summary.restoredCueCount, 0)
+        XCTAssertEqual(summary.restoredEditCount, 0)
+        XCTAssertEqual(summary.restoredSourceFolderCount, 0)
 
         let databaseURL = try XCTUnwrap(summary.databaseURL)
         let targetStore = try LibraryStore(path: databaseURL)
@@ -366,7 +375,19 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(try rowCount("playlist_entry", in: targetStore), manifest.itemCount)
         XCTAssertEqual(
             try rowCount("playlist_edit", in: targetStore),
-            manifest.cutIDs.count
+            manifest.playlistEditCount
+        )
+        XCTAssertEqual(
+            try rowCount("track_segment", in: targetStore),
+            manifest.trackSegmentCount
+        )
+        XCTAssertEqual(
+            try rowCount("playlist_cue", in: targetStore),
+            manifest.playlistCueCount
+        )
+        XCTAssertEqual(
+            try rowCount("source_folder", in: targetStore),
+            manifest.sourceFolderCount
         )
         XCTAssertEqual(try rowCount("audio_analysis", in: targetStore), manifest.analysisKeys.count)
         XCTAssertEqual(try rowCount("beat", in: targetStore), manifest.beatCount)
@@ -586,7 +607,8 @@ final class ExportTests: XCTestCase {
         )
         for key in [
             "playlists", "itemCount", "cutIDs", "analysisKeys", "beatCount",
-            "songDetailCount", "songSectionCount"
+            "trackSegmentCount", "playlistCueCount", "playlistEditCount",
+            "joins", "sourceFolderCount"
         ] {
             object.removeValue(forKey: key)
         }
@@ -599,7 +621,363 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(manifest.cutIDs, [])
         XCTAssertEqual(manifest.analysisKeys, [])
         XCTAssertEqual(manifest.beatCount, 0)
-        XCTAssertEqual(manifest.songDetailCount, 0)
-        XCTAssertEqual(manifest.songSectionCount, 0)
+        XCTAssertEqual(manifest.trackSegmentCount, 0)
+        XCTAssertEqual(manifest.playlistCueCount, 0)
+        XCTAssertEqual(manifest.playlistEditCount, 0)
+        XCTAssertEqual(manifest.joins, [])
+        XCTAssertEqual(manifest.sourceFolderCount, 0)
+    }
+
+    // MARK: - New workspace schema inventory and round-trip
+
+    private struct WorkspaceFixture {
+        let environment: Environment
+        let track: Track
+        let playlist: Playlist
+        let entries: [PlaylistEntry]
+        let cues: [PlaylistCue]
+        let edits: [PlaylistEdit]
+        let segments: [TrackSegment]
+        let sourceFolder: SourceFolder
+        let snapshot: PlaylistSnapshot
+    }
+
+    private func makeWorkspaceFixture() throws -> WorkspaceFixture {
+        let environment = try makeEnvironment(label: "Workspace")
+        let track = try importTrack("tone.wav", mode: .copyDefault, into: environment)
+        let libraryRepository = LibraryRepository(
+            store: environment.store,
+            libraryRoot: environment.root
+        )
+        let playlistRepository = PlaylistRepository(store: environment.store)
+
+        let playlist = try playlistRepository.createPlaylist(name: "Spin")
+        try playlistRepository.setAutoNormalize(playlistID: playlist.id, enabled: false)
+        let storedPlaylist = try XCTUnwrap(
+            try playlistRepository.loadPlaylist(id: playlist.id)
+        )
+
+        let entries = [
+            PlaylistEntry(
+                id: UUID(),
+                playlistID: playlist.id,
+                trackID: track.id,
+                role: .walkIn,
+                position: 0,
+                titleOverride: "Warmup",
+                subtitle: "Easy",
+                brief: "Start",
+                join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+            ),
+            PlaylistEntry(
+                id: UUID(),
+                playlistID: playlist.id,
+                trackID: track.id,
+                role: .main,
+                position: 1,
+                titleOverride: nil,
+                subtitle: "Build",
+                brief: "Go",
+                join: Join(mode: .crossfade, outSeconds: 1.5, inSeconds: 1.5, beatSnap: true)
+            ),
+            PlaylistEntry(
+                id: UUID(),
+                playlistID: playlist.id,
+                trackID: track.id,
+                role: .main,
+                position: 2,
+                titleOverride: "Peak",
+                subtitle: "Push",
+                brief: "Final",
+                join: Join(mode: .fadeOutIn, outSeconds: 0.5, inSeconds: 0.75, beatSnap: false)
+            ),
+            PlaylistEntry(
+                id: UUID(),
+                playlistID: playlist.id,
+                trackID: track.id,
+                role: .walkOut,
+                position: 3,
+                titleOverride: nil,
+                subtitle: "Cool",
+                brief: "End",
+                join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+            )
+        ]
+
+        let cues = [
+            PlaylistCue(
+                id: UUID(),
+                playlistID: playlist.id,
+                entryID: entries[1].id,
+                startSeconds: 0.05,
+                endSeconds: nil,
+                text: "Drop",
+                tag: .drop
+            ),
+            PlaylistCue(
+                id: UUID(),
+                playlistID: playlist.id,
+                entryID: entries[2].id,
+                startSeconds: 0.02,
+                endSeconds: 0.12,
+                text: "Push",
+                tag: .build
+            )
+        ]
+
+        let edits = [
+            PlaylistEdit(
+                id: UUID(),
+                playlistID: playlist.id,
+                entryID: entries[1].id,
+                kind: .hardCut,
+                startSeconds: 0.04,
+                endSeconds: 0.08,
+                gainDB: 0
+            ),
+            PlaylistEdit(
+                id: UUID(),
+                playlistID: playlist.id,
+                entryID: entries[2].id,
+                kind: .level,
+                startSeconds: 0.02,
+                endSeconds: 0.12,
+                gainDB: -3
+            )
+        ]
+
+        let segments = [
+            TrackSegment(
+                id: UUID(),
+                trackID: track.id,
+                startSeconds: 0.02,
+                endSeconds: 0.10,
+                name: "Build",
+                tag: .build
+            ),
+            TrackSegment(
+                id: UUID(),
+                trackID: track.id,
+                startSeconds: 0.10,
+                endSeconds: 0.20,
+                name: "Drop",
+                tag: .drop
+            )
+        ]
+
+        try playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: storedPlaylist,
+                entries: entries,
+                cues: cues,
+                edits: edits,
+                segmentsByTrack: [track.id: segments]
+            )
+        )
+
+        let folderURL = environment.root.appendingPathComponent("Watched", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        let sourceFolder = try libraryRepository.addSourceFolder(
+            url: folderURL,
+            mode: .reference
+        )
+        let snapshot = try playlistRepository.loadSnapshot(playlistID: playlist.id)
+
+        return WorkspaceFixture(
+            environment: environment,
+            track: track,
+            playlist: storedPlaylist,
+            entries: entries,
+            cues: cues,
+            edits: edits,
+            segments: segments,
+            sourceFolder: sourceFolder,
+            snapshot: snapshot
+        )
+    }
+
+    func testExportManifestSchemaVersion5CountsNewEntities() throws {
+        let fixture = try makeWorkspaceFixture()
+        let bundleURL = makeBundleURL()
+        _ = try ExportBundle(
+            store: fixture.environment.store,
+            libraryRoot: fixture.environment.root
+        ).export(to: bundleURL)
+
+        let manifest = try ExportManifest.load(
+            from: bundleURL.appendingPathComponent("manifest.json")
+        )
+
+        XCTAssertEqual(manifest.schemaVersion, 5)
+        XCTAssertEqual(manifest.trackSegmentCount, fixture.segments.count)
+        XCTAssertEqual(manifest.playlistCueCount, fixture.cues.count)
+        XCTAssertEqual(manifest.playlistEditCount, fixture.edits.count)
+        XCTAssertEqual(manifest.cutIDs.count, 1)
+        XCTAssertEqual(manifest.itemCount, fixture.entries.count)
+        XCTAssertEqual(manifest.sourceFolderCount, 1)
+        XCTAssertEqual(manifest.joins.count, fixture.entries.count)
+        XCTAssertEqual(manifest.playlists.count, 1)
+        XCTAssertEqual(manifest.playlists.first?.id, fixture.playlist.id)
+        XCTAssertEqual(manifest.playlists.first?.autoNormalize, false)
+
+        let joins = Dictionary(
+            uniqueKeysWithValues: manifest.joins.map { ($0.entryID, $0) }
+        )
+        for entry in fixture.entries {
+            let join = try XCTUnwrap(joins[entry.id])
+            XCTAssertEqual(join.playlistID, entry.playlistID)
+            XCTAssertEqual(join.mode, entry.join.mode.rawValue)
+            XCTAssertEqual(join.outSeconds, entry.join.outSeconds, accuracy: 1e-9)
+            XCTAssertEqual(join.inSeconds, entry.join.inSeconds, accuracy: 1e-9)
+            XCTAssertEqual(join.beatSnap, entry.join.beatSnap)
+        }
+    }
+
+    func testExportBundleRoundTripsNewWorkspaceTables() throws {
+        let fixture = try makeWorkspaceFixture()
+        let bundleURL = makeBundleURL()
+        let exportSummary = try ExportBundle(
+            store: fixture.environment.store,
+            libraryRoot: fixture.environment.root
+        ).export(to: bundleURL)
+        XCTAssertEqual(exportSummary.exportedTrackCount, 1)
+
+        let targetRoot = try makeTargetRoot()
+        let importSummary = try ExportBundle.importBundle(
+            at: bundleURL,
+            into: targetRoot
+        )
+        XCTAssertTrue(importSummary.databaseInstalled)
+        XCTAssertTrue(importSummary.managedAudioFailures.isEmpty)
+        XCTAssertEqual(importSummary.restoredPlaylistCount, 1)
+        XCTAssertEqual(importSummary.restoredSegmentCount, fixture.segments.count)
+        XCTAssertEqual(importSummary.restoredCueCount, fixture.cues.count)
+        XCTAssertEqual(importSummary.restoredEditCount, fixture.edits.count)
+        XCTAssertEqual(importSummary.restoredSourceFolderCount, 1)
+
+        let databaseURL = try XCTUnwrap(importSummary.databaseURL)
+        let targetStore = try LibraryStore(path: databaseURL)
+        let targetPlaylistRepository = PlaylistRepository(store: targetStore)
+        let restored = try targetPlaylistRepository.loadSnapshot(
+            playlistID: fixture.playlist.id
+        )
+
+        XCTAssertEqual(restored.playlist.id, fixture.playlist.id)
+        XCTAssertEqual(restored.playlist.name, fixture.playlist.name)
+        XCTAssertFalse(restored.playlist.autoNormalize)
+        XCTAssertEqual(restored.entries, fixture.entries)
+        XCTAssertEqual(
+            restored.cues.sorted { $0.id.uuidString < $1.id.uuidString },
+            fixture.cues.sorted { $0.id.uuidString < $1.id.uuidString }
+        )
+        XCTAssertEqual(
+            restored.edits.sorted { $0.id.uuidString < $1.id.uuidString },
+            fixture.edits.sorted { $0.id.uuidString < $1.id.uuidString }
+        )
+        XCTAssertEqual(
+            restored.segmentsByTrack[fixture.track.id]?.sorted {
+                $0.id.uuidString < $1.id.uuidString
+            },
+            fixture.segments.sorted { $0.id.uuidString < $1.id.uuidString }
+        )
+        XCTAssertEqual(restored, fixture.snapshot)
+
+        let targetLibraryRepository = LibraryRepository(
+            store: targetStore,
+            libraryRoot: targetRoot
+        )
+        let restoredFolders = try targetLibraryRepository.loadSourceFolders()
+        XCTAssertEqual(restoredFolders.count, 1)
+        XCTAssertEqual(restoredFolders.first?.id, fixture.sourceFolder.id)
+        XCTAssertEqual(
+            restoredFolders.first?.path.standardizedFileURL,
+            fixture.sourceFolder.path.standardizedFileURL
+        )
+        XCTAssertEqual(restoredFolders.first?.mode, fixture.sourceFolder.mode)
+    }
+
+    func testTombstoneSurvivesExportImport() throws {
+        let environment = try makeEnvironment(label: "Tombstone")
+        let track = try importTrack("tone.wav", mode: .copyDefault, into: environment)
+        let libraryRepository = LibraryRepository(
+            store: environment.store,
+            libraryRoot: environment.root
+        )
+        let playlistRepository = PlaylistRepository(store: environment.store)
+        let playlist = try playlistRepository.createPlaylist(name: "Tombstone Class")
+        let entry = PlaylistEntry(
+            id: UUID(),
+            playlistID: playlist.id,
+            trackID: track.id,
+            role: .main,
+            position: 0,
+            titleOverride: "Saved title",
+            subtitle: "Saved subtitle",
+            brief: "Saved brief",
+            join: Join(mode: .crossfade, outSeconds: 1, inSeconds: 1, beatSnap: true)
+        )
+        let cue = PlaylistCue(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            startSeconds: 0.05,
+            endSeconds: nil,
+            text: "Keep cue",
+            tag: .drop
+        )
+        let cut = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            kind: .hardCut,
+            startSeconds: 0.04,
+            endSeconds: 0.08,
+            gainDB: 0
+        )
+        try playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: [entry],
+                cues: [cue],
+                edits: [cut],
+                segmentsByTrack: [:]
+            )
+        )
+        try libraryRepository.markTrackDeleted(id: track.id)
+
+        let bundleURL = makeBundleURL()
+        let exportSummary = try ExportBundle(
+            store: environment.store,
+            libraryRoot: environment.root
+        ).export(to: bundleURL)
+        XCTAssertEqual(exportSummary.exportedTrackCount, 1)
+        let manifest = try ExportManifest.load(
+            from: bundleURL.appendingPathComponent("manifest.json")
+        )
+        XCTAssertTrue(manifest.tracks.contains { $0.id == track.id })
+
+        let targetRoot = try makeTargetRoot()
+        let importSummary = try ExportBundle.importBundle(
+            at: bundleURL,
+            into: targetRoot
+        )
+        XCTAssertTrue(importSummary.databaseInstalled)
+        XCTAssertTrue(importSummary.managedAudioFailures.isEmpty)
+
+        let targetStore = try LibraryStore(path: try XCTUnwrap(importSummary.databaseURL))
+        let targetLibraryRepository = LibraryRepository(
+            store: targetStore,
+            libraryRoot: targetRoot
+        )
+        let restoredTrack = try XCTUnwrap(try targetLibraryRepository.loadTrack(id: track.id))
+        XCTAssertEqual(restoredTrack.status, .deleted)
+        XCTAssertNotNil(restoredTrack.deletedAt)
+
+        let restored = try PlaylistRepository(store: targetStore).loadSnapshot(
+            playlistID: playlist.id
+        )
+        XCTAssertEqual(restored.entries, [entry])
+        XCTAssertEqual(restored.cues, [cue])
+        XCTAssertEqual(restored.edits, [cut])
     }
 }

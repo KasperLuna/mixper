@@ -56,6 +56,10 @@ struct BundleImportSummary: Equatable {
     var restoredTrackCount: Int
     var restoredPlaylistCount: Int
     var restoredCutCount: Int
+    var restoredSegmentCount: Int
+    var restoredCueCount: Int
+    var restoredEditCount: Int
+    var restoredSourceFolderCount: Int
     var restoredAnalysisCount: Int
     var restoredBeatCount: Int
     var copiedManagedFileCount: Int
@@ -91,6 +95,35 @@ struct ManifestPlaylist: Codable, Equatable {
     var id: UUID
     var name: String
     var notes: String
+    var autoNormalize: Bool
+
+    init(id: UUID, name: String, notes: String, autoNormalize: Bool = true) {
+        self.id = id
+        self.name = name
+        self.notes = notes
+        self.autoNormalize = autoNormalize
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        autoNormalize = try container.decodeIfPresent(Bool.self, forKey: .autoNormalize) ?? true
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, notes, autoNormalize
+    }
+}
+
+struct ManifestJoin: Codable, Equatable {
+    var entryID: UUID
+    var playlistID: UUID
+    var mode: String
+    var outSeconds: Double
+    var inSeconds: Double
+    var beatSnap: Bool
 }
 
 struct ManifestAnalysisKey: Codable, Equatable {
@@ -111,8 +144,11 @@ struct ExportManifest: Codable, Equatable {
     var cutIDs: [String]
     var analysisKeys: [ManifestAnalysisKey]
     var beatCount: Int
-    var songDetailCount: Int
-    var songSectionCount: Int
+    var trackSegmentCount: Int
+    var playlistCueCount: Int
+    var playlistEditCount: Int
+    var joins: [ManifestJoin]
+    var sourceFolderCount: Int
 
     static let fileName = "manifest.json"
 
@@ -126,8 +162,11 @@ struct ExportManifest: Codable, Equatable {
         cutIDs: [String] = [],
         analysisKeys: [ManifestAnalysisKey] = [],
         beatCount: Int = 0,
-        songDetailCount: Int = 0,
-        songSectionCount: Int = 0
+        trackSegmentCount: Int = 0,
+        playlistCueCount: Int = 0,
+        playlistEditCount: Int = 0,
+        joins: [ManifestJoin] = [],
+        sourceFolderCount: Int = 0
     ) {
         self.schemaVersion = schemaVersion
         self.appVersion = appVersion
@@ -138,8 +177,11 @@ struct ExportManifest: Codable, Equatable {
         self.cutIDs = cutIDs
         self.analysisKeys = analysisKeys
         self.beatCount = beatCount
-        self.songDetailCount = songDetailCount
-        self.songSectionCount = songSectionCount
+        self.trackSegmentCount = trackSegmentCount
+        self.playlistCueCount = playlistCueCount
+        self.playlistEditCount = playlistEditCount
+        self.joins = joins
+        self.sourceFolderCount = sourceFolderCount
     }
 
     // Bundles are same-app-version artifacts: older exports without the
@@ -158,19 +200,29 @@ struct ExportManifest: Codable, Equatable {
             forKey: .analysisKeys
         ) ?? []
         beatCount = try container.decodeIfPresent(Int.self, forKey: .beatCount) ?? 0
-        songDetailCount = try container.decodeIfPresent(
+        trackSegmentCount = try container.decodeIfPresent(
             Int.self,
-            forKey: .songDetailCount
+            forKey: .trackSegmentCount
         ) ?? 0
-        songSectionCount = try container.decodeIfPresent(
+        playlistCueCount = try container.decodeIfPresent(
             Int.self,
-            forKey: .songSectionCount
+            forKey: .playlistCueCount
+        ) ?? 0
+        playlistEditCount = try container.decodeIfPresent(
+            Int.self,
+            forKey: .playlistEditCount
+        ) ?? 0
+        joins = try container.decodeIfPresent([ManifestJoin].self, forKey: .joins) ?? []
+        sourceFolderCount = try container.decodeIfPresent(
+            Int.self,
+            forKey: .sourceFolderCount
         ) ?? 0
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, appVersion, exportedAt, tracks, playlists, itemCount,
-             cutIDs, analysisKeys, beatCount, songDetailCount, songSectionCount
+             cutIDs, analysisKeys, beatCount, trackSegmentCount, playlistCueCount,
+             playlistEditCount, joins, sourceFolderCount
     }
 
     static func load(from url: URL) throws -> ExportManifest {
@@ -340,8 +392,11 @@ struct ExportBundle {
             cutIDs: inventory.cutIDs,
             analysisKeys: inventory.analysisKeys,
             beatCount: inventory.beatCount,
-            songDetailCount: inventory.songDetailCount,
-            songSectionCount: inventory.songSectionCount
+            trackSegmentCount: inventory.trackSegmentCount,
+            playlistCueCount: inventory.playlistCueCount,
+            playlistEditCount: inventory.playlistEditCount,
+            joins: inventory.joins,
+            sourceFolderCount: inventory.sourceFolderCount
         )
         try manifest.write(to: staging.appendingPathComponent(ExportManifest.fileName))
 
@@ -417,6 +472,10 @@ struct ExportBundle {
             restoredTrackCount: 0,
             restoredPlaylistCount: 0,
             restoredCutCount: 0,
+            restoredSegmentCount: 0,
+            restoredCueCount: 0,
+            restoredEditCount: 0,
+            restoredSourceFolderCount: 0,
             restoredAnalysisCount: 0,
             restoredBeatCount: 0,
             copiedManagedFileCount: 0,
@@ -547,6 +606,10 @@ struct ExportBundle {
         summary.restoredTrackCount = databaseSummary.tracks
         summary.restoredPlaylistCount = databaseSummary.playlists
         summary.restoredCutCount = databaseSummary.cuts
+        summary.restoredSegmentCount = databaseSummary.segments
+        summary.restoredCueCount = databaseSummary.cues
+        summary.restoredEditCount = databaseSummary.edits
+        summary.restoredSourceFolderCount = databaseSummary.sourceFolders
         summary.restoredAnalysisCount = databaseSummary.analyses
         summary.restoredBeatCount = databaseSummary.beats
         return summary
@@ -573,6 +636,10 @@ struct ExportBundle {
         var tracks: Int
         var playlists: Int
         var cuts: Int
+        var segments: Int
+        var cues: Int
+        var edits: Int
+        var sourceFolders: Int
         var analyses: Int
         var beats: Int
     }
@@ -611,6 +678,10 @@ struct ExportBundle {
                     tracks: count("track"),
                     playlists: count("playlist"),
                     cuts: hardCutCount,
+                    segments: count("track_segment"),
+                    cues: count("playlist_cue"),
+                    edits: count("playlist_edit"),
+                    sourceFolders: count("source_folder"),
                     analyses: count("audio_analysis"),
                     beats: count("beat")
                 )
@@ -633,18 +704,27 @@ struct ExportBundle {
         var cutIDs: [String]
         var analysisKeys: [ManifestAnalysisKey]
         var beatCount: Int
-        var songDetailCount: Int
-        var songSectionCount: Int
+        var trackSegmentCount: Int
+        var playlistCueCount: Int
+        var playlistEditCount: Int
+        var joins: [ManifestJoin]
+        var sourceFolderCount: Int
     }
 
     private func loadInventory() throws -> Inventory {
         try store.dbWriter.read { db in
             let playlists = try Row.fetchAll(
                 db,
-                sql: "SELECT id, name FROM playlist ORDER BY created_at, id"
+                sql: "SELECT id, name, auto_normalize FROM playlist ORDER BY created_at, id"
             ).compactMap { row -> ManifestPlaylist? in
                 guard let id = UUID(uuidString: row["id"]) else { return nil }
-                return ManifestPlaylist(id: id, name: row["name"], notes: "")
+                let autoNormalize: Bool = row["auto_normalize"]
+                return ManifestPlaylist(
+                    id: id,
+                    name: row["name"],
+                    notes: "",
+                    autoNormalize: autoNormalize
+                )
             }
             let itemCount = try Int.fetchOne(
                 db,
@@ -667,18 +747,58 @@ struct ExportBundle {
                 )
             }
             let beatCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM beat") ?? 0
-            // Legacy inventory keys stay in the manifest shape until Task 15
-            // reshapes it for the v5 schema; the tables they named are gone.
-            let songDetailCount = 0
-            let songSectionCount = 0
+            let trackSegmentCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM track_segment"
+            ) ?? 0
+            let playlistCueCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM playlist_cue"
+            ) ?? 0
+            let playlistEditCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM playlist_edit"
+            ) ?? 0
+            let joins = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT id, playlist_id, join_mode, join_out_seconds,
+                       join_in_seconds, join_beat_snap
+                FROM playlist_entry
+                ORDER BY playlist_id, position, id
+                """
+            ).compactMap { row -> ManifestJoin? in
+                guard let entryID = UUID(uuidString: row["id"]),
+                      let playlistID = UUID(uuidString: row["playlist_id"]) else {
+                    return nil
+                }
+                let outSeconds: Double = row["join_out_seconds"]
+                let inSeconds: Double = row["join_in_seconds"]
+                let beatSnap: Bool = row["join_beat_snap"]
+                return ManifestJoin(
+                    entryID: entryID,
+                    playlistID: playlistID,
+                    mode: row["join_mode"],
+                    outSeconds: outSeconds,
+                    inSeconds: inSeconds,
+                    beatSnap: beatSnap
+                )
+            }
+            let sourceFolderCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM source_folder"
+            ) ?? 0
             return Inventory(
                 playlists: playlists,
                 itemCount: itemCount,
                 cutIDs: cutIDs,
                 analysisKeys: analysisKeys,
                 beatCount: beatCount,
-                songDetailCount: songDetailCount,
-                songSectionCount: songSectionCount
+                trackSegmentCount: trackSegmentCount,
+                playlistCueCount: playlistCueCount,
+                playlistEditCount: playlistEditCount,
+                joins: joins,
+                sourceFolderCount: sourceFolderCount
             )
         }
     }
