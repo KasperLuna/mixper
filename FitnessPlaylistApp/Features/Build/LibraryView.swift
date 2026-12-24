@@ -126,6 +126,12 @@ private struct LibraryRowView: View {
         .padding(.vertical, 2)
         .contextMenu {
             Button("Add to playlist") { onAdd(row.track) }
+            if TrackFileAccess.canReveal(row.track) {
+                Button("Show in Finder") { TrackFileAccess.reveal(row.track) }
+            } else {
+                Button("File missing") {}
+                    .disabled(true)
+            }
         }
     }
 
