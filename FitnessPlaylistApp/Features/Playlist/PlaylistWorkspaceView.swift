@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 struct PlaylistWorkspaceView: View {
     @ObservedObject var viewModel: PlaylistWorkspaceViewModel
@@ -72,7 +73,7 @@ struct PlaylistWorkspaceView: View {
                     if viewModel.track(for: entryID)?.status != .present {
                         tombstoneBanner
                     }
-                    waveformSlot
+                    WorkspaceWaveformPanel(viewModel: viewModel, entryID: entryID)
                     AnnotationListView(viewModel: viewModel, entryID: entryID)
                 } else {
                     emptySelection
@@ -213,5 +214,439 @@ struct PlaylistWorkspaceView: View {
                 )
             }
         )
+    }
+}
+
+
+// MARK: - Waveform annotation workflow
+
+struct WorkspaceWaveformPanel: View {
+    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    @ObservedObject var waveformEditor: WaveformEditorViewModel
+    let entryID: UUID
+
+    init(viewModel: PlaylistWorkspaceViewModel, entryID: UUID) {
+        self.viewModel = viewModel
+        self._waveformEditor = ObservedObject(wrappedValue: viewModel.waveformEditor)
+        self.entryID = entryID
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Waveform")
+                    .font(.headline)
+                if !waveformEditor.isWaveformReady {
+                    Label("Waveform pending", systemImage: "hourglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if waveformEditor.selection != nil {
+                    Button("Clear Selection") {
+                        viewModel.dismissWaveformPopover(clearSelection: true)
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityLabel("Clear waveform selection")
+                }
+                Button {
+                    viewModel.presentCueAtPlayhead()
+                } label: {
+                    Label("Add cue at playhead", systemImage: "plus.circle")
+                }
+                .disabled(!viewModel.canAnnotateWaveform)
+                .help("Add a point Cue at the Source Time playhead")
+                .accessibilityLabel("Add cue at playhead")
+            }
+
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    WaveformEditorView(viewModel: waveformEditor) { hit in
+                        guard viewModel.canAnnotateWaveform else { return }
+                        viewModel.handleWaveformHit(hit)
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.secondary.opacity(0.25))
+                    )
+
+                    if !waveformEditor.isWaveformReady {
+                        waveformPendingOverlay
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                    }
+
+                    if let popover = viewModel.waveformPopover {
+                        let width: CGFloat = 300
+                        let anchorX = CGFloat(viewModel.waveformPopoverAnchorNormalizedX) * proxy.size.width
+                        let maxX = max(proxy.size.width - width - 8, 8)
+                        let x = min(max(anchorX - width / 2, 8), maxX)
+                        WorkspaceWaveformPopoverView(viewModel: viewModel, popover: popover)
+                            .id(popover.id)
+                            .frame(width: width)
+                            .offset(x: x, y: 10)
+                            .zIndex(2)
+                    }
+                }
+            }
+            .frame(height: 190)
+            .onReceive(waveformEditor.$selectionPopover) { request in
+                viewModel.presentSelectionPopover(request)
+            }
+
+            if waveformEditor.isWaveformReady {
+                Text("Drag across the waveform to select a range for a Cue, Segment, or Edit. Click to move the playhead; click a marker or band to select it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Waveform pending analysis. Annotation actions wait for usable waveform peaks.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var waveformPendingOverlay: some View {
+        VStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Waveform pending")
+                .font(.callout.weight(.semibold))
+            Text("Annotation actions are disabled until analysis finishes.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Waveform pending analysis. Annotation actions disabled.")
+    }
+}
+
+struct WorkspaceWaveformPopoverView: View {
+    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    let popover: WorkspaceWaveformPopover
+
+    @State private var cueText: String
+    @State private var cueTagRaw: String
+    @State private var segmentName: String
+    @State private var segmentTag: AnnotationTag
+    @State private var levelGainDB: Double
+    @State private var levelScope: WaveformLevelScope
+
+    init(viewModel: PlaylistWorkspaceViewModel, popover: WorkspaceWaveformPopover) {
+        self.viewModel = viewModel
+        self.popover = popover
+
+        var cueText = ""
+        var cueTagRaw = ""
+        var segmentName = ""
+        var segmentTag: AnnotationTag = .steady
+        var levelGainDB = 0.0
+        var levelScope: WaveformLevelScope = .range
+
+        switch popover {
+        case .selection, .editChoice:
+            break
+        case let .cueForm(_, cueID):
+            if let cueID, let cue = viewModel.cue(id: cueID) {
+                cueText = cue.text
+                cueTagRaw = cue.tag?.rawValue ?? ""
+            }
+        case let .segmentForm(_, segmentID):
+            if let segmentID, let segment = viewModel.segment(id: segmentID) {
+                segmentName = segment.name
+                segmentTag = segment.tag
+            }
+        case let .levelForm(_, editID, scope):
+            levelScope = scope
+            if let editID, let edit = viewModel.edit(id: editID) {
+                levelGainDB = edit.gainDB
+            }
+        }
+
+        _cueText = State(initialValue: cueText)
+        _cueTagRaw = State(initialValue: cueTagRaw)
+        _segmentName = State(initialValue: segmentName)
+        _segmentTag = State(initialValue: segmentTag)
+        _levelGainDB = State(initialValue: AnnotationRules.clampedLevelGain(levelGainDB))
+        _levelScope = State(initialValue: levelScope)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            switch popover {
+            case let .selection(request):
+                selectionActions(request)
+            case let .editChoice(request):
+                editChoice(request)
+            case let .cueForm(range, cueID):
+                cueForm(range: range, cueID: cueID)
+            case let .segmentForm(range, segmentID):
+                segmentForm(range: range, segmentID: segmentID)
+            case let .levelForm(range, editID, _):
+                levelForm(range: range, editID: editID)
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.secondary.opacity(0.28))
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 10, y: 3)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func selectionActions(_ request: SelectionRequest) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Apply to range")
+                .font(.headline)
+            Text("\(rangeLabel(request.range)) · Source Time")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                ForEach(WaveformSelectionOption.allCases) { option in
+                    Button {
+                        viewModel.chooseSelectionOption(option)
+                    } label: {
+                        Label(option.title, systemImage: option.systemImage)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Create a \(option.title) on the selected waveform range")
+                    .accessibilityLabel("\(option.title) on selected range")
+                }
+            }
+            Button("Cancel") {
+                viewModel.dismissWaveformPopover(clearSelection: true)
+            }
+            .buttonStyle(.link)
+            .accessibilityLabel("Cancel selection")
+        }
+    }
+
+    private func editChoice(_ request: SelectionRequest) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Edit")
+                .font(.headline)
+            Text("\(rangeLabel(request.range)) · Source Time")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                ForEach(WaveformEditOption.allCases) { option in
+                    Button {
+                        viewModel.chooseEditOption(option)
+                    } label: {
+                        Label(option.title, systemImage: option.systemImage)
+                    }
+                    .buttonStyle(.bordered)
+                    .help(option == .cut ? "Hard Cut removes this source range from playback" : "Level changes gain over a range or the whole entry")
+                    .accessibilityLabel(option.title)
+                }
+            }
+            Button("Back") {
+                viewModel.waveformPopover = .selection(request)
+            }
+            .buttonStyle(.link)
+            .accessibilityLabel("Back to annotation choices")
+            Button("Cancel") {
+                viewModel.dismissWaveformPopover(clearSelection: true)
+            }
+            .buttonStyle(.link)
+            .accessibilityLabel("Cancel edit")
+        }
+    }
+
+    private func cueForm(range: TimeRange, cueID: UUID?) -> some View {
+        let isPoint = range.duration <= 0
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(cueID == nil ? (isPoint ? "New Point Cue" : "New Range Cue") : "Edit Cue")
+                .font(.headline)
+            Text(isPoint ? "\(rangeLabel(range)) · Source Time" : "\(rangeLabel(range)) · Source Time")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            TextField("Cue text", text: $cueText)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Cue text")
+            Picker("Tag", selection: $cueTagRaw) {
+                Text("No tag").tag("")
+                ForEach(AnnotationTag.allCases, id: \.rawValue) { tag in
+                    Text(tag.label).tag(tag.rawValue)
+                }
+            }
+            if let tag = AnnotationTag(rawValue: cueTagRaw) {
+                TagChip(tag: tag)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    viewModel.dismissWaveformPopover(clearSelection: true)
+                }
+                Button(cueID == nil ? "Add Cue" : "Update Cue") {
+                    commitCue(range: range, cueID: cueID)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!viewModel.canAnnotateWaveform)
+                .accessibilityLabel(cueID == nil ? "Add Cue" : "Update Cue")
+            }
+        }
+    }
+
+    private func segmentForm(range: TimeRange, segmentID: UUID?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(segmentID == nil ? "New Segment" : "Edit Segment")
+                .font(.headline)
+            Text("\(rangeLabel(range)) · Source Time")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            TextField("Segment name", text: $segmentName)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Segment name")
+            Picker("Tag", selection: $segmentTag) {
+                ForEach(AnnotationTag.allCases, id: \.rawValue) { tag in
+                    Text(tag.label).tag(tag)
+                }
+            }
+            TagChip(tag: segmentTag)
+            Text(PlaylistWorkspaceViewModel.sharedSegmentHint)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(PlaylistWorkspaceViewModel.sharedSegmentHint)
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    viewModel.dismissWaveformPopover(clearSelection: true)
+                }
+                Button(segmentID == nil ? "Add Segment" : "Update Segment") {
+                    commitSegment(range: range, segmentID: segmentID)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    segmentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !viewModel.canAnnotateWaveform
+                )
+                .accessibilityLabel(segmentID == nil ? "Add Segment" : "Update Segment")
+            }
+        }
+    }
+
+    private func levelForm(range: TimeRange?, editID: UUID?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(editID == nil ? "New Level" : "Edit Level")
+                .font(.headline)
+            if let range {
+                Text("\(rangeLabel(range)) · Source Time")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Picker("Apply to", selection: $levelScope) {
+                    Text("Range").tag(WaveformLevelScope.range)
+                    Text("Whole track").tag(WaveformLevelScope.wholeTrack)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Level scope")
+            } else {
+                Text("Whole track")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Slider(
+                    value: Binding(
+                        get: { levelGainDB },
+                        set: { levelGainDB = AnnotationRules.clampedLevelGain($0) }
+                    ),
+                    in: AnnotationRules.minLevelGainDB...AnnotationRules.maxLevelGainDB,
+                    step: 0.5
+                )
+                .accessibilityLabel("Level gain in decibels")
+                TextField(
+                    "Gain",
+                    value: $levelGainDB,
+                    format: .number.precision(.fractionLength(1))
+                )
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 68)
+                .onChange(of: levelGainDB) { _, newValue in
+                    let clamped = AnnotationRules.clampedLevelGain(newValue)
+                    if clamped != newValue {
+                        levelGainDB = clamped
+                    }
+                }
+                .accessibilityLabel("Level gain numeric decibels")
+                Text(String(format: "%+.1f dB", AnnotationRules.clampedLevelGain(levelGainDB)))
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 62, alignment: .trailing)
+            }
+            Text("Gain spans −12 to +12 dB in 0.5 dB steps.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    viewModel.dismissWaveformPopover(clearSelection: true)
+                }
+                Button(editID == nil ? "Add Level" : "Update Level") {
+                    commitLevel(range: range, editID: editID)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!viewModel.canAnnotateWaveform)
+                .accessibilityLabel(editID == nil ? "Add Level" : "Update Level")
+            }
+        }
+    }
+
+    private func commitCue(range: TimeRange, cueID: UUID?) {
+        let tag = AnnotationTag(rawValue: cueTagRaw)
+        let didCommit: Bool
+        if let cueID {
+            didCommit = viewModel.updateCue(id: cueID, text: cueText, tag: tag)
+        } else {
+            didCommit = viewModel.applySelection(.cue(text: cueText, tag: tag), to: range)
+        }
+        if didCommit {
+            viewModel.dismissWaveformPopover(clearSelection: true)
+        }
+    }
+
+    private func commitSegment(range: TimeRange, segmentID: UUID?) {
+        let didCommit: Bool
+        if let segmentID {
+            didCommit = viewModel.updateSegment(id: segmentID, name: segmentName, tag: segmentTag)
+        } else {
+            didCommit = viewModel.applySelection(.segment(name: segmentName, tag: segmentTag), to: range)
+        }
+        if didCommit {
+            viewModel.dismissWaveformPopover(clearSelection: true)
+        }
+    }
+
+    private func commitLevel(range: TimeRange?, editID: UUID?) {
+        let scope: WaveformLevelScope = range == nil ? .wholeTrack : levelScope
+        let didCommit: Bool
+        if let editID {
+            didCommit = viewModel.updateLevel(
+                id: editID,
+                range: scope == .wholeTrack ? nil : range,
+                gainDB: levelGainDB
+            )
+        } else {
+            didCommit = viewModel.applySelection(
+                .level(gainDB: levelGainDB, scope: scope),
+                to: scope == .wholeTrack ? nil : range
+            )
+        }
+        if didCommit {
+            viewModel.dismissWaveformPopover(clearSelection: true)
+        }
+    }
+
+    private func rangeLabel(_ range: TimeRange) -> String {
+        if range.duration <= 0 {
+            return PlaylistTiming.timeText(range.start)
+        }
+        return "\(PlaylistTiming.timeText(range.start))–\(PlaylistTiming.timeText(range.end))"
     }
 }

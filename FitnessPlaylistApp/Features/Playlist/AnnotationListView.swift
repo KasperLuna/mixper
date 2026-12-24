@@ -36,7 +36,13 @@ struct AnnotationListView: View {
     }
 
     private func cueRow(_ row: PlaylistCueRow) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+        let isSelected = viewModel.selectedAnnotation == .cue(row.id)
+        return HStack(alignment: .center, spacing: 10) {
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityLabel("Selected Cue")
+            }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     if let tag = row.tag {
@@ -64,9 +70,19 @@ struct AnnotationListView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .frame(minHeight: 44)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            isSelected
+                ? Color.accentColor.opacity(0.16)
+                : Color.secondary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onTapGesture {
+            viewModel.selectCue(id: row.id)
+        }
         .opacity(row.label.isInCut ? 0.8 : 1)
         .accessibilityElement(children: .contain)
+        .accessibilityLabel("Cue \(row.text), \(row.label.editText)")
     }
 
     private var editsSection: some View {
@@ -94,7 +110,13 @@ struct AnnotationListView: View {
     }
 
     private func editRow(_ row: PlaylistEditRow) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+        let isSelected = viewModel.selectedAnnotation == .edit(row.id)
+        return HStack(alignment: .center, spacing: 10) {
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityLabel("Selected Edit")
+            }
             Image(systemName: iconName(for: row.edit.kind))
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -114,8 +136,18 @@ struct AnnotationListView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .frame(minHeight: 44)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            isSelected
+                ? Color.accentColor.opacity(0.16)
+                : Color.secondary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onTapGesture {
+            viewModel.selectEdit(id: row.id)
+        }
         .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(row.title), \(row.detailText)")
     }
 
     @ViewBuilder

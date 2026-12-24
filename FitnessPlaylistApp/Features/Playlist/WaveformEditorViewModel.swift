@@ -163,6 +163,42 @@ final class WaveformEditorViewModel: ObservableObject {
         selectionDragCompleted = nil
     }
 
+    /// Waveform-derived annotation actions wait for usable peaks and stay
+    /// disabled in read-only playback surfaces.
+    var annotationActionsEnabled: Bool {
+        canAnnotate
+    }
+
+    var selectionAnchorNormalizedX: Double? {
+        guard let selection else { return nil }
+        return geometry.normalizedX(forSourceTime: (selection.start + selection.end) / 2)
+    }
+
+    /// Highlights an existing annotation range (or clears the highlight) without
+    /// emitting a new drag popover.
+    func selectSourceRange(_ range: TimeRange?) {
+        dragAnchorNormalizedX = nil
+        selection = range
+        selectionPopover = nil
+        selectionDragCompleted = nil
+    }
+
+    /// Snaps a requested Source Time to the nearest playable edge when it lands
+    /// in a Hard Cut and never seeks into cut audio for preview.
+    @discardableResult
+    func seek(toSourceTime seconds: Double) -> Double {
+        let snapped = sourceTimeForScrub(sourceTime: seconds)
+        playheadSourceSeconds = snapped
+        return snapped
+    }
+
+    @discardableResult
+    func seek(atNormalizedX normalizedX: Double) -> Double {
+        let snapped = sourceTimeForScrub(atNormalizedX: clampedNormalizedX(normalizedX))
+        playheadSourceSeconds = snapped
+        return snapped
+    }
+
     @discardableResult
     func selectSegment(at normalizedX: Double) -> TrackSegment? {
         guard canAnnotate else { return nil }

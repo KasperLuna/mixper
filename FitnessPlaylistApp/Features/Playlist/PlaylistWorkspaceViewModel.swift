@@ -64,6 +64,101 @@ struct PlaylistTracklistRow: Identifiable, Equatable {
     var id: UUID { entry.id }
 }
 
+enum WaveformSelectionOption: String, CaseIterable, Identifiable, Equatable {
+    case cue
+    case segment
+    case edit
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cue: return "Cue"
+        case .segment: return "Segment"
+        case .edit: return "Edit"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .cue: return "flag"
+        case .segment: return "rectangle.split.3x1"
+        case .edit: return "scissors"
+        }
+    }
+}
+
+enum WaveformEditOption: String, CaseIterable, Identifiable, Equatable {
+    case cut
+    case level
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cut: return "Cut"
+        case .level: return "Level"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .cut: return "scissors"
+        case .level: return "slider.horizontal.3"
+        }
+    }
+}
+
+enum WaveformLevelScope: String, Equatable {
+    case range
+    case wholeTrack
+
+    var title: String {
+        switch self {
+        case .range: return "Range"
+        case .wholeTrack: return "Whole track"
+        }
+    }
+}
+
+enum WaveformSelectionAction: Equatable {
+    case cue(text: String, tag: AnnotationTag?)
+    case segment(name: String, tag: AnnotationTag)
+    case hardCut
+    case level(gainDB: Double, scope: WaveformLevelScope)
+}
+
+enum WorkspaceAnnotationSelection: Equatable {
+    case cue(UUID)
+    case segment(UUID)
+    case edit(UUID)
+}
+
+enum WorkspaceWaveformPopover: Equatable {
+    case selection(SelectionRequest)
+    case editChoice(SelectionRequest)
+    case cueForm(range: TimeRange, cueID: UUID?)
+    case segmentForm(range: TimeRange, segmentID: UUID?)
+    case levelForm(range: TimeRange?, editID: UUID?, scope: WaveformLevelScope)
+}
+
+extension WorkspaceWaveformPopover: Identifiable {
+    var id: String {
+        switch self {
+        case let .selection(request):
+            return "selection-\(request.id.uuidString)"
+        case let .editChoice(request):
+            return "edit-\(request.id.uuidString)"
+        case let .cueForm(range, cueID):
+            return "cue-\(cueID?.uuidString ?? "new")-\(range.start)-\(range.end)"
+        case let .segmentForm(range, segmentID):
+            return "segment-\(segmentID?.uuidString ?? "new")-\(range.start)-\(range.end)"
+        case let .levelForm(range, editID, scope):
+            return "level-\(editID?.uuidString ?? "new")-\(range?.start ?? -1)-\(range?.end ?? -1)-\(scope.rawValue)"
+        }
+    }
+}
+
 struct PlaylistTracklistSection: Identifiable, Equatable {
     let role: PlaylistEntryRole
     let title: String
@@ -87,11 +182,23 @@ extension PlaylistEntryRole {
 /// session-only undo/redo. No explicit Save step and no draft coordinator.
 @MainActor
 final class PlaylistWorkspaceViewModel: ObservableObject {
+    static let sharedSegmentHint =
+        "Saving a Segment updates this track everywhere it is used, including other Playlists."
+
     @Published private(set) var snapshot: PlaylistSnapshot
     @Published var selectedEntryID: UUID?
-    @Published var mode: WorkspaceMode = .edit
+    @Published var mode: WorkspaceMode = .edit {
+        didSet {
+            guard mode != oldValue else { return }
+            syncWaveformEditor()
+        }
+    }
     @Published private(set) var tracksByID: [UUID: Track] = [:]
     @Published private(set) var errorMessage: String?
+    @Published var waveformPopover: WorkspaceWaveformPopover?
+    @Published private(set) var selectedAnnotation: WorkspaceAnnotationSelection?
+
+    let waveformEditor: WaveformEditorViewModel
 
     /// Fired when this workspace changes track-level Segments, including via
     /// undo/redo, so other Playlists using the Track can refresh.
@@ -102,10 +209,12 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
 
     let playlistID: UUID
 
+    private let store: LibraryStore
     private let repository: LibraryRepository
     private let playlistRepository: PlaylistRepository
     private let analysisStore: LibraryAnalysisStore
     private var analysesByTrack: [UUID: AudioAnalysis] = [:]
+    private var peaksByContentSHA: [String: WaveformPeaks] = [:]
     private var history = PlaylistHistory<PlaylistSnapshot>()
 
     init(
@@ -115,9 +224,11 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         playlistRepository: PlaylistRepository
     ) {
         self.playlistID = playlistID
+        self.store = store
         self.repository = repository
         self.playlistRepository = playlistRepository
         self.analysisStore = LibraryAnalysisStore(store: store)
+        self.waveformEditor = WaveformEditorViewModel(interactionMode: .playlist)
 
         let now = Date()
         let fallback = PlaylistSnapshot(
@@ -143,6 +254,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         snapshot = canonicalized(snapshot, loadSegments: true)
         selectedEntryID = nil
         mode = .edit
+        syncWaveformEditor()
     }
 
     // MARK: - Loading
@@ -157,6 +269,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 loaded.segmentsByTrack[trackID] = try repository.loadSegments(trackID: trackID)
             }
             reloadTracksAndAnalyses()
+            peaksByContentSHA = [:]
             let refreshed = canonicalized(loaded, loadSegments: true)
             history = PlaylistHistory<PlaylistSnapshot>()
             snapshot = refreshed
@@ -164,6 +277,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 self.selectedEntryID = nil
             }
             errorMessage = nil
+            syncWaveformEditor()
         } catch {
             errorMessage = "Could not load Playlist: \(error.localizedDescription)"
         }
@@ -224,6 +338,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         }
         snapshot = restored
         notifySegmentsChanged(from: previous, to: restored)
+        syncWaveformEditor()
         errorMessage = nil
     }
 
@@ -244,6 +359,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         }
         snapshot = restored
         notifySegmentsChanged(from: previous, to: restored)
+        syncWaveformEditor()
         errorMessage = nil
     }
 
@@ -272,6 +388,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             if drifted {
                 snapshot = baseline
                 history = PlaylistHistory<PlaylistSnapshot>()
+                syncWaveformEditor()
             }
             return false
         }
@@ -290,6 +407,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         snapshot = next
         history.record(baseline)
         notifySegmentsChanged(from: baseline, to: next)
+        syncWaveformEditor()
         errorMessage = nil
         return true
     }
@@ -413,10 +531,17 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     func selectEntry(id: UUID?) {
         guard let id else {
             selectedEntryID = nil
+            resetWaveformInteraction()
+            syncWaveformEditor()
             return
         }
         guard snapshot.entries.contains(where: { $0.id == id }) else { return }
-        selectedEntryID = id
+        if selectedEntryID != id {
+            resetWaveformInteraction()
+            selectedEntryID = id
+            syncWaveformEditor()
+            waveformEditor.seek(toSourceTime: waveformEditor.playheadSourceSeconds)
+        }
     }
 
     func selectEntry(_ id: UUID?) {
@@ -910,6 +1035,512 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             snapshot.edits.filter { $0.entryID == entryID },
             entryDuration: duration
         )
+    }
+
+    // MARK: - Waveform annotation workflow
+
+    var sharedSegmentHint: String {
+        Self.sharedSegmentHint
+    }
+
+    var isWaveformReady: Bool {
+        waveformEditor.isWaveformReady
+    }
+
+    /// Waveform-driven annotation actions stay disabled until the selected
+    /// Track has usable peaks and the workspace is in Edit mode.
+    var canAnnotateWaveform: Bool {
+        selectedEntryID != nil && mode == .edit && waveformEditor.canAnnotate
+    }
+
+    var playheadSourceSeconds: Double {
+        get { waveformEditor.playheadSourceSeconds }
+        set { waveformEditor.seek(toSourceTime: newValue) }
+    }
+
+    var selectionPopoverOffers: [WaveformSelectionOption] {
+        guard canAnnotateWaveform, case .selection = waveformPopover else { return [] }
+        return WaveformSelectionOption.allCases
+    }
+
+    var editChoiceOffers: [WaveformEditOption] {
+        guard canAnnotateWaveform, case .editChoice = waveformPopover else { return [] }
+        return WaveformEditOption.allCases
+    }
+
+    var waveformPopoverAnchorNormalizedX: Double {
+        let geometry = waveformEditor.geometry
+        switch waveformPopover {
+        case let .selection(request), let .editChoice(request):
+            return request.anchorNormalizedX
+        case let .cueForm(range, _), let .segmentForm(range, _):
+            return geometry.normalizedX(forSourceTime: (range.start + range.end) / 2)
+        case let .levelForm(range, _, _):
+            guard let range else { return 0.5 }
+            return geometry.normalizedX(forSourceTime: (range.start + range.end) / 2)
+        case nil:
+            return 0.5
+        }
+    }
+
+    @discardableResult
+    func setPlayhead(sourceSeconds: Double) -> Double {
+        waveformEditor.seek(toSourceTime: sourceSeconds)
+    }
+
+    @discardableResult
+    func scrub(toNormalizedX normalizedX: Double) -> Double {
+        waveformEditor.seek(atNormalizedX: normalizedX)
+    }
+
+    func presentSelectionPopover(_ request: SelectionRequest?) {
+        guard let request, canAnnotateWaveform, request.range.duration > 0 else { return }
+        selectedAnnotation = nil
+        waveformEditor.selectSourceRange(request.range)
+        waveformPopover = .selection(request)
+    }
+
+    func chooseSelectionOption(_ option: WaveformSelectionOption) {
+        guard canAnnotateWaveform, case let .selection(request) = waveformPopover else { return }
+        switch option {
+        case .cue:
+            waveformPopover = .cueForm(range: request.range, cueID: nil)
+        case .segment:
+            waveformPopover = .segmentForm(range: request.range, segmentID: nil)
+        case .edit:
+            waveformPopover = .editChoice(request)
+        }
+    }
+
+    func chooseEditOption(_ option: WaveformEditOption) {
+        guard canAnnotateWaveform, case let .editChoice(request) = waveformPopover else { return }
+        switch option {
+        case .cut:
+            if applySelection(.hardCut, to: request.range) {
+                dismissWaveformPopover(clearSelection: true)
+            }
+        case .level:
+            waveformPopover = .levelForm(range: request.range, editID: nil, scope: .range)
+        }
+    }
+
+    func presentCueAtPlayhead() {
+        guard canAnnotateWaveform else { return }
+        selectedAnnotation = nil
+        let time = waveformEditor.playheadSourceSeconds
+        waveformEditor.selectSourceRange(nil)
+        waveformPopover = .cueForm(range: TimeRange(start: time, end: time), cueID: nil)
+    }
+
+    func dismissWaveformPopover(clearSelection: Bool = false) {
+        waveformPopover = nil
+        if clearSelection {
+            selectedAnnotation = nil
+            waveformEditor.clearSelection()
+        }
+    }
+
+    /// Validates an Edit range against source bounds and existing Hard Cuts.
+    func canCreateEdit(range: TimeRange) -> Bool {
+        canCreateEdit(range: range, excludingEditID: nil)
+    }
+
+    private func canCreateEdit(range: TimeRange, excludingEditID: UUID?) -> Bool {
+        guard canAnnotateWaveform, let entryID = selectedEntryID else { return false }
+        let duration = waveformEditor.sourceDuration
+        guard range.start.isFinite, range.end.isFinite,
+              range.start >= 0, range.end <= duration + 1e-9,
+              range.duration > 0 else {
+            return false
+        }
+        let cuts = edits(for: entryID).filter {
+            $0.kind == .hardCut && $0.id != excludingEditID
+        }
+        for cut in cuts {
+            guard let end = cut.endSeconds else { continue }
+            if cut.startSeconds < range.end, end > range.start {
+                return false
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func applySelection(_ action: WaveformSelectionAction, to range: TimeRange? = nil) -> Bool {
+        switch action {
+        case let .cue(text, tag):
+            guard let range else {
+                errorMessage = "Select a waveform range for a Cue."
+                return false
+            }
+            return createCue(from: range, text: text, tag: tag)
+        case let .segment(name, tag):
+            guard let range else {
+                errorMessage = "Select a waveform range for a Segment."
+                return false
+            }
+            return createSegment(from: range, name: name, tag: tag)
+        case .hardCut:
+            guard let range else {
+                errorMessage = "Select a waveform range for a Hard Cut."
+                return false
+            }
+            guard canCreateEdit(range: range) else {
+                errorMessage = "Hard Cut cannot overlap an existing cut."
+                return false
+            }
+            return createHardCut(from: range)
+        case let .level(gainDB, scope):
+            switch scope {
+            case .wholeTrack:
+                return createLevel(from: nil, gainDB: gainDB)
+            case .range:
+                guard let range else {
+                    errorMessage = "Select a waveform range for a Level."
+                    return false
+                }
+                guard canCreateEdit(range: range) else {
+                    errorMessage = "Level range cannot intersect an existing Hard Cut."
+                    return false
+                }
+                return createLevel(from: range, gainDB: gainDB)
+            }
+        }
+    }
+
+    /// Creates a range Cue, or a point Cue when `range` has zero duration.
+    @discardableResult
+    func createCue(
+        from range: TimeRange,
+        text: String = "",
+        tag: AnnotationTag? = nil
+    ) -> Bool {
+        guard canAnnotateWaveform, let entryID = selectedEntryID else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        let duration = waveformEditor.sourceDuration
+        guard range.start.isFinite, range.end.isFinite,
+              range.start >= 0, range.end <= duration + 1e-9 else {
+            errorMessage = "Cue range is outside the Track."
+            return false
+        }
+        let isPoint = range.duration <= 0
+        let start = min(max(range.start, 0), duration)
+        let end: Double? = isPoint ? nil : min(max(range.end, 0), duration)
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard insertCue(
+            entryID: entryID,
+            startSeconds: start,
+            endSeconds: end,
+            text: trimmedText,
+            tag: tag
+        ) else { return false }
+        return true
+    }
+
+    @discardableResult
+    func addCueAtPlayhead(text: String = "", tag: AnnotationTag? = nil) -> Bool {
+        guard canAnnotateWaveform else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        let time = waveformEditor.playheadSourceSeconds
+        return createCue(
+            from: TimeRange(start: time, end: time),
+            text: text,
+            tag: tag
+        )
+    }
+
+    @discardableResult
+    func createSegment(
+        from range: TimeRange,
+        name: String,
+        tag: AnnotationTag
+    ) -> Bool {
+        guard canAnnotateWaveform, let entryID = selectedEntryID,
+              let entry = snapshot.entries.first(where: { $0.id == entryID }) else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "Segment name is required."
+            return false
+        }
+        let duration = waveformEditor.sourceDuration
+        guard range.start.isFinite, range.end.isFinite,
+              range.start >= 0, range.end <= duration + 1e-9,
+              range.duration > 0 else {
+            errorMessage = "Segment range is invalid."
+            return false
+        }
+        let segment = TrackSegment(
+            id: UUID(),
+            trackID: entry.trackID,
+            startSeconds: range.start,
+            endSeconds: range.end,
+            name: trimmedName,
+            tag: tag
+        )
+        return insertSegment(segment)
+    }
+
+    @discardableResult
+    func createHardCut(from range: TimeRange) -> Bool {
+        guard canAnnotateWaveform, let entryID = selectedEntryID else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        guard canCreateEdit(range: range) else {
+            errorMessage = "Hard Cut cannot overlap an existing cut."
+            return false
+        }
+        return insertHardCut(
+            entryID: entryID,
+            startSeconds: range.start,
+            endSeconds: range.end
+        )
+    }
+
+    /// Creates a Level over `range`, or over the whole entry when `range` is nil.
+    @discardableResult
+    func createLevel(from range: TimeRange?, gainDB: Double) -> Bool {
+        guard canAnnotateWaveform, let entryID = selectedEntryID else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        let gain = AnnotationRules.clampedLevelGain(gainDB)
+        guard let range else {
+            return insertLevel(
+                entryID: entryID,
+                startSeconds: 0,
+                endSeconds: nil,
+                gainDB: gain
+            )
+        }
+        guard canCreateEdit(range: range) else {
+            errorMessage = "Level range cannot intersect an existing Hard Cut."
+            return false
+        }
+        return insertLevel(
+            entryID: entryID,
+            startSeconds: range.start,
+            endSeconds: range.end,
+            gainDB: gain
+        )
+    }
+
+    @discardableResult
+    func selectCue(id: UUID) -> Bool {
+        guard let cue = snapshot.cues.first(where: { $0.id == id }) else { return false }
+        guard selectedEntryID == cue.entryID else { return false }
+        selectedAnnotation = .cue(id)
+        let range = TimeRange(start: cue.startSeconds, end: cue.endSeconds ?? cue.startSeconds)
+        waveformPopover = .cueForm(range: range, cueID: id)
+        if let end = cue.endSeconds {
+            waveformEditor.selectSourceRange(TimeRange(start: cue.startSeconds, end: end))
+        } else {
+            waveformEditor.selectSourceRange(nil)
+        }
+        return true
+    }
+
+    @discardableResult
+    func selectEdit(id: UUID) -> Bool {
+        guard let edit = snapshot.edits.first(where: { $0.id == id }) else { return false }
+        guard selectedEntryID == edit.entryID else { return false }
+        selectedAnnotation = .edit(id)
+        switch edit.kind {
+        case .hardCut:
+            let range = TimeRange(
+                start: edit.startSeconds,
+                end: edit.endSeconds ?? edit.startSeconds
+            )
+            waveformEditor.selectSourceRange(range)
+            waveformPopover = nil
+        case .level:
+            if let end = edit.endSeconds {
+                let range = TimeRange(start: edit.startSeconds, end: end)
+                waveformEditor.selectSourceRange(range)
+                waveformPopover = .levelForm(range: range, editID: id, scope: .range)
+            } else {
+                waveformEditor.selectSourceRange(nil)
+                waveformPopover = .levelForm(range: nil, editID: id, scope: .wholeTrack)
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func selectSegment(id: UUID) -> Bool {
+        guard let entryID = selectedEntryID,
+              let segment = segments(for: entryID).first(where: { $0.id == id }) else {
+            return false
+        }
+        selectedAnnotation = .segment(id)
+        let range = TimeRange(start: segment.startSeconds, end: segment.endSeconds)
+        waveformEditor.selectSourceRange(range)
+        waveformPopover = .segmentForm(range: range, segmentID: id)
+        return true
+    }
+
+    @discardableResult
+    func handleWaveformHit(_ hit: WaveformHit) -> Bool {
+        switch hit {
+        case let .cuePoint(id), let .cueRange(id):
+            return selectCue(id: id)
+        case let .edit(id):
+            return selectEdit(id: id)
+        case let .segment(id):
+            return selectSegment(id: id)
+        }
+    }
+
+    func cue(id: UUID) -> PlaylistCue? {
+        snapshot.cues.first { $0.id == id }
+    }
+
+    func segment(id: UUID) -> TrackSegment? {
+        guard let entryID = selectedEntryID else { return nil }
+        return segments(for: entryID).first { $0.id == id }
+    }
+
+    func edit(id: UUID) -> PlaylistEdit? {
+        snapshot.edits.first { $0.id == id }
+    }
+
+    @discardableResult
+    func updateCue(id: UUID, text: String, tag: AnnotationTag?) -> Bool {
+        guard var cue = snapshot.cues.first(where: { $0.id == id }) else {
+            errorMessage = "Cue not found."
+            return false
+        }
+        guard canAnnotateWaveform else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        cue.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        cue.tag = tag
+        return updateCue(cue)
+    }
+
+    @discardableResult
+    func updateSegment(id: UUID, name: String, tag: AnnotationTag) -> Bool {
+        guard let entryID = selectedEntryID,
+              var segment = segments(for: entryID).first(where: { $0.id == id }) else {
+            errorMessage = "Segment not found."
+            return false
+        }
+        guard canAnnotateWaveform else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "Segment name is required."
+            return false
+        }
+        segment.name = trimmedName
+        segment.tag = tag
+        return updateSegment(segment)
+    }
+
+    @discardableResult
+    func updateHardCut(id: UUID, range: TimeRange) -> Bool {
+        guard let existing = snapshot.edits.first(where: { $0.id == id }),
+              existing.kind == .hardCut else {
+            errorMessage = "Hard Cut not found."
+            return false
+        }
+        guard canAnnotateWaveform else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        guard canCreateEdit(range: range, excludingEditID: id) else {
+            errorMessage = "Hard Cut cannot overlap an existing cut."
+            return false
+        }
+        var updated = existing
+        updated.startSeconds = range.start
+        updated.endSeconds = range.end
+        return updateEdit(updated)
+    }
+
+    @discardableResult
+    func updateLevel(id: UUID, range: TimeRange?, gainDB: Double) -> Bool {
+        guard let existing = snapshot.edits.first(where: { $0.id == id }),
+              existing.kind == .level else {
+            errorMessage = "Level not found."
+            return false
+        }
+        guard canAnnotateWaveform else {
+            errorMessage = "Waveform annotations are unavailable until analysis finishes."
+            return false
+        }
+        var updated = existing
+        if let range {
+            guard canCreateEdit(range: range, excludingEditID: id) else {
+                errorMessage = "Level range cannot intersect an existing Hard Cut."
+                return false
+            }
+            updated.startSeconds = range.start
+            updated.endSeconds = range.end
+        } else {
+            updated.startSeconds = 0
+            updated.endSeconds = nil
+        }
+        updated.gainDB = AnnotationRules.clampedLevelGain(gainDB)
+        return updateEdit(updated)
+    }
+
+    private func syncWaveformEditor() {
+        guard let entryID = selectedEntryID,
+              let entry = snapshot.entries.first(where: { $0.id == entryID }),
+              let track = tracksByID[entry.trackID] else {
+            waveformEditor.track = nil
+            waveformEditor.peaks = nil
+            waveformEditor.segments = []
+            waveformEditor.cues = []
+            waveformEditor.edits = []
+            waveformEditor.interactionMode = .playlist
+            waveformEditor.isReadOnly = mode == .live
+            return
+        }
+        waveformEditor.track = track
+        waveformEditor.peaks = loadPeaks(for: track)
+        waveformEditor.segments = segments(for: entryID)
+        waveformEditor.cues = cues(for: entryID)
+        waveformEditor.edits = edits(for: entryID)
+        waveformEditor.interactionMode = .playlist
+        waveformEditor.isReadOnly = mode == .live
+    }
+
+    private func resetWaveformInteraction() {
+        waveformPopover = nil
+        selectedAnnotation = nil
+        waveformEditor.clearSelection()
+    }
+
+    private func loadPeaks(for track: Track) -> WaveformPeaks? {
+        guard track.status == .present else { return nil }
+        if let cached = peaksByContentSHA[track.contentSHA256] {
+            return cached
+        }
+        guard let peaks = try? WaveformPeaks.peaks(
+            for: track.contentSHA256,
+            resolvedPeaksPerSecond: WaveformPeaks.defaultPeaksPerSecond,
+            in: store
+        ),
+        peaks.resolvedPeaksPerSecond > 0,
+        peaks.channels > 0,
+        peaks.data.count >= 4,
+        peaks.data.count % 4 == 0 else {
+            return nil
+        }
+        peaksByContentSHA[track.contentSHA256] = peaks
+        return peaks
     }
 
     // MARK: - Derived state
