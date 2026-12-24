@@ -354,6 +354,16 @@ final class PlaylistBuilderViewModel: ObservableObject {
         return didUndo
     }
 
+    /// Whether the next undo would remove the selected song from the playlist
+    /// (and therefore invalidate `selectedTrackItemID`).
+    func undoWouldClearSelection() -> Bool {
+        guard let repository, let selectedTrackItemID else { return false }
+        return (try? repository.undoWouldRemoveItem(
+            playlistID: playlist.id,
+            itemID: selectedTrackItemID
+        )) ?? false
+    }
+
     func refresh() throws {
         guard let repository else { return }
         playlist = try repository.loadPlaylist(id: playlist.id) ?? playlist

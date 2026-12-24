@@ -15,6 +15,10 @@ struct PlaylistBuilderView: View {
     var selectedItemID: UUID? = nil
     var onSelectTrack: (PlaylistEntry?) -> Void = { _ in }
     var onGoLive: ([ResolvedItem]) -> Void = { _ in }
+    /// Shell hooks so removals and undo can prompt before a dirty cut draft is
+    /// discarded with the selected song. Nil falls back to direct mutation.
+    var onRemoveItems: (([UUID]) -> Void)? = nil
+    var onUndo: (() -> Void)? = nil
 
     @State private var showingBlockSheet = false
     @State private var blockName = "Block"
@@ -93,7 +97,11 @@ struct PlaylistBuilderView: View {
                 }
                 .accessibilityLabel("Add Block")
                 Button {
-                    _ = try? viewModel.undo()
+                    if let onUndo {
+                        onUndo()
+                    } else {
+                        _ = try? viewModel.undo()
+                    }
                 } label: {
                     Label("Undo", systemImage: "arrow.uturn.backward")
                 }
@@ -236,8 +244,16 @@ struct PlaylistBuilderView: View {
 
     private func delete(at offsets: IndexSet) {
         let top = viewModel.topLevelEntries
-        for index in offsets where index < top.count {
-            try? viewModel.removeItem(id: top[index].item.id)
+        let ids = offsets.compactMap { index in
+            index < top.count ? top[index].item.id : nil
+        }
+        guard !ids.isEmpty else { return }
+        if let onRemoveItems {
+            onRemoveItems(ids)
+        } else {
+            for id in ids {
+                try? viewModel.removeItem(id: id)
+            }
         }
     }
 

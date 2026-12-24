@@ -152,9 +152,19 @@ final class SongEditorViewModel: ObservableObject {
 
     @discardableResult
     func commitPendingRange(tag: CueTag, note: String = "") throws -> SongSection? {
-        guard let range = pendingRange, let itemID = selectedEntry?.item.id else {
-            return nil
-        }
+        guard let range = pendingRange else { return nil }
+        return try commitRange(range, tag: tag, note: note)
+    }
+
+    /// Persists a specific pending range snapshot. Keeps the tag-bar action
+    /// safe even if a click-away handler cleared `pendingRange` first.
+    @discardableResult
+    func commitRange(
+        _ range: PendingRange,
+        tag: CueTag,
+        note: String = ""
+    ) throws -> SongSection? {
+        guard let itemID = selectedEntry?.item.id else { return nil }
         do {
             let section = try builder.addSongSection(
                 itemID: itemID,
@@ -199,6 +209,27 @@ final class SongEditorViewModel: ObservableObject {
         note: String
     ) throws {
         guard let itemID = selectedEntry?.item.id else { return }
+        try updateSection(
+            itemID: itemID,
+            id: id,
+            startSeconds: startSeconds,
+            endSeconds: endSeconds,
+            tag: tag,
+            note: note
+        )
+    }
+
+    /// Targeted section update for row callbacks captured against the song they
+    /// were rendered for. A stale row finishing after selection moved must not
+    /// write into the new song or report its error on the new song.
+    func updateSection(
+        itemID: UUID,
+        id: UUID,
+        startSeconds: Double,
+        endSeconds: Double?,
+        tag: CueTag,
+        note: String
+    ) throws {
         do {
             try builder.updateSongSection(
                 itemID: itemID,
@@ -208,20 +239,32 @@ final class SongEditorViewModel: ObservableObject {
                 tag: tag,
                 note: note
             )
-            lastError = nil
+            if itemID == selectedEntry?.item.id {
+                lastError = nil
+            }
         } catch {
-            lastError = String(describing: error)
+            if itemID == selectedEntry?.item.id {
+                lastError = String(describing: error)
+            }
             throw error
         }
     }
 
     func deleteSection(id: UUID) throws {
         guard let itemID = selectedEntry?.item.id else { return }
+        try deleteSection(itemID: itemID, id: id)
+    }
+
+    func deleteSection(itemID: UUID, id: UUID) throws {
         do {
             try builder.deleteSongSection(itemID: itemID, sectionID: id)
-            lastError = nil
+            if itemID == selectedEntry?.item.id {
+                lastError = nil
+            }
         } catch {
-            lastError = String(describing: error)
+            if itemID == selectedEntry?.item.id {
+                lastError = String(describing: error)
+            }
             throw error
         }
     }
@@ -230,6 +273,14 @@ final class SongEditorViewModel: ObservableObject {
 
     func commitDetail() throws {
         guard let itemID = selectedEntry?.item.id else { return }
+        try commitDetail(itemID: itemID)
+    }
+
+    /// Commits detail drafts only while `itemID` is still the loaded/selected
+    /// song, so a delayed focus-loss callback from the previous song can never
+    /// write into the newly selected song.
+    func commitDetail(itemID: UUID) throws {
+        guard itemID == loadedItemID, itemID == selectedEntry?.item.id else { return }
         let trimmedTitle = titleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = trimmedTitle.isEmpty ? nil : trimmedTitle
         do {
@@ -249,7 +300,7 @@ final class SongEditorViewModel: ObservableObject {
         lastError = nil
     }
 
-    // MARK: - Cut save
+    // MARK: - Cut save / discard
 
     func saveCut() throws {
         guard let cutEditor else { return }
@@ -262,6 +313,15 @@ final class SongEditorViewModel: ObservableObject {
         }
         lastError = nil
         reloadFromBuilder()
+    }
+
+    /// Abandons the current trim/fade draft and reloads the persisted cut for
+    /// the selected song (used after confirming "Discard unsaved trim/fade edits?").
+    func discardCutChanges() {
+        guard let entry = selectedEntry else { return }
+        cutEditor = builder.makeCutEditorViewModel(for: entry)
+        cutEditor?.loadWaveform()
+        cutEditor?.loadBeats()
     }
 
     // MARK: - Helpers

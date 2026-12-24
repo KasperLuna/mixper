@@ -120,7 +120,7 @@ final class WaveformCanvasView: NSView {
     override var isFlipped: Bool { false }
 
     func refreshAccessibility() {
-        let modeText = input.mode == .cues ? "Cues" : "Trim"
+        let modeText = input.mode == .cues ? "Cues" : "Trim & Fades"
         setAccessibilityLabel(
             String(format: "Song waveform, %@ mode, %.1f of %.1f seconds", modeText, input.playhead, input.duration)
         )

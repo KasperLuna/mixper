@@ -1,19 +1,79 @@
 import SwiftUI
 import AppKit
 
+/// Collects synchronous draft-commit closures for the song editor so the shell
+/// can flush in-progress detail and cue edits before changing selection or
+/// running a destructive action. Prevents a delayed focus-loss callback from
+/// writing an old song's draft into the newly selected item.
+@MainActor
+final class SongEditorDraftCoordinator {
+    private var handlers: [UUID: () -> Void] = [:]
+    private var detailHandler: (() -> Void)?
+    private(set) var suppressesCommits = false
+
+    nonisolated init() {}
+
+    func register(id: UUID, commit: @escaping () -> Void) {
+        handlers[id] = commit
+    }
+
+    func unregister(id: UUID) {
+        handlers.removeValue(forKey: id)
+    }
+
+    func registerDetailCommit(_ commit: @escaping () -> Void) {
+        detailHandler = commit
+    }
+
+    func unregisterDetailCommit() {
+        detailHandler = nil
+    }
+
+    /// Runs `body` with draft commits suppressed so a destructive undo prompt
+    /// cannot flush focus-loss drafts into the undo stack ahead of the undo.
+    func withSuppressedCommits<T>(_ body: () -> T) -> T {
+        let previous = suppressesCommits
+        suppressesCommits = true
+        defer { suppressesCommits = previous }
+        return body()
+    }
+
+    /// Commits every registered detail and cue row draft synchronously, on the
+    /// main actor, before the caller moves selection or mutates the playlist.
+    func commitPendingEdits() {
+        guard !suppressesCommits else { return }
+        detailHandler?()
+        for handler in handlers.values {
+            handler()
+        }
+    }
+}
+
 /// Song editor pane: song details, mode switch, waveform surface, cue list and
 /// trim controls. State lives in `SongEditorViewModel` (cue drafts, pending
 /// range, selection guard) and `CutEditorViewModel` (trim/fade drafts).
 struct SongEditorView: View {
     @ObservedObject var viewModel: SongEditorViewModel
     @ObservedObject var builder: PlaylistBuilderViewModel
+    let coordinator: SongEditorDraftCoordinator
 
     @FocusState private var focusedField: DetailField?
+    @FocusState private var focusedNoteSectionID: UUID?
 
     private enum DetailField: Hashable {
         case title
         case subtitle
         case brief
+    }
+
+    init(
+        viewModel: SongEditorViewModel,
+        builder: PlaylistBuilderViewModel,
+        coordinator: SongEditorDraftCoordinator = SongEditorDraftCoordinator()
+    ) {
+        self._viewModel = ObservedObject(wrappedValue: viewModel)
+        self._builder = ObservedObject(wrappedValue: builder)
+        self.coordinator = coordinator
     }
 
     var body: some View {
@@ -27,12 +87,28 @@ struct SongEditorView: View {
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor))
-        .onAppear { viewModel.reloadFromBuilder() }
+        .onAppear {
+            viewModel.reloadFromBuilder()
+            coordinator.registerDetailCommit { [self] in
+                self.commitDetailsIfNeeded()
+            }
+        }
+        .onDisappear {
+            coordinator.unregisterDetailCommit()
+        }
         .onChange(of: builder.selectedTrackItemID) { _, _ in
             viewModel.reloadFromBuilder()
         }
         .onChange(of: builder.revision) { _, _ in
             viewModel.reloadFromBuilder()
+        }
+        .onChange(of: focusedNoteSectionID) { _, newValue in
+            if newValue != nil {
+                viewModel.cancelPendingRange()
+            }
+        }
+        .onExitCommand {
+            viewModel.cancelPendingRange()
         }
     }
 
@@ -40,12 +116,17 @@ struct SongEditorView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Text("Song")
+            Text(songHeaderTitle)
                 .font(.headline)
+                .lineLimit(1)
+                .help(songHeaderTitle)
+                .accessibilityLabel("Song title: \(songHeaderTitle)")
+                .onTapGesture { viewModel.cancelPendingRange() }
             if let track = builder.selectedTrackEntry?.track {
                 Text(TrackFileAccess.location(for: track).label)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .onTapGesture { viewModel.cancelPendingRange() }
                 Spacer()
                 revealButton(for: track)
             } else {
@@ -57,9 +138,23 @@ struct SongEditorView: View {
         .background(.bar)
     }
 
+    /// Persisted override first, then track metadata; empty state keeps "Song".
+    private var songHeaderTitle: String {
+        guard let entry = builder.selectedTrackEntry else { return "Song" }
+        if let override = builder.detail(for: entry.item.id).titleOverride,
+           !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return override
+        }
+        if let title = entry.track?.title, !title.isEmpty {
+            return title
+        }
+        return "Untitled track"
+    }
+
     private func revealButton(for track: Track) -> some View {
         let canReveal = TrackFileAccess.canReveal(track)
         return Button {
+            viewModel.cancelPendingRange()
             TrackFileAccess.reveal(track)
         } label: {
             Label(
@@ -92,6 +187,7 @@ struct SongEditorView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
                         .accessibilityLabel("Error: \(error)")
+                        .onTapGesture { viewModel.cancelPendingRange() }
                 }
                 switch viewModel.mode {
                 case .cues:
@@ -101,6 +197,8 @@ struct SongEditorView: View {
                 }
             }
             .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onTapGesture { viewModel.cancelPendingRange() }
         }
     }
 
@@ -125,29 +223,38 @@ struct SongEditorView: View {
                 .onSubmit { commitDetailsIfNeeded() }
                 .accessibilityLabel("Brief")
         }
+        .contentShape(Rectangle())
+        .onTapGesture { viewModel.cancelPendingRange() }
         .onChange(of: focusedField) { oldValue, newValue in
+            if newValue != nil, newValue != oldValue {
+                viewModel.cancelPendingRange()
+            }
             guard oldValue != nil, newValue != oldValue else { return }
             commitDetailsIfNeeded()
         }
     }
 
     private func commitDetailsIfNeeded() {
+        guard !coordinator.suppressesCommits else { return }
         guard let itemID = builder.selectedTrackEntry?.item.id else { return }
         let persisted = builder.detail(for: itemID)
         guard viewModel.titleOverride != (persisted.titleOverride ?? "")
             || persisted.subtitle != viewModel.subtitle
             || persisted.brief != viewModel.brief else { return }
-        try? viewModel.commitDetail()
+        try? viewModel.commitDetail(itemID: itemID)
     }
 
     private var modePicker: some View {
         Picker("Editor mode", selection: $viewModel.mode) {
             Text("Cues").tag(SongEditorViewModel.Mode.cues)
-            Text("Trim").tag(SongEditorViewModel.Mode.trim)
+            Text("Trim & Fades").tag(SongEditorViewModel.Mode.trim)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
         .accessibilityLabel("Editor mode")
+        .onChange(of: viewModel.mode) { _, _ in
+            viewModel.cancelPendingRange()
+        }
     }
 
     @ViewBuilder private var waveformSection: some View {
@@ -160,6 +267,7 @@ struct SongEditorView: View {
             )
         } else {
             waveformPlaceholder("Waveform unavailable for this song")
+                .onTapGesture { viewModel.cancelPendingRange() }
         }
     }
 
@@ -182,28 +290,40 @@ struct SongEditorView: View {
 
     private var cuesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Cues")
-                .font(.subheadline.weight(.semibold))
-            Text("Click the waveform to move the playhead. Drag across it to mark a cue range (2 s minimum), then pick a tag.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button {
-                    try? viewModel.addCueAtPlayhead()
-                } label: {
-                    Label("Add cue at playhead", systemImage: "plus.circle")
-                }
-                .accessibilityLabel("Add point cue at playhead")
-                Spacer()
-                Text(String(format: "Playhead %.2f s", viewModel.playheadSeconds))
-                    .font(.system(size: 11, design: .monospaced))
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Cues")
+                    .font(.subheadline.weight(.semibold))
+                Text("Click the waveform to move the playhead. Drag across it to mark a cue range (2 s minimum), then pick a tag.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button {
+                        addCueAtPlayhead()
+                    } label: {
+                        Label("Add cue at playhead", systemImage: "plus.circle")
+                    }
+                    .accessibilityLabel("Add point cue at playhead")
+                    Spacer()
+                    Text(String(format: "Playhead %.2f s", viewModel.playheadSeconds))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
+            .contentShape(Rectangle())
+            .onTapGesture { viewModel.cancelPendingRange() }
             if let pending = viewModel.pendingRange {
                 pendingTagBar(pending)
             }
             sectionList
+        }
+    }
+
+    private func addCueAtPlayhead() {
+        viewModel.cancelPendingRange()
+        guard let created = try? viewModel.addCueAtPlayhead() else { return }
+        DispatchQueue.main.async {
+            focusedNoteSectionID = created.id
         }
     }
 
@@ -215,13 +335,13 @@ struct SongEditorView: View {
                 ForEach(Array(CueTag.allCases.enumerated()), id: \.offset) { index, tag in
                     if index > 0 {
                         Button(tag.menuTitle) {
-                            try? viewModel.commitPendingRange(tag: tag, note: "")
+                            try? viewModel.commitRange(pending, tag: tag, note: "")
                         }
                         .keyboardShortcut(KeyEquivalent(Character(String(index))), modifiers: [])
                         .accessibilityLabel("Tag cue \(tag.displayName)")
                     } else {
                         Button(tag.menuTitle) {
-                            try? viewModel.commitPendingRange(tag: tag, note: "")
+                            try? viewModel.commitRange(pending, tag: tag, note: "")
                         }
                         .accessibilityLabel("Tag cue \(tag.displayName)")
                     }
@@ -241,14 +361,20 @@ struct SongEditorView: View {
             Text("No cues yet. Drag a range or add a point cue at the playhead.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+                .onTapGesture { viewModel.cancelPendingRange() }
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(viewModel.selectedSections) { section in
                     CueSectionRow(
                         section: section,
+                        coordinator: coordinator,
+                        noteFocus: $focusedNoteSectionID,
+                        onInteract: { viewModel.cancelPendingRange() },
                         onCommit: { start, end, tag, note in
                             do {
                                 try viewModel.updateSection(
+                                    itemID: section.playlistItemID,
                                     id: section.id,
                                     startSeconds: start,
                                     endSeconds: end,
@@ -260,14 +386,21 @@ struct SongEditorView: View {
                                 return false
                             }
                         },
-                        onDelete: { try? viewModel.deleteSection(id: section.id) }
+                        onDelete: {
+                            try? viewModel.deleteSection(
+                                itemID: section.playlistItemID,
+                                id: section.id
+                            )
+                        }
                     )
                 }
             }
+            .contentShape(Rectangle())
+            .onTapGesture { viewModel.cancelPendingRange() }
         }
     }
 
-    // MARK: - Trim mode
+    // MARK: - Trim & Fades mode
 
     @ViewBuilder private var trimSection: some View {
         if let cutEditor = viewModel.cutEditor {
@@ -280,10 +413,13 @@ struct SongEditorView: View {
                     try? viewModel.saveCut()
                 }
             }
+            .contentShape(Rectangle())
+            .onTapGesture { viewModel.cancelPendingRange() }
         } else {
             Text("Cut editor unavailable for this song.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .onTapGesture { viewModel.cancelPendingRange() }
         }
     }
 
@@ -301,6 +437,8 @@ struct SongEditorView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(24)
+        .contentShape(Rectangle())
+        .onTapGesture { viewModel.cancelPendingRange() }
         .accessibilityElement(children: .combine)
     }
 }
@@ -390,14 +528,23 @@ private struct SongWaveformSection: View {
 // MARK: - Cue section row
 
 private struct CueSectionRow: View {
+    private struct Draft: Equatable {
+        var start: Double
+        var end: Double?
+        var tag: CueTag
+        var note: String
+    }
+
     let section: SongSection
+    let coordinator: SongEditorDraftCoordinator
+    var noteFocus: FocusState<UUID?>.Binding
+    var onInteract: () -> Void
     var onCommit: (Double, Double?, CueTag, String) -> Bool
     var onDelete: () -> Void
 
     private enum Field: Hashable {
         case start
         case end
-        case note
     }
 
     @FocusState private var focusedField: Field?
@@ -405,19 +552,32 @@ private struct CueSectionRow: View {
     @State private var endText: String
     @State private var tag: CueTag
     @State private var note: String
+    @State private var baseline: Draft
 
     init(
         section: SongSection,
+        coordinator: SongEditorDraftCoordinator,
+        noteFocus: FocusState<UUID?>.Binding,
+        onInteract: @escaping () -> Void,
         onCommit: @escaping (Double, Double?, CueTag, String) -> Bool,
         onDelete: @escaping () -> Void
     ) {
         self.section = section
+        self.coordinator = coordinator
+        self.noteFocus = noteFocus
+        self.onInteract = onInteract
         self.onCommit = onCommit
         self.onDelete = onDelete
         _startText = State(initialValue: Self.format(section.startSeconds))
         _endText = State(initialValue: section.endSeconds.map(Self.format) ?? "")
         _tag = State(initialValue: section.tag)
         _note = State(initialValue: section.note)
+        _baseline = State(initialValue: Draft(
+            start: section.startSeconds,
+            end: section.endSeconds,
+            tag: section.tag,
+            note: section.note
+        ))
     }
 
     var body: some View {
@@ -447,13 +607,17 @@ private struct CueSectionRow: View {
                 .labelsHidden()
                 .frame(width: 120)
                 .accessibilityLabel("Cue tag")
-                .onChange(of: tag) { _, _ in commit() }
+                .onChange(of: tag) { _, _ in
+                    onInteract()
+                    commit()
+                }
                 Circle()
                     .fill(tag.swiftUIColor)
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
                 Spacer(minLength: 4)
                 Button(role: .destructive) {
+                    onInteract()
                     onDelete()
                 } label: {
                     Image(systemName: "trash")
@@ -465,7 +629,7 @@ private struct CueSectionRow: View {
             TextField("Cue note", text: $note)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11))
-                .focused($focusedField, equals: .note)
+                .focused(noteFocus, equals: section.id)
                 .onSubmit { commit() }
                 .accessibilityLabel("Cue note")
         }
@@ -474,9 +638,30 @@ private struct CueSectionRow: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor).opacity(0.6))
         )
+        .contentShape(Rectangle())
+        .onTapGesture { onInteract() }
+        .onAppear {
+            coordinator.register(id: section.id) { [self] in
+                self.commit()
+            }
+        }
+        .onDisappear {
+            coordinator.unregister(id: section.id)
+        }
         .onChange(of: focusedField) { oldValue, newValue in
+            if newValue != nil, newValue != oldValue {
+                onInteract()
+            }
             guard oldValue != nil, newValue != oldValue else { return }
             commit()
+        }
+        .onChange(of: noteFocus.wrappedValue) { oldValue, newValue in
+            if newValue == section.id {
+                onInteract()
+            }
+            if oldValue == section.id, newValue != section.id {
+                commit()
+            }
         }
         .onChange(of: section) { _, newSection in
             load(newSection)
@@ -488,9 +673,16 @@ private struct CueSectionRow: View {
         endText = section.endSeconds.map(Self.format) ?? ""
         tag = section.tag
         note = section.note
+        baseline = Draft(
+            start: section.startSeconds,
+            end: section.endSeconds,
+            tag: section.tag,
+            note: section.note
+        )
     }
 
     private func commit() {
+        guard !coordinator.suppressesCommits else { return }
         guard let start = Self.parse(startText) else { return }
         let trimmedEnd = endText.trimmingCharacters(in: .whitespacesAndNewlines)
         let end: Double?
@@ -501,11 +693,11 @@ private struct CueSectionRow: View {
         } else {
             return
         }
-        guard start != section.startSeconds
-            || end != section.endSeconds
-            || tag != section.tag
-            || note != section.note else { return }
-        _ = onCommit(start, end, tag, note)
+        let draft = Draft(start: start, end: end, tag: tag, note: note)
+        guard draft != baseline else { return }
+        if onCommit(draft.start, draft.end, draft.tag, draft.note) {
+            baseline = draft
+        }
     }
 
     private static func parse(_ text: String) -> Double? {

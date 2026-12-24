@@ -689,6 +689,42 @@ struct BuildRepository {
         }
     }
 
+    /// Whether the next undo for `playlistID` restores a snapshot without
+    /// `itemID` (i.e. undoing would remove that item from the playlist).
+    func undoWouldRemoveItem(playlistID: UUID, itemID: UUID) throws -> Bool {
+        try store.dbWriter.read { db -> Bool in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT seq, entity_type, before_json
+                FROM edit_event WHERE entity_id = ? ORDER BY seq DESC
+                """,
+                arguments: [playlistID.uuidString]
+            )
+            var undone = Set<Int64>()
+            for row in rows {
+                let entityType: String = row["entity_type"]
+                if entityType == "undo" {
+                    if let json: String = row["before_json"],
+                       let data = json.data(using: .utf8),
+                       let marker = try? JSONDecoder().decode(UndoMarker.self, from: data) {
+                        undone.insert(marker.undoneSeq)
+                    }
+                    continue
+                }
+                let seq: Int64 = row["seq"]
+                if undone.contains(seq) { continue }
+                guard let beforeJSON: String = row["before_json"],
+                      let beforeData = beforeJSON.data(using: .utf8),
+                      let target = try? JSONDecoder().decode(PlaylistStateSnapshot.self, from: beforeData) else {
+                    throw BuildRepositoryError.undoSnapshotUnreadable(seq)
+                }
+                return !target.items.contains { $0.id == itemID.uuidString }
+            }
+            return false
+        }
+    }
+
     // MARK: - Mutation plumbing
 
     private func mutate(

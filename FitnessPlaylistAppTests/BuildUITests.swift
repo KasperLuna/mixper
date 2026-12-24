@@ -494,6 +494,226 @@ final class BuildUITests: XCTestCase {
         XCTAssertFalse(try repository.undo(playlistID: playlist.id), "nothing left to undo")
     }
 
+    // MARK: - 9. Draft coordination, click-away range, discard and destructive guards
+
+    func testDraftCoordinatorCommitsAndSuppresses() {
+        let coordinator = SongEditorDraftCoordinator()
+        var detailCount = 0
+        var rowCount = 0
+        let rowID = UUID()
+        coordinator.registerDetailCommit { detailCount += 1 }
+        coordinator.register(id: rowID) { rowCount += 1 }
+
+        coordinator.commitPendingEdits()
+        XCTAssertEqual(detailCount, 1)
+        XCTAssertEqual(rowCount, 1)
+
+        coordinator.withSuppressedCommits {
+            coordinator.commitPendingEdits()
+        }
+        XCTAssertEqual(detailCount, 1)
+        XCTAssertEqual(rowCount, 1)
+
+        coordinator.unregister(id: rowID)
+        coordinator.commitPendingEdits()
+        XCTAssertEqual(detailCount, 2)
+        XCTAssertEqual(rowCount, 1)
+    }
+
+    func testCommitRangeUsesCapturedPendingRangeAfterCancel() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let track = makeTrack(durationSeconds: 60)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+        try repository.addTrack(playlistID: playlist.id, trackID: track.id, at: nil)
+        let itemID = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id).first?.item.id
+        )
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: itemID)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+
+        viewModel.beginRangeDrag(at: 10)
+        viewModel.updateRangeDrag(to: 20)
+        let pending = try XCTUnwrap(viewModel.endRangeDrag())
+        viewModel.cancelPendingRange()
+        XCTAssertNil(viewModel.pendingRange)
+
+        let created = try XCTUnwrap(try viewModel.commitRange(pending, tag: .build, note: "lift"))
+        XCTAssertEqual(created.startSeconds, 10)
+        XCTAssertEqual(created.endSeconds, 20)
+        XCTAssertEqual(created.tag, .build)
+        XCTAssertEqual(created.note, "lift")
+        XCTAssertNil(viewModel.pendingRange)
+        XCTAssertEqual(builder.sections(for: itemID), [created])
+    }
+
+    func testDirtyCutDestructiveGuardCoversBlockRemoval() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let track = makeTrack(durationSeconds: 60)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        try builder.addSegment(name: "Block", durationSeconds: 60)
+        let segmentID = try XCTUnwrap(builder.topLevelEntries.first?.item.id)
+        try builder.addTrack(track.id, toSegmentID: segmentID)
+        let childID = try XCTUnwrap(builder.children(of: segmentID).first?.item.id)
+        builder.selectTrack(itemID: childID)
+
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+        let guardResult = BuildDestructiveGuard(builder: builder, songEditor: viewModel)
+
+        XCTAssertTrue(guardResult.removalAffectsSelection([segmentID]))
+        XCTAssertFalse(guardResult.removalAffectsSelection([UUID()]))
+        XCTAssertFalse(guardResult.requiresDiscardBeforeRemoving([segmentID]))
+        XCTAssertFalse(guardResult.requiresDiscardBeforeUndo())
+
+        let cutEditor = try XCTUnwrap(viewModel.cutEditor)
+        cutEditor.fadeInSeconds = 1
+        XCTAssertTrue(viewModel.hasUnsavedCutChanges)
+        XCTAssertTrue(guardResult.requiresDiscardBeforeRemoving([segmentID]))
+        XCTAssertFalse(guardResult.requiresDiscardBeforeRemoving([UUID()]))
+        // The latest edit added the child track; undoing it removes the selected song.
+        XCTAssertTrue(builder.undoWouldClearSelection())
+        XCTAssertTrue(guardResult.requiresDiscardBeforeUndo())
+
+        viewModel.discardCutChanges()
+        XCTAssertFalse(viewModel.hasUnsavedCutChanges)
+        XCTAssertFalse(guardResult.requiresDiscardBeforeRemoving([segmentID]))
+        try builder.removeItem(id: segmentID)
+        XCTAssertNil(builder.selectedTrackItemID)
+        viewModel.reloadFromBuilder()
+        XCTAssertNil(viewModel.selectedEntry)
+    }
+
+    func testUndoGuardOnlyPromptsWhenUndoRemovesSelectedSong() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let track = makeTrack(durationSeconds: 60)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+        try repository.addTrack(playlistID: playlist.id, trackID: track.id, at: nil)
+        let itemID = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id).first?.item.id
+        )
+
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: itemID)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+        let cutEditor = try XCTUnwrap(viewModel.cutEditor)
+        cutEditor.fadeInSeconds = 1
+        let guardResult = BuildDestructiveGuard(builder: builder, songEditor: viewModel)
+
+        // Latest edit is add_track; undoing it would remove the selected song.
+        XCTAssertTrue(builder.undoWouldClearSelection())
+        XCTAssertTrue(guardResult.requiresDiscardBeforeUndo())
+
+        // A later detail edit's target snapshot still contains the song.
+        viewModel.titleOverride = "Renamed"
+        try viewModel.commitDetail()
+        XCTAssertFalse(builder.undoWouldClearSelection())
+        XCTAssertFalse(guardResult.requiresDiscardBeforeUndo())
+        XCTAssertTrue(viewModel.hasUnsavedCutChanges)
+    }
+
+    func testTargetedDraftCommitsStayWithCapturedSong() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let trackA = makeTrack(durationSeconds: 60, title: "A")
+        let trackB = makeTrack(durationSeconds: 60, title: "B")
+        try repository.insertTrack(trackA)
+        try repository.insertTrack(trackB)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+        try repository.addTrack(playlistID: playlist.id, trackID: trackA.id, at: nil)
+        try repository.addTrack(playlistID: playlist.id, trackID: trackB.id, at: nil)
+        let entries = try repository.loadEntries(playlistID: playlist.id)
+        let idA = entries[0].item.id
+        let idB = entries[1].item.id
+
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        let viewModel = SongEditorViewModel(builder: builder)
+        builder.selectTrack(itemID: idA)
+        viewModel.reloadFromBuilder()
+
+        viewModel.titleOverride = "A Draft"
+        try viewModel.commitDetail(itemID: idA)
+        XCTAssertEqual(builder.detail(for: idA).titleOverride, "A Draft")
+        XCTAssertNil(builder.detail(for: idB).titleOverride)
+
+        let sectionA = try builder.addSongSection(
+            itemID: idA,
+            startSeconds: 10,
+            endSeconds: 20,
+            tag: .low,
+            note: "old"
+        )
+
+        // Selection moves to B; a stale detail commit for A must not write B.
+        builder.selectTrack(itemID: idB)
+        viewModel.reloadFromBuilder()
+        viewModel.titleOverride = "B Draft"
+        try viewModel.commitDetail(itemID: idA)
+        XCTAssertNil(builder.detail(for: idB).titleOverride)
+        XCTAssertEqual(builder.detail(for: idA).titleOverride, "A Draft")
+
+        // A captured row callback still updates A, and stale errors do not
+        // pollute B's lastError.
+        try viewModel.updateSection(
+            itemID: idA,
+            id: sectionA.id,
+            startSeconds: 15,
+            endSeconds: 25,
+            tag: .build,
+            note: "new"
+        )
+        XCTAssertEqual(builder.sections(for: idA).first?.startSeconds, 15)
+        XCTAssertEqual(builder.sections(for: idA).first?.endSeconds, 25)
+        XCTAssertEqual(builder.sections(for: idA).first?.tag, .build)
+        XCTAssertEqual(builder.sections(for: idA).first?.note, "new")
+        XCTAssertTrue(builder.sections(for: idB).isEmpty)
+        XCTAssertNil(viewModel.lastError)
+
+        XCTAssertThrowsError(try viewModel.updateSection(
+            itemID: idA,
+            id: sectionA.id,
+            startSeconds: 30,
+            endSeconds: 25,
+            tag: .build,
+            note: "bad"
+        ))
+        XCTAssertNil(viewModel.lastError)
+        XCTAssertEqual(builder.sections(for: idA).first?.startSeconds, 15)
+
+        // Current-selection failures still surface on lastError.
+        let sectionB = try XCTUnwrap(try viewModel.addCueAtPlayhead())
+        XCTAssertThrowsError(try viewModel.updateSection(
+            id: sectionB.id,
+            startSeconds: 30,
+            endSeconds: 25,
+            tag: .build,
+            note: "bad"
+        ))
+        XCTAssertNotNil(viewModel.lastError)
+    }
+
     // MARK: - 8. Selection guard matches dirty cut
 
     func testSelectionGuardMatchesDirtyCut() throws {

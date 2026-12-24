@@ -412,6 +412,30 @@ enum AppShellError: Error {
     case noPlaylist
 }
 
+/// Destructive playlist actions that can invalidate the selected song must ask
+/// before discarding a dirty cut draft, matching the selection-change guard.
+@MainActor
+struct BuildDestructiveGuard {
+    let builder: PlaylistBuilderViewModel
+    let songEditor: SongEditorViewModel
+
+    func removalAffectsSelection(_ ids: [UUID]) -> Bool {
+        guard let selected = builder.selectedTrackItemID else { return false }
+        return ids.contains { id in
+            id == selected
+                || builder.children(of: id).contains { $0.item.id == selected }
+        }
+    }
+
+    func requiresDiscardBeforeRemoving(_ ids: [UUID]) -> Bool {
+        songEditor.hasUnsavedCutChanges && removalAffectsSelection(ids)
+    }
+
+    func requiresDiscardBeforeUndo() -> Bool {
+        songEditor.hasUnsavedCutChanges && builder.undoWouldClearSelection()
+    }
+}
+
 // MARK: - Root + Build shell views
 
 struct AppShellView: View {
@@ -474,6 +498,7 @@ private struct BuildShellView: View {
     @ObservedObject var library: LibraryViewModel
     @ObservedObject var builder: PlaylistBuilderViewModel
     @ObservedObject var songEditor: SongEditorViewModel
+    @State private var draftCoordinator = SongEditorDraftCoordinator()
     var updatesFrozen: Bool
     var importFailures: [String] = []
     var launchErrorMessage: String?
@@ -492,11 +517,17 @@ private struct BuildShellView: View {
                 availableTracks: library.allRows.map(\.track),
                 selectedItemID: builder.selectedTrackItemID,
                 onSelectTrack: { requestSelection($0) },
-                onGoLive: onGoLive
+                onGoLive: onGoLive,
+                onRemoveItems: { requestRemoval($0) },
+                onUndo: { requestUndo() }
             )
             .frame(minWidth: 320)
-            SongEditorView(viewModel: songEditor, builder: builder)
-                .frame(minWidth: 420)
+            SongEditorView(
+                viewModel: songEditor,
+                builder: builder,
+                coordinator: draftCoordinator
+            )
+            .frame(minWidth: 420)
         }
         .onChange(of: builder.revision) { _, _ in
             songEditor.reloadFromBuilder()
@@ -529,10 +560,14 @@ private struct BuildShellView: View {
         }
     }
 
-    /// All song selection changes funnel here so a dirty cut draft always asks
-    /// before being discarded. Selecting the current song keeps its draft.
+    /// All song selection changes funnel here so in-progress detail/cue drafts
+    /// commit against the current song before selection moves, and a dirty cut
+    /// draft always asks before being discarded. Selecting the current song
+    /// keeps its cut draft.
     private func requestSelection(_ entry: PlaylistEntry?) {
         let newID = entry?.item.id
+        resignFocusAndCommitDrafts()
+        songEditor.cancelPendingRange()
         guard songEditor.canChangeSelection(to: newID) else {
             promptDiscardSelection(newID)
             return
@@ -542,14 +577,61 @@ private struct BuildShellView: View {
     }
 
     private func promptDiscardSelection(_ newID: UUID?) {
-        let alert = NSAlert()
-        alert.messageText = "Discard unsaved trim/fade edits?"
-        alert.informativeText = "Switching songs will discard the trim, fade and crossfade changes you have not saved."
-        alert.addButton(withTitle: "Discard")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard confirmDiscardDirtyCut() else { return }
         builder.selectedTrackItemID = newID
         songEditor.reloadFromBuilder()
+    }
+
+    private func requestRemoval(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let guardResult = BuildDestructiveGuard(builder: builder, songEditor: songEditor)
+        if guardResult.removalAffectsSelection(ids) {
+            songEditor.cancelPendingRange()
+            if guardResult.requiresDiscardBeforeRemoving(ids) {
+                guard confirmDiscardDirtyCut() else { return }
+            }
+            // The selected song (or a Block containing it) is being removed;
+            // its edits disappear with it, so no draft flush is needed.
+        } else {
+            resignFocusAndCommitDrafts()
+            songEditor.cancelPendingRange()
+        }
+        for id in ids {
+            try? builder.removeItem(id: id)
+        }
+    }
+
+    private func requestUndo() {
+        let guardResult = BuildDestructiveGuard(builder: builder, songEditor: songEditor)
+        if guardResult.requiresDiscardBeforeUndo() {
+            songEditor.cancelPendingRange()
+            let shouldDiscard = draftCoordinator.withSuppressedCommits {
+                confirmDiscardDirtyCut()
+            }
+            guard shouldDiscard else { return }
+            songEditor.discardCutChanges()
+            draftCoordinator.withSuppressedCommits {
+                _ = try? builder.undo()
+            }
+            return
+        }
+        resignFocusAndCommitDrafts()
+        songEditor.cancelPendingRange()
+        _ = try? builder.undo()
+    }
+
+    private func resignFocusAndCommitDrafts() {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        draftCoordinator.commitPendingEdits()
+    }
+
+    private func confirmDiscardDirtyCut() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Discard unsaved trim/fade edits?"
+        alert.informativeText = "Switching or removing this song will discard the trim, fade and crossfade changes you have not saved."
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func notice(_ title: String, _ message: String, _ dismiss: @escaping () -> Void) -> some View {
