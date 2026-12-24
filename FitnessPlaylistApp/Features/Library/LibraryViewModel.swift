@@ -1,0 +1,896 @@
+import Foundation
+import Combine
+import AppKit
+import UniformTypeIdentifiers
+import GRDB
+
+enum LibrarySortField: String, CaseIterable, Equatable {
+    case title
+    case artist
+    case duration
+    case bpm
+    case genre
+    case analysis
+
+    var label: String {
+        switch self {
+        case .title: return "Title"
+        case .artist: return "Artist"
+        case .duration: return "Duration"
+        case .bpm: return "BPM"
+        case .genre: return "Genre"
+        case .analysis: return "Analysis"
+        }
+    }
+}
+
+struct LibrarySort: Equatable {
+    var field: LibrarySortField
+    var ascending: Bool
+
+    init(field: LibrarySortField = .title, ascending: Bool = true) {
+        self.field = field
+        self.ascending = ascending
+    }
+}
+
+/// Fixed-BPM band filter. Matching delegates to `BeatGrid.fixedBandMatch` so
+/// exact and octave-equivalent matches stay explicit.
+struct BPMFilter: Equatable {
+    var targetBPM: Double
+    var tolerance: Double
+
+    init(targetBPM: Double, tolerance: Double = 2) {
+        self.targetBPM = targetBPM
+        self.tolerance = tolerance
+    }
+}
+
+enum TrackInspectorFocus: Equatable {
+    case info
+    case segments
+}
+
+struct LibraryRow: Identifiable, Equatable {
+    var track: Track
+    var analysis: AudioAnalysis?
+    var analysisJob: AnalysisJob?
+    var segmentsCount: Int = 0
+
+    var id: UUID { track.id }
+
+    var durationSeconds: Double {
+        guard track.sampleRate.isFinite, track.sampleRate > 0, track.durationFrames > 0 else {
+            return 0
+        }
+        let seconds = Double(track.durationFrames) / track.sampleRate
+        return seconds.isFinite && seconds > 0 ? seconds : 0
+    }
+
+    var effectiveBPM: Double? {
+        guard let analysis else { return nil }
+        switch analysis.bpmState {
+        case .unmeasured, .noBPM:
+            return nil
+        case .measured:
+            return analysis.bpmEffective ?? analysis.bpmDetected
+        }
+    }
+
+    var confidence: Confidence? {
+        guard let analysis else { return nil }
+        if case let .measured(confidence) = analysis.bpmState { return confidence }
+        return nil
+    }
+
+    var isLowConfidence: Bool {
+        guard let analysis, !analysis.bpmLocked else { return false }
+        if case .measured(confidence: .low) = analysis.bpmState { return true }
+        return false
+    }
+
+    var isOctaveAmbiguous: Bool {
+        guard let analysis, !analysis.bpmLocked else { return false }
+        return analysis.octaveAmbiguous
+    }
+
+    var isUnavailable: Bool {
+        track.status != .present
+    }
+
+    var isMissingFile: Bool {
+        !TrackFileAccess.canReveal(track)
+    }
+
+    var failureReason: String? {
+        guard let analysisJob, case let .failed(reason) = analysisJob.state else { return nil }
+        return reason
+    }
+
+    // Sort keys used by the SwiftUI Table header comparators.
+    var sortTitle: String { track.title.lowercased() }
+    var sortArtist: String { track.artist.lowercased() }
+    var sortDuration: Double { durationSeconds }
+    var sortBPM: Double { effectiveBPM ?? -1 }
+    var sortGenre: String { (track.genre ?? "").lowercased() }
+    var sortAnalysis: Int {
+        if let analysisJob {
+            switch analysisJob.state {
+            case .running: return 0
+            case .queued: return 1
+            case .failed: return 5
+            case .completed: break
+            }
+        }
+        guard let analysis else { return 6 }
+        switch analysis.bpmState {
+        case .measured: return 2
+        case .noBPM: return 3
+        case .unmeasured: return 4
+        }
+    }
+
+    var analysisStatusText: String {
+        if let analysisJob {
+            switch analysisJob.state {
+            case .running:
+                return "Analyzing — \(analysisJob.stage.displayName)"
+            case .queued:
+                if let position = analysisJob.queuePosition {
+                    return "Queued #\(position)"
+                }
+                return "Queued"
+            case .failed:
+                return "Failed"
+            case .completed:
+                break
+            }
+        }
+        guard let analysis else { return "Pending" }
+        switch analysis.bpmState {
+        case .noBPM:
+            return "No BPM"
+        case .unmeasured:
+            return "Unmeasured"
+        case .measured:
+            if isLowConfidence { return "Low confidence" }
+            return "Ready"
+        }
+    }
+}
+
+extension AnalysisStage {
+    var displayName: String {
+        switch self {
+        case .waveform: return "Waveform"
+        case .bpm: return "BPM"
+        case .loudness: return "Loudness"
+        case .saving: return "Saving"
+        }
+    }
+}
+
+struct PendingTrackDeletion: Identifiable, Equatable {
+    let id = UUID()
+    var tracks: [Track]
+    var affectedPlaylists: [Playlist]
+
+    var title: String {
+        tracks.count == 1
+            ? "Delete “\(tracks[0].title)”?"
+            : "Delete \(tracks.count) Tracks?"
+    }
+
+    var message: String {
+        var lines = [
+            "The Track is removed from the Track Library. App-managed audio copies move to Trash; referenced source files are never touched."
+        ]
+        if affectedPlaylists.isEmpty {
+            lines.append("No Playlists are affected.")
+        } else {
+            lines.append(
+                "Affected Playlists (entries become Tombstones): "
+                    + affectedPlaylists.map(\.name).joined(separator: ", ")
+            )
+        }
+        return lines.joined(separator: "\n\n")
+    }
+}
+
+/// Loads and persists analysis rows and manual BPM corrections. The analysis
+/// queue owns detector writes; this side path only locks the effective BPM and
+/// keeps `bpm_locked` set so a later reanalysis preserves the user's number.
+struct LibraryAnalysisStore {
+    let store: LibraryStore
+
+    func loadLatestAnalyses() throws -> [String: AudioAnalysis] {
+        try store.dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM audio_analysis
+                ORDER BY COALESCE(analyzed_at, -1) DESC, rowid DESC
+                """
+            )
+            var result: [String: AudioAnalysis] = [:]
+            for row in rows {
+                let hash: String = row["content_sha256"]
+                if result[hash] == nil {
+                    result[hash] = Self.analysis(from: row)
+                }
+            }
+            return result
+        }
+    }
+
+    func latestAnalysis(contentSHA256: String) throws -> AudioAnalysis? {
+        try store.dbWriter.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT * FROM audio_analysis
+                WHERE content_sha256 = ?
+                ORDER BY COALESCE(analyzed_at, -1) DESC, rowid DESC
+                LIMIT 1
+                """,
+                arguments: [contentSHA256]
+            ) else { return nil }
+            return Self.analysis(from: row)
+        }
+    }
+
+    func persistManualBPM(_ analysis: AudioAnalysis) throws {
+        let encodedState = Self.encoded(analysis.bpmState)
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                UPDATE audio_analysis
+                SET bpm_effective = ?, bpm_state = ?, bpm_locked = ?,
+                    octave_ambiguous = ?
+                WHERE content_sha256 = ?
+                """,
+                arguments: [
+                    analysis.bpmEffective,
+                    encodedState,
+                    analysis.bpmLocked ? 1 : 0,
+                    analysis.octaveAmbiguous ? 1 : 0,
+                    analysis.contentSHA256
+                ]
+            )
+            let changed = try Int.fetchOne(db, sql: "SELECT changes()") ?? 0
+            guard changed == 0 else { return }
+            try db.execute(
+                sql: """
+                INSERT INTO audio_analysis (
+                    content_sha256, analyzer_version, bpm_tag, bpm_effective,
+                    bpm_state, bpm_locked, octave_ambiguous, analyzed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    analysis.contentSHA256,
+                    analysis.analyzerVersion.isEmpty ? "manual" : analysis.analyzerVersion,
+                    analysis.bpmTag,
+                    analysis.bpmEffective,
+                    encodedState,
+                    analysis.bpmLocked ? 1 : 0,
+                    analysis.octaveAmbiguous ? 1 : 0,
+                    Int64(Date().timeIntervalSince1970)
+                ]
+            )
+        }
+    }
+
+    static func analysis(from row: Row) -> AudioAnalysis {
+        let stateRaw: String = row["bpm_state"]
+        let bpmLockedRaw: Int64 = row["bpm_locked"]
+        let octaveRaw: Int64 = row["octave_ambiguous"]
+        let peakLimitedRaw: Int64 = row["peak_limited"]
+        let bpmTag: Double? = row["bpm_tag"]
+        let bpmDetected: Double? = row["bpm_detected"]
+        let bpmEffective: Double? = row["bpm_effective"]
+        let integratedLUFS: Double? = row["integrated_lufs"]
+        let truePeakDBTP: Double? = row["true_peak_dbtp"]
+        let appliedGainDB: Double? = row["applied_gain_db"]
+        let loudnessShortfallLU: Double? = row["loudness_shortfall_lu"]
+        return AudioAnalysis(
+            contentSHA256: row["content_sha256"],
+            analyzerVersion: row["analyzer_version"],
+            bpmTag: bpmTag,
+            bpmDetected: bpmDetected,
+            bpmEffective: bpmEffective,
+            bpmState: decoded(stateRaw),
+            bpmLocked: bpmLockedRaw != 0,
+            octaveAmbiguous: octaveRaw != 0,
+            integratedLUFS: integratedLUFS,
+            truePeakDBTP: truePeakDBTP,
+            appliedGainDB: appliedGainDB,
+            peakLimited: peakLimitedRaw != 0,
+            loudnessShortfallLU: loudnessShortfallLU
+        )
+    }
+
+    static func encoded(_ state: BPMState) -> String {
+        switch state {
+        case .unmeasured:
+            return "unmeasured"
+        case .noBPM:
+            return "no_bpm"
+        case let .measured(confidence):
+            switch confidence {
+            case .high: return "measured_high"
+            case .medium: return "measured_medium"
+            case .low: return "measured_low"
+            }
+        }
+    }
+
+    static func decoded(_ raw: String) -> BPMState {
+        switch raw {
+        case "measured_high": return .measured(confidence: .high)
+        case "measured_medium": return .measured(confidence: .medium)
+        case "measured_low": return .measured(confidence: .low)
+        case "no_bpm": return .noBPM
+        default: return .unmeasured
+        }
+    }
+}
+
+/// Library browser and Track Library actions. Uses `BeatGrid.fixedBandMatch`
+/// for BPM-band filtering and `BeatGrid.lockEffectiveBPM` for inline manual BPM
+/// corrections; all Track/Segment mutations go through the shared repositories.
+@MainActor
+final class LibraryViewModel: ObservableObject {
+    @Published var rows: [LibraryRow] = []
+    @Published var searchText: String = ""
+    @Published var sort: LibrarySort = LibrarySort()
+    @Published var bpmFilter: BPMFilter?
+    @Published var selection: Set<UUID> = []
+    @Published private(set) var sourceFolders: [SourceFolder] = []
+    @Published private(set) var playlists: [Playlist] = []
+    @Published private(set) var pendingDeletion: PendingTrackDeletion?
+    @Published private(set) var lastImportSummary: ImportSummary?
+    @Published private(set) var errorMessage: String?
+
+    /// Task 7 attaches the Track Inspector here without restructuring Library.
+    var onOpenInspector: ((UUID, TrackInspectorFocus) -> Void)?
+
+    let repository: LibraryRepository
+    let playlistRepository: PlaylistRepository
+    let importer: Importer
+    let analysisQueue: AnalysisQueue?
+    let analysisMonitor: AnalysisMonitor?
+    let sourceFolderCoordinator: SourceFolderCoordinator?
+
+    private let analysisStore: LibraryAnalysisStore
+    private let trashHandler: (URL) throws -> Void
+    private let revealHandler: (Track) -> Void
+    private let locateURLProvider: ((Track) -> URL?)?
+    private var monitorCancellable: AnyCancellable?
+
+    init(
+        store: LibraryStore,
+        repository: LibraryRepository,
+        playlistRepository: PlaylistRepository,
+        importer: Importer,
+        analysisQueue: AnalysisQueue? = nil,
+        analysisMonitor: AnalysisMonitor? = nil,
+        sourceFolderCoordinator: SourceFolderCoordinator? = nil,
+        trashHandler: @escaping (URL) throws -> Void = {
+            try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+        },
+        revealHandler: @escaping (Track) -> Void = { TrackFileAccess.reveal($0) },
+        locateURLProvider: ((Track) -> URL?)? = nil
+    ) {
+        self.repository = repository
+        self.playlistRepository = playlistRepository
+        self.importer = importer
+        self.analysisQueue = analysisQueue
+        self.analysisMonitor = analysisMonitor
+        self.sourceFolderCoordinator = sourceFolderCoordinator
+        self.analysisStore = LibraryAnalysisStore(store: store)
+        self.trashHandler = trashHandler
+        self.revealHandler = revealHandler
+        self.locateURLProvider = locateURLProvider
+
+        if let analysisMonitor {
+            monitorCancellable = analysisMonitor.objectWillChange.sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.syncAnalysisJobs()
+                }
+            }
+        }
+        refresh()
+    }
+
+    // MARK: - Rows / filtering
+
+    var visibleRows: [LibraryRow] {
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = rows.filter { row in
+            if !needle.isEmpty {
+                let haystack = [
+                    row.track.title,
+                    row.track.artist,
+                    row.track.album ?? "",
+                    row.track.genre ?? ""
+                ].joined(separator: " ").lowercased()
+                if !haystack.contains(needle) { return false }
+            }
+            if let bpmFilter {
+                guard let analysis = row.analysis,
+                      BeatGrid.matchesFixedBand(
+                        analysis,
+                        targetBPM: bpmFilter.targetBPM,
+                        tolerance: bpmFilter.tolerance
+                      ) else { return false }
+            }
+            return true
+        }
+        return sorted(filtered)
+    }
+
+    func matchKind(for row: LibraryRow) -> BeatGrid.FixedBandMatch? {
+        guard let bpmFilter, let analysis = row.analysis else { return nil }
+        return BeatGrid.fixedBandMatch(
+            analysis,
+            targetBPM: bpmFilter.targetBPM,
+            tolerance: bpmFilter.tolerance
+        )
+    }
+
+    func refresh() {
+        do {
+            let tracks = try repository.loadTracks(includeUnavailable: true)
+                .filter { $0.status != .deleted }
+            let analyses = try analysisStore.loadLatestAnalyses()
+            let segmentCounts = try loadSegmentCounts()
+            let jobs = currentJobs()
+            var jobsByTrack: [UUID: AnalysisJob] = [:]
+            for job in jobs { jobsByTrack[job.trackID] = job }
+
+            rows = tracks.map { track in
+                LibraryRow(
+                    track: track,
+                    analysis: analyses[track.contentSHA256],
+                    analysisJob: jobsByTrack[track.id],
+                    segmentsCount: segmentCounts[track.id] ?? 0
+                )
+            }
+            sourceFolders = try repository.loadSourceFolders()
+            playlists = try playlistRepository.loadPlaylists()
+            selection.formIntersection(Set(rows.map(\.id)))
+            errorMessage = nil
+        } catch {
+            errorMessage = "Could not load Track Library: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Import
+
+    @discardableResult
+    func importFiles(urls: [URL], mode: StorageModeChoice) async -> ImportSummary {
+        let report = importer.importBatch(at: urls, mode: mode)
+        let summary = ImportSummary(
+            importedTrackIDs: report.importedTrackIDs,
+            duplicateTrackIDs: report.duplicatesByHash,
+            undecodable: report.undecodable.map { (url: $0.0, reason: $0.1) }
+        )
+        lastImportSummary = summary
+        let analyzeIDs = report.importedTrackIDs + report.revivedTrackIDs
+        if let analysisQueue, !analyzeIDs.isEmpty {
+            analysisQueue.enqueue(trackIDs: analyzeIDs, priority: .batch)
+        }
+        refresh()
+        return summary
+    }
+
+    @discardableResult
+    func importFromDrop(urls: [URL]) async -> ImportSummary {
+        await importFiles(urls: urls, mode: .copyDefault)
+    }
+
+    func dismissImportSummary() {
+        lastImportSummary = nil
+    }
+
+    // MARK: - BPM correction
+
+    func updateBPM(trackID: UUID, bpm: Double) {
+        guard bpm.isFinite, bpm > 0 else {
+            errorMessage = "BPM must be greater than 0."
+            return
+        }
+        do {
+            guard let track = try repository.loadTrack(id: trackID) else { return }
+            var analysis: AudioAnalysis
+            if let existing = try analysisStore.latestAnalysis(contentSHA256: track.contentSHA256) {
+                analysis = existing
+            } else {
+                analysis = AudioAnalysis(
+                    contentSHA256: track.contentSHA256,
+                    analyzerVersion: "manual",
+                    bpmTag: track.bpmTag,
+                    bpmDetected: nil,
+                    bpmEffective: nil,
+                    bpmState: .unmeasured,
+                    bpmLocked: false,
+                    octaveAmbiguous: false,
+                    integratedLUFS: nil,
+                    truePeakDBTP: nil,
+                    appliedGainDB: nil,
+                    peakLimited: false,
+                    loudnessShortfallLU: nil
+                )
+            }
+            if case .unmeasured = analysis.bpmState {
+                analysis.bpmState = .measured(confidence: .high)
+            }
+            BeatGrid.lockEffectiveBPM(&analysis, bpm)
+            try analysisStore.persistManualBPM(analysis)
+            refresh()
+        } catch {
+            errorMessage = "Could not update BPM: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Segments
+
+    func segments(for trackID: UUID) -> [TrackSegment] {
+        (try? repository.loadSegments(trackID: trackID)) ?? []
+    }
+
+    func segments(for row: LibraryRow) -> [TrackSegment] {
+        segments(for: row.track.id)
+    }
+
+    func renameSegment(trackID: UUID, segmentID: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        updateSegments(trackID: trackID) { segments in
+            guard let index = segments.firstIndex(where: { $0.id == segmentID }) else { return }
+            segments[index].name = trimmed
+        }
+    }
+
+    func recolorSegment(trackID: UUID, segmentID: UUID, tag: AnnotationTag) {
+        updateSegments(trackID: trackID) { segments in
+            guard let index = segments.firstIndex(where: { $0.id == segmentID }) else { return }
+            segments[index].tag = tag
+        }
+    }
+
+    func deleteSegment(trackID: UUID, segmentID: UUID) {
+        updateSegments(trackID: trackID) { segments in
+            segments.removeAll { $0.id == segmentID }
+        }
+    }
+
+    private func updateSegments(trackID: UUID, _ mutate: (inout [TrackSegment]) -> Void) {
+        do {
+            var segments = try repository.loadSegments(trackID: trackID)
+            mutate(&segments)
+            try repository.saveSegments(trackID: trackID, segments: segments)
+            refresh()
+        } catch {
+            errorMessage = "Could not update Segments: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Add to Playlist
+
+    func addToPlaylist(trackIDs: [UUID], playlistID: UUID) {
+        guard !trackIDs.isEmpty else { return }
+        do {
+            var snapshot = try playlistRepository.loadSnapshot(playlistID: playlistID)
+            var entries = snapshot.entries.sorted { lhs, rhs in
+                if lhs.position != rhs.position { return lhs.position < rhs.position }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+            let insertionIndex: Int
+            if let lastMain = entries.lastIndex(where: { $0.role == .main }) {
+                insertionIndex = lastMain + 1
+            } else if let firstWalkOut = entries.firstIndex(where: { $0.role == .walkOut }) {
+                insertionIndex = firstWalkOut
+            } else {
+                insertionIndex = entries.count
+            }
+            let newEntries = trackIDs.map { trackID in
+                PlaylistEntry(
+                    id: UUID(),
+                    playlistID: playlistID,
+                    trackID: trackID,
+                    role: .main,
+                    position: 0,
+                    titleOverride: nil,
+                    subtitle: "",
+                    brief: "",
+                    join: .crossfade1s
+                )
+            }
+            entries.insert(contentsOf: newEntries, at: insertionIndex)
+            for index in entries.indices {
+                entries[index].position = index
+            }
+            snapshot.entries = entries
+            try playlistRepository.saveSnapshot(snapshot)
+            refresh()
+        } catch {
+            errorMessage = "Could not add Tracks to Playlist: \(error.localizedDescription)"
+        }
+    }
+
+    func addSelectionToPlaylist(playlistID: UUID) {
+        let orderedIDs = visibleRows.filter { selection.contains($0.id) }.map(\.id)
+        addToPlaylist(trackIDs: orderedIDs, playlistID: playlistID)
+    }
+
+    // MARK: - Delete
+
+    func deleteSelection() {
+        let selected = rows.filter { selection.contains($0.id) }
+        guard !selected.isEmpty else { return }
+        do {
+            let selectedIDs = Set(selected.map(\.id))
+            let snapshots = try playlistRepository.loadAllSnapshots()
+            let affected = snapshots
+                .filter { snapshot in
+                    snapshot.entries.contains { selectedIDs.contains($0.trackID) }
+                }
+                .map(\.playlist)
+            pendingDeletion = PendingTrackDeletion(
+                tracks: selected.map(\.track),
+                affectedPlaylists: affected
+            )
+        } catch {
+            errorMessage = "Could not prepare deletion: \(error.localizedDescription)"
+        }
+    }
+
+    func cancelDeleteSelection() {
+        pendingDeletion = nil
+    }
+
+    func confirmDeleteSelection() {
+        guard let request = pendingDeletion else { return }
+        pendingDeletion = nil
+        var failures: [String] = []
+        for track in request.tracks {
+            do {
+                if case let .managedCopy(url) = track.storageMode,
+                   FileManager.default.fileExists(atPath: url.path) {
+                    try trashHandler(url)
+                }
+                try repository.markTrackDeleted(id: track.id)
+            } catch {
+                let title = track.title.isEmpty ? track.sourcePath.lastPathComponent : track.title
+                failures.append("\(title): \(error.localizedDescription)")
+            }
+        }
+        selection.subtract(Set(request.tracks.map(\.id)))
+        if !failures.isEmpty {
+            errorMessage = "Could not delete: " + failures.joined(separator: "; ")
+        }
+        refresh()
+    }
+
+    // MARK: - Locate / reveal
+
+    func locate(trackID: UUID) {
+        guard let track = try? repository.loadTrack(id: trackID) else { return }
+        guard let url = locateURLProvider?(track) ?? Self.openLocatePanel(for: track) else { return }
+        let mode: StorageModeChoice
+        switch track.storageMode {
+        case .managedCopy: mode = .copyDefault
+        case .reference: mode = .reference
+        }
+        relink(trackID: trackID, to: url, mode: mode)
+    }
+
+    @discardableResult
+    func relink(trackID: UUID, to url: URL, mode: StorageModeChoice) -> Bool {
+        do {
+            try repository.updateTrackAfterLocate(id: trackID, url: url, mode: mode)
+            refresh()
+            return true
+        } catch {
+            errorMessage = "Could not locate Track: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func reveal(trackID: UUID) {
+        guard let track = try? repository.loadTrack(id: trackID) else { return }
+        revealHandler(track)
+    }
+
+    // MARK: - Inspector routing (Task 7)
+
+    func openInspector(trackID: UUID, focus: TrackInspectorFocus) {
+        onOpenInspector?(trackID, focus)
+    }
+
+    // MARK: - Source folders
+
+    func addSourceFolder(url: URL, mode: StorageModeChoice) async {
+        guard let sourceFolderCoordinator else {
+            errorMessage = "Source Folders are unavailable."
+            return
+        }
+        do {
+            try await sourceFolderCoordinator.addFolder(url: url, mode: mode)
+            refresh()
+        } catch {
+            errorMessage = "Could not add Source Folder: \(error.localizedDescription)"
+        }
+    }
+
+    func removeSourceFolder(id: UUID) {
+        guard let sourceFolderCoordinator else {
+            errorMessage = "Source Folders are unavailable."
+            return
+        }
+        do {
+            try sourceFolderCoordinator.removeFolder(id: id)
+            refresh()
+        } catch {
+            errorMessage = "Could not remove Source Folder: \(error.localizedDescription)"
+        }
+    }
+
+    func scanSourceFolder(id: UUID) async {
+        guard let sourceFolderCoordinator else { return }
+        await sourceFolderCoordinator.scanNow(id: id)
+        refresh()
+    }
+
+    // MARK: - Analysis queue
+
+    var analysisSnapshot: AnalysisQueueSnapshot {
+        analysisQueue?.snapshot()
+            ?? analysisMonitor?.snapshot
+            ?? AnalysisQueueSnapshot(active: 0, queued: 0, failed: 0, completedCount: 0)
+    }
+
+    var analysisJobs: [AnalysisJob] {
+        currentJobs()
+    }
+
+    func retryAnalysis(trackID: UUID) {
+        if let analysisMonitor {
+            analysisMonitor.retry(trackID: trackID)
+        } else {
+            analysisQueue?.retry(trackID: trackID)
+        }
+        syncAnalysisJobs()
+    }
+
+    func trackTitle(for trackID: UUID) -> String {
+        if let title = rows.first(where: { $0.id == trackID })?.track.title, !title.isEmpty {
+            return title
+        }
+        if let title = try? repository.loadTrack(id: trackID)?.title, !title.isEmpty {
+            return title
+        }
+        return String(trackID.uuidString.prefix(8))
+    }
+
+    private func currentJobs() -> [AnalysisJob] {
+        analysisQueue?.jobs() ?? analysisMonitor?.jobs ?? []
+    }
+
+    private func syncAnalysisJobs() {
+        let jobs = currentJobs()
+        var jobsByTrack: [UUID: AnalysisJob] = [:]
+        for job in jobs { jobsByTrack[job.trackID] = job }
+        for index in rows.indices {
+            let newJob = jobsByTrack[rows[index].id]
+            if rows[index].analysisJob != newJob {
+                rows[index].analysisJob = newJob
+            }
+        }
+    }
+
+    // MARK: - Sorting / loading helpers
+
+    private func sorted(_ input: [LibraryRow]) -> [LibraryRow] {
+        input.sorted { lhs, rhs in
+            let result: Int
+            switch sort.field {
+            case .title:
+                result = directional(compareStrings(lhs.track.title, rhs.track.title))
+            case .artist:
+                result = directional(compareStrings(lhs.track.artist, rhs.track.artist))
+            case .duration:
+                result = directional(compareNumbers(lhs.durationSeconds, rhs.durationSeconds))
+            case .bpm:
+                switch (lhs.effectiveBPM, rhs.effectiveBPM) {
+                case let (left?, right?):
+                    result = directional(compareNumbers(left, right))
+                case (nil, nil):
+                    result = 0
+                case (nil, _):
+                    result = 1
+                case (_, nil):
+                    result = -1
+                }
+            case .genre:
+                result = directional(compareStrings(lhs.track.genre ?? "", rhs.track.genre ?? ""))
+            case .analysis:
+                result = directional(compareNumbers(
+                    Double(analysisRank(lhs)),
+                    Double(analysisRank(rhs))
+                ))
+            }
+            if result != 0 { return result < 0 }
+            if lhs.track.importedAt != rhs.track.importedAt {
+                return lhs.track.importedAt < rhs.track.importedAt
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+    }
+
+    private func directional(_ result: Int) -> Int {
+        sort.ascending ? result : -result
+    }
+
+    private func compareStrings(_ lhs: String, _ rhs: String) -> Int {
+        switch lhs.localizedCaseInsensitiveCompare(rhs) {
+        case .orderedAscending: return -1
+        case .orderedDescending: return 1
+        case .orderedSame: return 0
+        }
+    }
+
+    private func compareNumbers(_ lhs: Double, _ rhs: Double) -> Int {
+        if lhs < rhs { return -1 }
+        if lhs > rhs { return 1 }
+        return 0
+    }
+
+    private func analysisRank(_ row: LibraryRow) -> Int {
+        if let job = row.analysisJob {
+            switch job.state {
+            case .running: return 0
+            case .queued: return 1
+            case .failed: return 5
+            case .completed: break
+            }
+        }
+        guard let analysis = row.analysis else { return 6 }
+        switch analysis.bpmState {
+        case .measured: return 2
+        case .noBPM: return 3
+        case .unmeasured: return 4
+        }
+    }
+
+    private func loadSegmentCounts() throws -> [UUID: Int] {
+        try analysisStore.store.dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT track_id, COUNT(*) AS count FROM track_segment GROUP BY track_id"
+            )
+            var counts: [UUID: Int] = [:]
+            for row in rows {
+                guard let id = UUID(uuidString: row["track_id"]) else { continue }
+                let value: Int = row["count"]
+                counts[id] = value
+            }
+            return counts
+        }
+    }
+
+    private static func openLocatePanel(for track: Track) -> URL? {
+        let panel = NSOpenPanel()
+        let name = track.title.isEmpty ? track.sourcePath.lastPathComponent : track.title
+        panel.title = "Locate \(name)"
+        panel.prompt = "Locate"
+        panel.allowedContentTypes = [.audio]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+}
+

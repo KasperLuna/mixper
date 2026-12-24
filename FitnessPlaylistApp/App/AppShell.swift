@@ -13,6 +13,7 @@ final class AppShell: ObservableObject {
     @Published private(set) var lastImportSummary: ImportSummary?
 
     let updateFlow: UpdateFlowController
+    private(set) var library: LibraryViewModel?
     var isLiveActive: Bool { false }
 
     private let updater: AppUpdater
@@ -20,6 +21,9 @@ final class AppShell: ObservableObject {
     private var updateFlowCancellable: AnyCancellable?
     private var store: LibraryStore?
     private var importer: Importer?
+    private var analysisQueue: AnalysisQueue?
+    private var analysisMonitor: AnalysisMonitor?
+    private var sourceFolderCoordinator: SourceFolderCoordinator?
 
     init() {
         let updater = AppUpdater()
@@ -130,19 +134,15 @@ final class AppShell: ObservableObject {
 
     @discardableResult
     func importFiles(_ urls: [URL], mode: StorageModeChoice) async -> ImportSummary {
-        guard let importer else { return ImportSummary() }
-        let report = importer.importBatch(at: urls, mode: mode)
-        let summary = ImportSummary(
-            importedTrackIDs: report.importedTrackIDs,
-            duplicateTrackIDs: report.duplicatesByHash,
-            undecodable: report.undecodable
-        )
+        guard let library else { return ImportSummary() }
+        let summary = await library.importFiles(urls: urls, mode: mode)
         lastImportSummary = summary
         return summary
     }
 
     func dismissImportSummary() {
         lastImportSummary = nil
+        library?.dismissImportSummary()
     }
 
     // MARK: - Composition
@@ -158,8 +158,77 @@ final class AppShell: ObservableObject {
             store: store,
             recentErrorKinds: { errorKinds.snapshot() }
         )
-        self.importer = Importer(store: store, libraryRoot: root)
+        let repository = LibraryRepository(store: store, libraryRoot: root)
+        let playlistRepository = PlaylistRepository(store: store)
+        let importer = Importer(store: store, libraryRoot: root)
+        self.importer = importer
+
+        let queue = AnalysisQueue(
+            store: store,
+            libraryRoot: root,
+            bpmDetectorFactory: { BeatThisBPMDetector() },
+            loudnessMeasurerFactory: { LoudnessAnalyzer() }
+        )
+        let monitor = AnalysisMonitor(queue: queue)
+        let coordinator = SourceFolderCoordinator(
+            store: store,
+            libraryRoot: root,
+            importer: importer,
+            analysisQueue: queue,
+            isLiveActive: { false }
+        )
+        let library = LibraryViewModel(
+            store: store,
+            repository: repository,
+            playlistRepository: playlistRepository,
+            importer: importer,
+            analysisQueue: queue,
+            analysisMonitor: monitor,
+            sourceFolderCoordinator: coordinator
+        )
+        self.analysisQueue = queue
+        self.analysisMonitor = monitor
+        self.sourceFolderCoordinator = coordinator
+        self.library = library
+        self.library?.onOpenInspector = { [weak self] trackID, focus in
+            self?.openTrackInspector(trackID: trackID, focus: focus)
+        }
+
+        // Set ONCE. Queue callbacks are delivered off-main; every callback hops
+        // to the main actor before touching a view model.
+        queue.onProgress = { [weak self] _, _ in
+            Task { @MainActor in
+                self?.library?.refresh()
+            }
+        }
+        queue.onError = { [weak self] _, error in
+            errorKinds.record(error)
+            Task { @MainActor in
+                self?.library?.refresh()
+            }
+        }
+        coordinator.onImportSummary = { [weak self] summary in
+            Task { @MainActor in
+                self?.lastImportSummary = summary
+                self?.library?.refresh()
+            }
+        }
+
+        queue.enqueueStale()
+        coordinator.start()
+
+        let libraryForReconcile = library
+        Task.detached(priority: .utility) {
+            _ = try? importer.reconcile()
+            await MainActor.run {
+                libraryForReconcile.refresh()
+            }
+        }
     }
+
+    /// Task 7 attaches Track Inspector presentation here; the Library already
+    /// routes both context actions through the same focus-typed callback.
+    func openTrackInspector(trackID: UUID, focus: TrackInspectorFocus) {}
 
     private static func libraryRoot() -> URL {
         let base = FileManager.default.urls(
@@ -175,22 +244,25 @@ struct AppShellView: View {
     @ObservedObject var shell: AppShell
 
     var body: some View {
-        VStack(spacing: 12) {
+        Group {
             if let errorMessage = shell.errorMessage {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.orange)
-                Text(errorMessage)
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(40)
+            } else if let library = shell.library {
+                StartPageView(library: library)
             } else {
-                Text("Fitness Playlist")
-                    .font(.largeTitle.weight(.semibold))
-                Text("Track Library and Playlists")
+                Text("Loading Track Library…")
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .padding(40)
         .frame(minWidth: 1040, minHeight: 680)
     }
 }

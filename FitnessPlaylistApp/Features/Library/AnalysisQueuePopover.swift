@@ -1,0 +1,121 @@
+import SwiftUI
+
+/// Analysis Queue popover: active, queued, failed, and completed counts plus
+/// the job list with current stage, queue position, and Retry for failures.
+/// Stages and indeterminate progress are shown, never fake percentages.
+struct AnalysisQueuePopover: View {
+    @ObservedObject var monitor: AnalysisMonitor
+    let titleForTrack: (UUID) -> String
+    let onRetry: (UUID) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Analysis Queue")
+                .font(.headline)
+
+            HStack(spacing: 14) {
+                countBadge("Active", monitor.snapshot.active, color: .blue)
+                countBadge("Queued", monitor.snapshot.queued, color: .secondary)
+                countBadge("Failed", monitor.snapshot.failed, color: .red)
+                countBadge("Completed", monitor.snapshot.completedCount, color: .green)
+            }
+
+            Divider()
+
+            if monitor.jobs.isEmpty {
+                Text("No analysis jobs yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(monitor.jobs) { job in
+                            jobRow(job)
+                            if job.id != monitor.jobs.last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 320)
+            }
+        }
+        .padding(14)
+        .frame(width: 420)
+    }
+
+    private func countBadge(_ label: String, _ count: Int, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("\(count)")
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .foregroundStyle(count > 0 ? color : .secondary)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label): \(count)")
+    }
+
+    @ViewBuilder
+    private func jobRow(_ job: AnalysisJob) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            statusIcon(job.state)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(titleForTrack(job.trackID))
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(detailText(job))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 6)
+            if case .failed = job.state {
+                Button("Retry") {
+                    onRetry(job.trackID)
+                }
+                .controlSize(.small)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(titleForTrack(job.trackID)), \(detailText(job))")
+    }
+
+    @ViewBuilder
+    private func statusIcon(_ state: AnalysisJobState) -> some View {
+        switch state {
+        case .running:
+            ProgressView()
+                .controlSize(.small)
+        case .queued:
+            Image(systemName: "clock")
+                .foregroundStyle(.secondary)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+        case .completed:
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        }
+    }
+
+    private func detailText(_ job: AnalysisJob) -> String {
+        switch job.state {
+        case .running:
+            return "Stage: \(job.stage.displayName)"
+        case .queued:
+            if let position = job.queuePosition {
+                return "Position \(position) · \(job.stage.displayName)"
+            }
+            return "Queued · \(job.stage.displayName)"
+        case let .failed(reason):
+            return "Failed: \(reason)"
+        case .completed:
+            return "Completed"
+        }
+    }
+}
