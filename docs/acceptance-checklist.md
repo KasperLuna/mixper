@@ -44,21 +44,28 @@ Notes:
 Not an acceptance session; instructor Sessions A/B remain unexecuted and unclaimed.
 Both suites passed on 2026-12-25: `swift test` and `xcodebuild test -scheme
 FitnessPlaylistApp -destination 'platform=macOS'` each ran 191 tests with 0
-failures (only pre-existing test-file `try` and QoS warnings).
+failures (only pre-existing `#UnnecessaryEffectMarker` warnings in
+`AcceptanceTests`/`UpdaterTests` plus QoS runtime warnings).
 
 Agent-assisted Accessibility smoke against the built app (temporary library,
 restored afterward): verified Show in Finder for managed copy and reference,
-disabled "File missing" row action, cue drag ≥2 s / tag commit / Escape and
-click-away cancel / Add cue at playhead / numeric edit splitting an overlap /
-Undo, Trim selection prompt (Cancel/Discard) and invalid-cut rejection, Block
-create/add-child/select-child, Live entry list with active-cue NOW and current
-expansion, wired output badge, and hold-to-edit (<1.2 s stays Live, ≥1.2 s
-returns to Build).
+disabled "File missing" library-row action, cue drag ≥2 s, Note-only tag
+commit, Escape and click-away cancel, Add cue at playhead, numeric edit
+splitting an overlap, note commit when focus moves to another field (not on
+clicking non-focusable background), Undo (restored the cue state but required
+multiple clicks because focus-loss commits added extra rounded `update_song_section`
+events), Trim selection prompt (Cancel/Discard) and invalid-cut rejection,
+Block create/add-child/select-child, Live entry list with active-cue NOW and
+current expansion, wired output badge. Hold-to-edit was manually sampled only
+(0.5 s stayed Live, 1.5 s returned to Build); the 1.2 s threshold itself is
+unit-tested, not boundary-sampled.
 
-Not verified visually/audibly: class-distance legibility and theme rendering
+Not verified: class-distance legibility/theme rendering and other visual items
 (no screen capture available), complete/held banners, 8 s auto-follow pause,
-wireless warning, and audible cue independence. Build pane minimum is
-1040×680, not 960×680: pane minima total 300+320+420.
+next cue/song text progression against audio, wireless warning, audible cue
+independence, other cue tags, sequence-row disabled "File missing", and Block
+resize retaining timing. Build pane minimum is 1040×680, not 960×680: pane
+minima total 300+320+420.
 
 Observed failure: "Save cut (forks)" on a track with `cut_id` NULL (the default
 for newly added playlist tracks) fails with `SQLite error 19: FOREIGN KEY
