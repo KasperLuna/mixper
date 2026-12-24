@@ -48,6 +48,12 @@ final class SongEditorViewModel: ObservableObject {
 
     var hasUnsavedCutChanges: Bool { cutEditor?.hasUnsavedChanges ?? false }
 
+    /// Selection may change freely unless a cut draft is dirty; re-selecting
+    /// the current song is always allowed (and keeps the dirty draft).
+    func canChangeSelection(to itemID: UUID?) -> Bool {
+        !hasUnsavedCutChanges || itemID == selectedEntry?.item.id
+    }
+
     private var trackDuration: Double {
         guard let track = selectedEntry?.track, track.sampleRate > 0 else { return 0 }
         return Double(track.durationFrames) / track.sampleRate

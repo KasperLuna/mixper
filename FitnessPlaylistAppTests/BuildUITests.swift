@@ -494,6 +494,56 @@ final class BuildUITests: XCTestCase {
         XCTAssertFalse(try repository.undo(playlistID: playlist.id), "nothing left to undo")
     }
 
+    // MARK: - 8. Selection guard matches dirty cut
+
+    func testSelectionGuardMatchesDirtyCut() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+
+        let track = makeTrack(durationSeconds: 60)
+        let otherTrack = makeTrack(durationSeconds: 40)
+        try repository.insertTrack(track)
+        try repository.insertTrack(otherTrack)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+        let original = makeCut(inFrame: 0, outFrame: 60_000)
+        try repository.insertCut(original, trackID: track.id)
+        try repository.addTrack(
+            playlistID: playlist.id,
+            trackID: track.id,
+            cutID: original.id,
+            transitionOutSeconds: nil,
+            at: nil
+        )
+        try repository.addTrack(
+            playlistID: playlist.id,
+            trackID: otherTrack.id,
+            cutID: nil,
+            transitionOutSeconds: nil,
+            at: nil
+        )
+
+        let entries = try repository.loadEntries(playlistID: playlist.id)
+        let selectedID = try XCTUnwrap(entries.first?.item.id)
+        let otherID = try XCTUnwrap(entries.dropFirst().first?.item.id)
+
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: selectedID)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+
+        XCTAssertFalse(viewModel.hasUnsavedCutChanges)
+        XCTAssertTrue(viewModel.canChangeSelection(to: otherID))
+
+        let cutEditor = try XCTUnwrap(viewModel.cutEditor)
+        cutEditor.inFrame = 1_000
+        XCTAssertTrue(viewModel.hasUnsavedCutChanges)
+        XCTAssertFalse(viewModel.canChangeSelection(to: otherID))
+        XCTAssertTrue(viewModel.canChangeSelection(to: selectedID))
+    }
+
     // MARK: - 7. Failed analysis is rendered state, cleared by success
 
     func testAnalysisErrorKindRecordedAndClearedBySuccess() {

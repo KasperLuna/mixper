@@ -28,6 +28,7 @@ final class AppShell: ObservableObject {
 
     private(set) var library: LibraryViewModel?
     private(set) var builder: PlaylistBuilderViewModel?
+    private(set) var songEditor: SongEditorViewModel?
 
     private let updater: AppUpdater
     let updateFlow: UpdateFlowController
@@ -209,6 +210,7 @@ final class AppShell: ObservableObject {
         let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
         self.library = library
         self.builder = builder
+        self.songEditor = SongEditorViewModel(builder: builder)
 
         let queue = AnalysisQueue(
             store: store,
@@ -427,12 +429,15 @@ struct AppShellView: View {
                         .multilineTextAlignment(.center)
                 }
                 .padding(40)
-            } else if let library = shell.library, let builder = shell.builder {
+            } else if let library = shell.library,
+                      let builder = shell.builder,
+                      let songEditor = shell.songEditor {
                 switch shell.screen {
                 case .build:
                     BuildShellView(
                         library: library,
                         builder: builder,
+                        songEditor: songEditor,
                         updatesFrozen: shell.updatesFrozen,
                         importFailures: shell.lastImportSummary?.failureLines ?? [],
                         launchErrorMessage: shell.launchErrorMessage,
@@ -447,6 +452,7 @@ struct AppShellView: View {
                         BuildShellView(
                             library: library,
                             builder: builder,
+                            songEditor: songEditor,
                             updatesFrozen: shell.updatesFrozen,
                             importFailures: shell.lastImportSummary?.failureLines ?? [],
                             launchErrorMessage: shell.launchErrorMessage,
@@ -460,13 +466,14 @@ struct AppShellView: View {
                 ProgressView("Opening library…")
             }
         }
-        .frame(minWidth: 960, minHeight: 680)
+        .frame(minWidth: 1040, minHeight: 680)
     }
 }
 
 private struct BuildShellView: View {
     @ObservedObject var library: LibraryViewModel
     @ObservedObject var builder: PlaylistBuilderViewModel
+    @ObservedObject var songEditor: SongEditorViewModel
     var updatesFrozen: Bool
     var importFailures: [String] = []
     var launchErrorMessage: String?
@@ -479,13 +486,23 @@ private struct BuildShellView: View {
             LibraryView(viewModel: library, onAdd: { track in
                 _ = try? builder.addTrack(track)
             })
-            .frame(minWidth: 380)
+            .frame(minWidth: 300)
             PlaylistBuilderView(
                 viewModel: builder,
                 availableTracks: library.allRows.map(\.track),
+                selectedItemID: builder.selectedTrackItemID,
+                onSelectTrack: { requestSelection($0) },
                 onGoLive: onGoLive
             )
-            .frame(minWidth: 480)
+            .frame(minWidth: 320)
+            SongEditorView(viewModel: songEditor, builder: builder)
+                .frame(minWidth: 420)
+        }
+        .onChange(of: builder.revision) { _, _ in
+            songEditor.reloadFromBuilder()
+        }
+        .onChange(of: builder.selectedTrackItemID) { _, _ in
+            songEditor.reloadFromBuilder()
         }
         .overlay(alignment: .top) {
             VStack(spacing: 6) {
@@ -510,6 +527,29 @@ private struct BuildShellView: View {
                     .accessibilityLabel("Updates frozen")
             }
         }
+    }
+
+    /// All song selection changes funnel here so a dirty cut draft always asks
+    /// before being discarded. Selecting the current song keeps its draft.
+    private func requestSelection(_ entry: PlaylistEntry?) {
+        let newID = entry?.item.id
+        guard songEditor.canChangeSelection(to: newID) else {
+            promptDiscardSelection(newID)
+            return
+        }
+        builder.selectedTrackItemID = newID
+        songEditor.reloadFromBuilder()
+    }
+
+    private func promptDiscardSelection(_ newID: UUID?) {
+        let alert = NSAlert()
+        alert.messageText = "Discard unsaved trim/fade edits?"
+        alert.informativeText = "Switching songs will discard the trim, fade and crossfade changes you have not saved."
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        builder.selectedTrackItemID = newID
+        songEditor.reloadFromBuilder()
     }
 
     private func notice(_ title: String, _ message: String, _ dismiss: @escaping () -> Void) -> some View {

@@ -1,72 +1,20 @@
 import SwiftUI
-import AppKit
 
-/// Cut editor. The waveform is AppKit (`NSView` + `NSBezierPath`) because a
-/// few thousand peak buckets redraw cheaply there and SwiftUI `Canvas` cannot
-/// draw the overview + playhead as efficiently under drag. Trim/fade/crossfade
-/// controls and beat-snap confirmation are SwiftUI; all state lives in
-/// `CutEditorViewModel`.
-struct CutEditorView: View {
+/// Trim/fade/crossfade controls and beat-snap confirmation for the cut editor.
+/// No header or waveform: `SongEditorView` supplies both. All state lives in
+/// `CutEditorViewModel`; saving goes through `onSave` so the parent can refresh
+/// the builder after the fork.
+struct CutEditorForm: View {
     @ObservedObject var viewModel: CutEditorViewModel
+    var onSave: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    waveformSection
-                    trimSection
-                    fadeSection
-                    suggestionSection
-                    saveSection
-                }
-                .padding(16)
-            }
+        VStack(alignment: .leading, spacing: 18) {
+            trimSection
+            fadeSection
+            suggestionSection
+            saveSection
         }
-        .onAppear {
-            viewModel.loadWaveform()
-            viewModel.loadBeats()
-        }
-    }
-
-    private var header: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(viewModel.track.title).font(.headline)
-                Text(viewModel.track.artist).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Text(spanString)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.bar)
-    }
-
-    @ViewBuilder private var waveformSection: some View {
-        Group {
-            switch viewModel.waveform {
-            case let .available(peaks):
-                WaveformOverview(peaks: peaks)
-                    .frame(height: 120)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor)))
-            case let .unavailable(reason):
-                placeholder(reason)
-            case .loading:
-                placeholder("Loading waveform…")
-            }
-        }
-    }
-
-    private func placeholder(_ text: String) -> some View {
-        RoundedRectangle(cornerRadius: 8)
-            .fill(Color.secondary.opacity(0.08))
-            .frame(height: 120)
-            .overlay(Text(text).font(.caption).foregroundStyle(.secondary))
     }
 
     private var trimSection: some View {
@@ -134,14 +82,13 @@ struct CutEditorView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Button {
-                _ = try? viewModel.save()
-            } label: {
+            Button(action: onSave) {
                 Label("Save cut (forks)", systemImage: "checkmark.circle")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .accessibilityLabel("Save cut (forks shared cut)")
         }
     }
 
@@ -165,6 +112,7 @@ struct CutEditorView: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 100)
                 .multilineTextAlignment(.trailing)
+                .accessibilityLabel(title)
         }
     }
 
@@ -176,64 +124,7 @@ struct CutEditorView: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 100)
                 .multilineTextAlignment(.trailing)
-        }
-    }
-
-    private var spanString: String {
-        let seconds = viewModel.frameToSeconds(max(viewModel.outFrame - viewModel.inFrame, 0))
-        return String(format: "%.2f s", seconds)
-    }
-}
-
-// MARK: - AppKit waveform
-
-private struct WaveformOverview: NSViewRepresentable {
-    let peaks: WaveformPeaks
-
-    func makeNSView(context: Context) -> WaveformView {
-        let view = WaveformView()
-        view.peaks = peaks
-        return view
-    }
-
-    func updateNSView(_ nsView: WaveformView, context: Context) {
-        nsView.peaks = peaks
-        nsView.needsDisplay = true
-    }
-}
-
-private final class WaveformView: NSView {
-    var peaks: WaveformPeaks?
-
-    override var isFlipped: Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        (NSColor.controlBackgroundColor).setFill()
-        NSBezierPath(rect: dirtyRect).fill()
-
-        let mid = bounds.midY
-        NSColor.separatorColor.setStroke()
-        let center = NSBezierPath()
-        center.move(to: NSPoint(x: 0, y: mid))
-        center.line(to: NSPoint(x: bounds.width, y: mid))
-        center.lineWidth = 1
-        center.stroke()
-
-        let buckets = peaks?.bucketValues() ?? []
-        guard !buckets.isEmpty else { return }
-        let width = bounds.width / CGFloat(buckets.count)
-        NSColor.systemTeal.setFill()
-        for (index, bucket) in buckets.enumerated() {
-            let x = CGFloat(index) * width
-            let top = mid + CGFloat(bucket.maximum) * mid
-            let bottom = mid + CGFloat(bucket.minimum) * mid
-            let rect = NSRect(
-                x: x,
-                y: min(top, bottom),
-                width: max(width - 0.5, 0.5),
-                height: max(abs(top - bottom), 0.5)
-            )
-            NSBezierPath(rect: rect).fill()
+                .accessibilityLabel(title)
         }
     }
 }

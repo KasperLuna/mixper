@@ -1,43 +1,36 @@
 import SwiftUI
 import AppKit
 
-/// Playlist builder. SwiftUI `List` handles virtualization and row reordering
-/// (`.onMove`); AppKit is used only for the system `NSColor` background tokens.
-/// Segment resize, target-duration overrun, notes and the Go Live preflight are
-/// all driven by `PlaylistBuilderViewModel` so the view stays thin.
+/// Playlist builder sequence pane. SwiftUI `List` handles virtualization and
+/// row reordering (`.onMove`); AppKit is used only for the system `NSColor`
+/// background tokens and Show in Finder. Blocks, target-duration overrun,
+/// class notes and the Go Live preflight are all driven by
+/// `PlaylistBuilderViewModel` so the view stays thin.
 struct PlaylistBuilderView: View {
     @ObservedObject var viewModel: PlaylistBuilderViewModel
-    /// Library catalog the parent supplies so a segment can be populated with a
+    /// Library catalog the parent supplies so a Block can be populated with a
     /// track (`PlaylistBuilderView` does not own the library). Empty disables
-    /// the per-segment "Add track" menu.
+    /// the per-Block "Add track" menu.
     var availableTracks: [Track] = []
+    var selectedItemID: UUID? = nil
+    var onSelectTrack: (PlaylistEntry?) -> Void = { _ in }
     var onGoLive: ([ResolvedItem]) -> Void = { _ in }
 
-    @State private var showingSegmentSheet = false
-    @State private var segmentName = "Block"
-    @State private var segmentDuration = "60"
-    @State private var cutEditor: CutEditorViewModel?
+    @State private var showingBlockSheet = false
+    @State private var blockName = "Block"
+    @State private var blockDuration = "60"
     @State private var reviewQueue: ReviewQueueViewModel?
+    @State private var notesExpanded = false
 
     var body: some View {
-        HSplitView {
+        VStack(spacing: 0) {
+            header
+            Divider()
             itemList
-                .frame(minWidth: 340)
-            inspector
-                .frame(minWidth: 300, idealWidth: 340, maxWidth: 460)
+            Divider()
+            notesSection
         }
-        .sheet(isPresented: $showingSegmentSheet) { segmentSheet }
-        .sheet(
-            isPresented: Binding(
-                get: { cutEditor != nil },
-                set: { if !$0 { cutEditor = nil } }
-            ),
-            onDismiss: { try? viewModel.refresh() }
-        ) {
-            if let cutEditor {
-                CutEditorView(viewModel: cutEditor)
-            }
-        }
+        .sheet(isPresented: $showingBlockSheet) { blockSheet }
         .sheet(isPresented: Binding(
             get: { reviewQueue != nil },
             set: { if !$0 { reviewQueue = nil } }
@@ -48,76 +41,80 @@ struct PlaylistBuilderView: View {
         }
     }
 
-    // MARK: - Item list
-
-    private var itemList: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            List {
-                ForEach(viewModel.topLevelEntries, id: \.item.id) { entry in
-                    BuilderRow(entry: entry, viewModel: viewModel, availableTracks: availableTracks)
-                        .contextMenu {
-                            if case .track = entry.item.kind {
-                                Button("Edit Cut…") {
-                                    cutEditor = viewModel.makeCutEditorViewModel(for: entry)
-                                }
-                            }
-                        }
-                }
-                .onMove(perform: move)
-                .onDelete(perform: delete)
-            }
-            .listStyle(.inset)
-            .toolbar {
-                ToolbarItemGroup {
-                    Button {
-                        segmentDuration = "60"
-                        segmentName = "Block"
-                        showingSegmentSheet = true
-                    } label: {
-                        Label("Add segment", systemImage: "square.stack.3d.up")
-                    }
-                    Button {
-                        _ = try? viewModel.undo()
-                    } label: {
-                        Label("Undo", systemImage: "arrow.uturn.backward")
-                    }
-                    .keyboardShortcut("z", modifiers: .command)
-                    Button {
-                        reviewQueue = viewModel.makeReviewQueueViewModel()
-                    } label: {
-                        Label("Review queue", systemImage: "checklist")
-                    }
-                }
-            }
-        }
-    }
+    // MARK: - Header
 
     private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(viewModel.playlist.name)
-                    .font(.headline)
-                Text(timeString(viewModel.computedDurationSeconds) + " programmed")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        let preflight = viewModel.preflight()
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(viewModel.playlist.name)
+                        .font(.headline)
+                    HStack(spacing: 6) {
+                        Text(timeString(viewModel.computedDurationSeconds) + " programmed")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if viewModel.hasOverrun {
+                            Label(
+                                "Over target by " + timeString(viewModel.computedDurationSeconds - (viewModel.targetDurationSeconds ?? 0)),
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                Spacer()
+                HStack(spacing: 4) {
+                    Text("Target")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "mm:ss",
+                        value: Binding(
+                            get: { viewModel.targetDurationSeconds ?? 0 },
+                            set: { viewModel.targetDurationSeconds = $0 > 0 ? $0 : nil }
+                        ),
+                        format: .number
+                    )
+                    .frame(width: 64)
+                    .accessibilityLabel("Target duration in seconds")
+                    Text("s").font(.caption).foregroundStyle(.secondary)
+                }
             }
-            Spacer()
-            HStack(spacing: 4) {
-                Text("Target")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField(
-                    "mm:ss",
-                    value: Binding(
-                        get: { viewModel.targetDurationSeconds ?? 0 },
-                        set: { viewModel.targetDurationSeconds = $0 > 0 ? $0 : nil }
-                    ),
-                    format: .number
-                )
-                .frame(width: 64)
-                Text("s").font(.caption).foregroundStyle(.secondary)
+            preflightRow(preflight)
+            HStack(spacing: 8) {
+                Button {
+                    blockName = "Block"
+                    blockDuration = "60"
+                    showingBlockSheet = true
+                } label: {
+                    Label("Add Block", systemImage: "square.stack.3d.up")
+                }
+                .accessibilityLabel("Add Block")
+                Button {
+                    _ = try? viewModel.undo()
+                } label: {
+                    Label("Undo", systemImage: "arrow.uturn.backward")
+                }
+                .keyboardShortcut("z", modifiers: .command)
+                .accessibilityLabel("Undo last playlist change")
+                Button {
+                    reviewQueue = viewModel.makeReviewQueueViewModel()
+                } label: {
+                    Label("Review queue", systemImage: "checklist")
+                }
+                .accessibilityLabel("Open review queue")
+                Spacer()
+                Button {
+                    if let program = viewModel.makeLiveProgram() { onGoLive(program) }
+                } label: {
+                    Label("Go Live", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(!preflight.canGoLive)
+                .accessibilityLabel("Go Live")
             }
         }
         .padding(.horizontal, 14)
@@ -125,39 +122,8 @@ struct PlaylistBuilderView: View {
         .background(.bar)
     }
 
-    // MARK: - Inspector
-
-    private var inspector: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                overrunBanner
-                preflightSection
-                notesSection
-            }
-            .padding(14)
-        }
-        .background(Color(nsColor: .underPageBackgroundColor))
-    }
-
-    @ViewBuilder private var overrunBanner: some View {
-        if viewModel.hasOverrun {
-            Label(
-                "Over target by " + timeString(viewModel.computedDurationSeconds - (viewModel.targetDurationSeconds ?? 0)),
-                systemImage: "exclamationmark.triangle.fill"
-            )
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.orange)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-        }
-    }
-
-    private var preflightSection: some View {
-        let preflight = viewModel.preflight()
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Go Live check")
-                .font(.subheadline.weight(.semibold))
+    private func preflightRow(_ preflight: PlaylistBuilderViewModel.GoLivePreflight) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             if preflight.canGoLive {
                 Label("Ready to run", systemImage: "checkmark.circle.fill")
                     .font(.caption)
@@ -170,53 +136,78 @@ struct PlaylistBuilderView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Button {
-                if let program = viewModel.makeLiveProgram() { onGoLive(program) }
-            } label: {
-                Label("Go Live", systemImage: "play.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(!preflight.canGoLive)
         }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(preflight.canGoLive ? "Go Live check: ready to run" : "Go Live blocked: \(preflight.names.joined(separator: ", "))")
     }
 
-    private var notesSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Class notes")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Button("Save") { try? viewModel.updateNotes(viewModel.notes) }
-                    .font(.caption)
+    // MARK: - Sequence list
+
+    private var itemList: some View {
+        List {
+            ForEach(viewModel.topLevelEntries, id: \.item.id) { entry in
+                BuilderRow(
+                    entry: entry,
+                    viewModel: viewModel,
+                    availableTracks: availableTracks,
+                    selectedItemID: selectedItemID,
+                    onSelectTrack: onSelectTrack
+                )
             }
-            TextEditor(text: $viewModel.notes)
-                .font(.system(size: 12))
-                .frame(minHeight: 140)
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor)))
+            .onMove(perform: move)
+            .onDelete(perform: delete)
         }
+        .listStyle(.inset)
+    }
+
+    // MARK: - Class notes
+
+    private var notesSection: some View {
+        DisclosureGroup(isExpanded: $notesExpanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                TextEditor(text: $viewModel.notes)
+                    .font(.system(size: 12))
+                    .frame(minHeight: 100)
+                    .padding(6)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor)))
+                    .accessibilityLabel("Class notes")
+                HStack {
+                    Spacer()
+                    Button("Save") {
+                        try? viewModel.updateNotes(viewModel.notes)
+                    }
+                    .accessibilityLabel("Save class notes")
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            Label("Class notes", systemImage: "note.text")
+                .font(.subheadline.weight(.semibold))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
     }
 
     // MARK: - Sheet
 
-    private var segmentSheet: some View {
+    private var blockSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("New segment").font(.headline)
-            TextField("Name", text: $segmentName)
-            TextField("Duration (seconds)", text: $segmentDuration)
+            Text("New Block").font(.headline)
+            TextField("Name", text: $blockName)
+                .accessibilityLabel("Block name")
+            TextField("Duration (seconds)", text: $blockDuration)
+                .accessibilityLabel("Block duration in seconds")
             HStack {
                 Spacer()
-                Button("Cancel") { showingSegmentSheet = false }
+                Button("Cancel") { showingBlockSheet = false }
                 Button("Add") {
-                    if let duration = Double(segmentDuration), duration > 0 {
-                        try? viewModel.addSegment(name: segmentName, durationSeconds: duration)
+                    if let duration = Double(blockDuration), duration > 0 {
+                        try? viewModel.addSegment(name: blockName, durationSeconds: duration)
                     }
-                    showingSegmentSheet = false
+                    showingBlockSheet = false
                 }
                 .keyboardShortcut(.defaultAction)
             }
@@ -260,6 +251,8 @@ private struct BuilderRow: View {
     let entry: PlaylistEntry
     @ObservedObject var viewModel: PlaylistBuilderViewModel
     let availableTracks: [Track]
+    let selectedItemID: UUID?
+    let onSelectTrack: (PlaylistEntry?) -> Void
 
     var body: some View {
         switch entry.item.kind {
@@ -270,8 +263,11 @@ private struct BuilderRow: View {
         }
     }
 
+    // MARK: - Track row
+
     private var trackRow: some View {
-        HStack(spacing: 10) {
+        let isSelected = selectedItemID == entry.item.id
+        return HStack(spacing: 10) {
             Image(systemName: "music.note")
                 .foregroundStyle(.secondary)
                 .frame(width: 16)
@@ -284,8 +280,22 @@ private struct BuilderRow: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { onSelectTrack(entry) }
+        .contextMenu { trackContextMenu(for: entry) }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(detail), \(timeString(itemDuration))")
+        .accessibilityAction { onSelectTrack(entry) }
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
+
+    // MARK: - Block row
 
     private func segmentRow(name: String, duration: Double) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -305,6 +315,7 @@ private struct BuilderRow: View {
                 )
                 .frame(width: 56)
                 .font(.system(size: 11, design: .monospaced))
+                .accessibilityLabel("Block duration in seconds")
                 Text("s").font(.caption).foregroundStyle(.secondary)
                 if !availableTracks.isEmpty {
                     Menu {
@@ -318,24 +329,16 @@ private struct BuilderRow: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("Add a library track inside this segment")
+                    .help("Add a library track inside this Block")
+                    .accessibilityLabel("Add a library track inside \(name)")
                 }
             }
             let children = viewModel.children(of: entry.item.id)
             ForEach(children, id: \.item.id) { child in
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.turn.down.right")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.tertiary)
-                    Text(child.track?.title ?? "Track")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .padding(.leading, 22)
+                childRow(child, blockName: name)
             }
             if children.isEmpty {
-                Text("Silence — no tracks inside this segment")
+                Text("Silence — no tracks inside this Block")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
                     .padding(.leading, 22)
@@ -343,6 +346,64 @@ private struct BuilderRow: View {
         }
         .padding(.vertical, 2)
     }
+
+    private func childRow(_ child: PlaylistEntry, blockName: String) -> some View {
+        let isSelected = selectedItemID == child.item.id
+        let childTitle = child.track?.title.isEmpty == false ? child.track!.title : "Track"
+        return HStack(spacing: 6) {
+            Image(systemName: "arrow.turn.down.right")
+                .font(.system(size: 9))
+                .foregroundStyle(.tertiary)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(childTitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
+                if let artist = child.track?.artist, !artist.isEmpty {
+                    Text(artist)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Text(timeString(itemDuration(child)))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.leading, 22)
+        .padding(.trailing, 4)
+        .padding(.vertical, 3)
+        .background(
+            RoundedRectangle(cornerRadius: 4)
+                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { onSelectTrack(child) }
+        .contextMenu { trackContextMenu(for: child) }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(childTitle) in \(blockName), \(timeString(itemDuration(child)))")
+        .accessibilityAction { onSelectTrack(child) }
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    @ViewBuilder private func trackContextMenu(for entry: PlaylistEntry) -> some View {
+        if let track = entry.track, TrackFileAccess.canReveal(track) {
+            Button("Show in Finder") {
+                TrackFileAccess.reveal(track)
+            }
+        } else {
+            Button("File missing") {}
+                .disabled(true)
+        }
+        if case .track = entry.item.kind {
+            Button("Edit Cut…") {
+                onSelectTrack(entry)
+            }
+        }
+    }
+
+    // MARK: - Helpers
 
     private var title: String {
         entry.track?.title.isEmpty == false ? entry.track!.title : "Untitled track"
@@ -358,6 +419,10 @@ private struct BuilderRow: View {
     }
 
     private var itemDuration: Double {
+        itemDuration(entry)
+    }
+
+    private func itemDuration(_ entry: PlaylistEntry) -> Double {
         guard let track = entry.track else { return 0 }
         if case let .track(_, cutID, _) = entry.item.kind,
            let cutID, let cut = viewModel.cuts[cutID] {
