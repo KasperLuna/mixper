@@ -319,6 +319,39 @@ final class EditPreviewControllerTests: XCTestCase {
         }
     }
 
+    private func insertPeaks(
+        for track: Track,
+        into environment: WorkspaceEnvironment
+    ) throws {
+        let data = WaveformPeaks.encode(
+            minima: [Int16](repeating: -1000, count: 100),
+            maxima: [Int16](repeating: 1000, count: 100)
+        )
+        try environment.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO waveform_peaks (
+                    content_sha256, resolved_peaks_per_second, channels,
+                    encoding, data, generated_from_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(content_sha256, resolved_peaks_per_second) DO UPDATE SET
+                    channels = excluded.channels,
+                    encoding = excluded.encoding,
+                    data = excluded.data,
+                    generated_from_sha256 = excluded.generated_from_sha256
+                """,
+                arguments: [
+                    track.contentSHA256,
+                    WaveformPeaks.defaultPeaksPerSecond,
+                    1,
+                    WaveformPeaks.encoding,
+                    data,
+                    track.contentSHA256
+                ]
+            )
+        }
+    }
+
     // MARK: - Real engine fixture helpers
 
     private func writeRampWAV(
@@ -579,6 +612,77 @@ final class EditPreviewControllerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(engine.pauseCount, 1)
         XCTAssertEqual(viewModel.selectedEntryID, entry.id)
         XCTAssertEqual(viewModel.editPreview.effectivePosition, 1, accuracy: 0.01)
+    }
+
+    func testWaveformClickSetsPreviewPlayheadAndPlayStartsThere() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let track = try importTrack(seconds: 20, into: environment)
+        try insertPeaks(for: track, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlist.id, entryID: entry.id, start: 5, end: 10)
+        try saveSnapshot(
+            playlist: playlist,
+            entries: [entry],
+            edits: [cut],
+            into: environment
+        )
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        viewModel.selectEntry(id: entry.id)
+        XCTAssertTrue(viewModel.isWaveformReady)
+
+        // 0.375 * 20 s = 7.5 s, the midpoint of the 5...10 s cut: tie snaps forward to 10 s.
+        viewModel.waveformEditor.pointerDown(atNormalizedX: 0.375)
+        viewModel.waveformEditor.pointerUp(atNormalizedX: 0.375)
+
+        XCTAssertEqual(viewModel.playheadSourceSeconds, 10, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.sourcePosition, 10, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.effectivePosition, 5, accuracy: 1e-9)
+        XCTAssertEqual(engine.playCount, 0, "moving the waveform playhead must not autoplay")
+
+        viewModel.editPreview.togglePlay()
+
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+        XCTAssertEqual(engine.playCount, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 0, accuracy: 1e-9)
+        XCTAssertEqual(engine.currentPositionSeconds, 0, accuracy: 1e-9)
+    }
+
+    func testPreviewTickUpdatesWaveformPlayhead() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let track = try importTrack(seconds: 20, into: environment)
+        try insertPeaks(for: track, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlist.id, entryID: entry.id, start: 5, end: 10)
+        try saveSnapshot(
+            playlist: playlist,
+            entries: [entry],
+            edits: [cut],
+            into: environment
+        )
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        viewModel.selectEntry(id: entry.id)
+        viewModel.editPreview.togglePlay()
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+
+        // 2 s into the second chunk: effective 7 s, source 12 s.
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 2
+        let startAtCount = engine.startAtCalls.count
+        viewModel.editPreview.tickPosition()
+
+        XCTAssertEqual(viewModel.editPreview.effectivePosition, 7, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.sourcePosition, 12, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.playheadSourceSeconds, 12, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.waveformEditor.playheadSourceSeconds, 12, accuracy: 1e-9)
+        XCTAssertEqual(engine.startAtCalls.count, startAtCount, "preview-to-waveform sync must not feed back")
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
     }
 
     func testPreviewProgramUsesAutoNormalizeAndLevelGains() throws {

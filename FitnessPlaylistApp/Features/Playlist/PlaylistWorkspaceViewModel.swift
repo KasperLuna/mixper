@@ -226,6 +226,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private var analysisMonitorCancellable: AnyCancellable?
     private var waveformAvailabilityCancellable: AnyCancellable?
     private var previewCancellable: AnyCancellable?
+    private var waveformPlayheadCancellable: AnyCancellable?
+    private var previewSourceCancellable: AnyCancellable?
+    private var isSyncingPlayhead = false
 
     init(
         playlistID: UUID,
@@ -273,6 +276,12 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             Task { @MainActor in
                 self?.objectWillChange.send()
             }
+        }
+        waveformPlayheadCancellable = waveformEditor.$playheadSourceSeconds.sink { [weak self] source in
+            self?.waveformPlayheadDidChange(source)
+        }
+        previewSourceCancellable = editPreview.$sourcePosition.sink { [weak self] source in
+            self?.previewSourceDidChange(source)
         }
         if let analysisMonitor {
             analysisMonitorCancellable = analysisMonitor.objectWillChange.sink { [weak self] _ in
@@ -578,8 +587,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             resetWaveformInteraction()
             selectedEntryID = id
             syncWaveformEditor()
-            waveformEditor.seek(toSourceTime: waveformEditor.playheadSourceSeconds)
-            loadPreviewForSelection()
+            loadPreviewForSelection(preservingSourcePosition: false)
         }
     }
 
@@ -619,17 +627,48 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             editPreview.reset()
             return
         }
-        loadPreviewForSelection()
+        loadPreviewForSelection(preservingSourcePosition: true)
     }
 
-    private func loadPreviewForSelection() {
+    private func loadPreviewForSelection(preservingSourcePosition: Bool) {
         guard let selectedEntryID,
               let entry = snapshot.entries.first(where: { $0.id == selectedEntryID }),
-              let program = previewProgram(for: entry) else {
+              let program = previewProgram(for: entry),
+              let programEntry = program.entries.first(where: { $0.id == entry.id }) else {
             editPreview.reset()
             return
         }
+        let previousSource = waveformEditor.playheadSourceSeconds
+        let wasSyncing = isSyncingPlayhead
+        isSyncingPlayhead = true
+        defer { isSyncingPlayhead = wasSyncing }
+
         editPreview.load(program: program, entryID: entry.id, atEffectiveTime: 0)
+        if preservingSourcePosition {
+            let mapping = programEntry.sourceMapping
+            let snapped = mapping.nearestPlayableSourceTime(to: previousSource) ?? 0
+            if let effective = mapping.effectiveTime(forSourceTime: snapped) {
+                editPreview.seek(effectiveTime: effective)
+            }
+        }
+        waveformEditor.seek(toSourceTime: editPreview.sourcePosition)
+    }
+
+    private func waveformPlayheadDidChange(_ source: Double) {
+        guard !isSyncingPlayhead else { return }
+        guard selectedEntryID != nil, editPreview.duration > 0 else { return }
+        let wasSyncing = isSyncingPlayhead
+        isSyncingPlayhead = true
+        defer { isSyncingPlayhead = wasSyncing }
+        editPreview.seek(toSourceTime: source)
+    }
+
+    private func previewSourceDidChange(_ source: Double) {
+        guard !isSyncingPlayhead, mode == .edit else { return }
+        let wasSyncing = isSyncingPlayhead
+        isSyncingPlayhead = true
+        defer { isSyncingPlayhead = wasSyncing }
+        waveformEditor.seek(toSourceTime: source)
     }
 
     private func previewProgram(for entry: PlaylistEntry) -> PlaybackProgram? {
