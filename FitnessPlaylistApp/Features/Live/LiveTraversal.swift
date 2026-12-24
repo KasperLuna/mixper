@@ -68,31 +68,26 @@ struct LiveTraversal: Equatable {
 
     func activeCue(entryIndex: Int, sourceSeconds: Double) -> LiveCue? {
         guard let entry = entry(at: entryIndex) else { return nil }
-        let cues = entry.cues
-        let coveringRange = cues.compactMap { cue -> (LiveCue, Double)? in
-            guard let end = cue.endSeconds,
-                  cue.startSeconds <= sourceSeconds,
-                  sourceSeconds < end else { return nil }
-            return (cue, end)
-        }.last
-        if let (range, end) = coveringRange {
-            let point = cues.last { cue in
-                cue.endSeconds == nil
-                    && cue.startSeconds >= range.startSeconds
-                    && cue.startSeconds <= sourceSeconds
-                    && cue.startSeconds < end
+        let cues = entry.cues.sorted { lhs, rhs in
+            if lhs.startSeconds != rhs.startSeconds {
+                return lhs.startSeconds < rhs.startSeconds
             }
-            return point ?? range
+            return lhs.id.uuidString < rhs.id.uuidString
         }
-        guard let candidate = cues.last(where: { $0.startSeconds <= sourceSeconds }) else {
+        let eligible = cues.filter { cue in
+            if let end = cue.endSeconds {
+                return end > entry.audibleStartSeconds && cue.startSeconds < entry.audibleEndSeconds
+            }
+            return cue.startSeconds >= entry.audibleStartSeconds
+                && cue.startSeconds < entry.audibleEndSeconds
+        }
+        guard let candidate = eligible.last(where: { $0.startSeconds <= sourceSeconds }) else {
             return nil
         }
-        guard candidate.endSeconds == nil else { return nil }
-        let pointWasInRange = cues.contains { cue in
-            guard let end = cue.endSeconds else { return false }
-            return cue.startSeconds <= candidate.startSeconds && candidate.startSeconds < end
+        if let end = candidate.endSeconds {
+            return sourceSeconds < end ? candidate : nil
         }
-        return pointWasInRange ? nil : candidate
+        return candidate
     }
 
     func nextCue(entryIndex: Int, sourceSeconds: Double) -> LiveCue? {
@@ -183,7 +178,7 @@ struct LiveTraversal: Equatable {
         if sampleRate > 0, item.outFrame > item.inFrame {
             audibleEnd = Double(item.outFrame) / sampleRate
         } else {
-            audibleEnd = item.durationSeconds
+            audibleEnd = audibleStart + item.durationSeconds
         }
 
         return LiveEntry(

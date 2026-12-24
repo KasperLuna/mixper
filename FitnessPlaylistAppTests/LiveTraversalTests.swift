@@ -257,9 +257,129 @@ final class LiveTraversalTests: XCTestCase {
 
         XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 15)?.id, range1)
         XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 25)?.id, point)
-        XCTAssertNil(traversal.activeCue(entryIndex: 0, sourceSeconds: 35))
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 35)?.id, point)
         XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 45)?.id, range2)
         XCTAssertNil(traversal.activeCue(entryIndex: 0, sourceSeconds: 70))
+    }
+
+    func testActiveCuePointStaysActiveAfterRangeEndUntilNextCue() {
+        let itemID = UUID()
+        let trackID = UUID()
+        let range = UUID()
+        let point = UUID()
+        let next = UUID()
+
+        let sections = [
+            makeSection(id: range, itemID: itemID, start: 10, end: 30, tag: .low, note: "Range"),
+            makeSection(id: point, itemID: itemID, start: 20, tag: .drop, note: "Point"),
+            makeSection(id: next, itemID: itemID, start: 40, end: 60, tag: .build, note: "Next")
+        ]
+
+        let traversal = LiveTraversal.make(
+            program: [makeItem(sourceItemID: itemID, trackID: trackID, durationSeconds: 100, inFrame: 0, outFrame: 10_000)],
+            tracks: [trackID: makeTrack(id: trackID)],
+            details: [:],
+            sections: [itemID: sections],
+            segmentNames: [:]
+        )
+
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 35)?.id, point)
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 39.9)?.id, point)
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 40)?.id, next)
+    }
+
+    func testActiveCueOutsideAudibleCutNeverActive() {
+        let itemID = UUID()
+        let trackID = UUID()
+        let earlyPoint = UUID()
+        let preCutPoint = UUID()
+        let atEndPoint = UUID()
+        let preCutRange = UUID()
+        let afterCutRange = UUID()
+        let overlappingRange = UUID()
+
+        let sections = [
+            makeSection(id: earlyPoint, itemID: itemID, start: 5, tag: .low, note: "early point"),
+            makeSection(id: preCutPoint, itemID: itemID, start: 9.9, tag: .steady, note: "pre cut point"),
+            makeSection(id: atEndPoint, itemID: itemID, start: 60, tag: .drop, note: "at end point"),
+            makeSection(id: preCutRange, itemID: itemID, start: 0, end: 8, tag: .build, note: "pre cut range"),
+            makeSection(id: afterCutRange, itemID: itemID, start: 60, end: 80, tag: .break, note: "after cut range"),
+            makeSection(id: overlappingRange, itemID: itemID, start: 0, end: 20, tag: .steady, note: "overlaps cut")
+        ]
+
+        let traversal = LiveTraversal.make(
+            program: [makeItem(
+                sourceItemID: itemID,
+                trackID: trackID,
+                durationSeconds: 50,
+                inFrame: 1000,
+                outFrame: 6000
+            )],
+            tracks: [trackID: makeTrack(id: trackID, sampleRate: 100)],
+            details: [:],
+            sections: [itemID: sections],
+            segmentNames: [:]
+        )
+
+        XCTAssertEqual(traversal.entries[0].audibleStartSeconds, 10)
+        XCTAssertEqual(traversal.entries[0].audibleEndSeconds, 60)
+
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 15)?.id, overlappingRange)
+        XCTAssertNil(traversal.activeCue(entryIndex: 0, sourceSeconds: 55))
+        XCTAssertNil(traversal.activeCue(entryIndex: 0, sourceSeconds: 60))
+        XCTAssertNil(traversal.activeCue(entryIndex: 0, sourceSeconds: 65))
+    }
+
+    func testActiveCueSameStartTieBreaksByIdOrder() {
+        let itemID = UUID()
+        let trackID = UUID()
+        let lowPointID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A1")!
+        let highRangeID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A2")!
+        let lowRangeID = UUID(uuidString: "00000000-0000-0000-0000-0000000000B1")!
+        let highPointID = UUID(uuidString: "00000000-0000-0000-0000-0000000000B2")!
+
+        let sections = [
+            makeSection(id: highRangeID, itemID: itemID, start: 20, end: 25, tag: .build, note: "high range"),
+            makeSection(id: lowPointID, itemID: itemID, start: 20, tag: .drop, note: "low point"),
+            makeSection(id: lowRangeID, itemID: itemID, start: 30, end: 35, tag: .low, note: "low range"),
+            makeSection(id: highPointID, itemID: itemID, start: 30, tag: .steady, note: "high point")
+        ]
+
+        let traversal = LiveTraversal.make(
+            program: [makeItem(sourceItemID: itemID, trackID: trackID, durationSeconds: 100, inFrame: 0, outFrame: 10_000)],
+            tracks: [trackID: makeTrack(id: trackID)],
+            details: [:],
+            sections: [itemID: sections],
+            segmentNames: [:]
+        )
+
+        let cues = traversal.entries[0].cues
+        XCTAssertEqual(cues.map(\.id), [lowPointID, highRangeID, lowRangeID, highPointID])
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 22)?.id, highRangeID)
+        XCTAssertNil(traversal.activeCue(entryIndex: 0, sourceSeconds: 27))
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 32)?.id, highPointID)
+        XCTAssertEqual(traversal.activeCue(entryIndex: 0, sourceSeconds: 36)?.id, highPointID)
+    }
+
+    func testAudibleEndFallbackUsesStartPlusDuration() {
+        let itemID = UUID()
+        let trackID = UUID()
+        let traversal = LiveTraversal.make(
+            program: [makeItem(
+                sourceItemID: itemID,
+                trackID: trackID,
+                durationSeconds: 2,
+                inFrame: 48_000,
+                outFrame: 48_000
+            )],
+            tracks: [trackID: makeTrack(id: trackID, sampleRate: 48_000)],
+            details: [:],
+            sections: [:],
+            segmentNames: [:]
+        )
+
+        XCTAssertEqual(traversal.entries[0].audibleStartSeconds, 1)
+        XCTAssertEqual(traversal.entries[0].audibleEndSeconds, 3)
     }
 
     func testNextCueSkipsUnplayableAndPastCues() {
