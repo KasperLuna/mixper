@@ -517,6 +517,288 @@ final class SongEditorViewModelTests: XCTestCase {
         XCTAssertFalse(builder.cuts.keys.contains(where: { $0 != original.id }))
     }
 
+    // MARK: - Final review fix wave regressions
+
+    private func makeAnalysis(track: Track, bpm: Double = 120) -> AudioAnalysis {
+        AudioAnalysis(
+            contentSHA256: track.contentSHA256,
+            analyzerVersion: "analysis-test",
+            bpmTag: nil,
+            bpmDetected: bpm,
+            bpmEffective: bpm,
+            bpmState: .measured(confidence: .high),
+            bpmLocked: false,
+            octaveAmbiguous: false,
+            integratedLUFS: -16,
+            truePeakDBTP: -1,
+            appliedGainDB: 0,
+            peakLimited: false,
+            loudnessShortfallLU: nil
+        )
+    }
+
+    private func eventCount(in repository: BuildRepository, playlistID: UUID) throws -> Int {
+        try repository.store.dbWriter.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM edit_event WHERE entity_id = ?",
+                arguments: [playlistID.uuidString]
+            ) ?? -1
+        }
+    }
+
+    func testSaveCutOnUncutTrackForksWithoutDerivedReferenceAndUndoRestores() throws {
+        let repository = try makeRepository()
+        let (playlist, _, itemID) = try seedWorkspace(in: repository, durationSeconds: 100)
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: itemID)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+
+        XCTAssertNil(try cutID(in: repository, playlistID: playlist.id, itemID: itemID))
+        let editor = try XCTUnwrap(viewModel.cutEditor)
+        editor.inFrame = 1_500
+        editor.fadeInSeconds = 1
+        XCTAssertTrue(viewModel.hasUnsavedCutChanges)
+
+        try viewModel.saveCut()
+
+        XCTAssertNil(viewModel.lastError)
+        XCTAssertFalse(viewModel.hasUnsavedCutChanges)
+        let forkID = try XCTUnwrap(
+            try cutID(in: repository, playlistID: playlist.id, itemID: itemID)
+        )
+        let fork = try XCTUnwrap(try repository.loadCut(id: forkID))
+        XCTAssertEqual(fork.inFrame, 1_500)
+        XCTAssertEqual(fork.fadeInSeconds, 1)
+        XCTAssertEqual(builder.cuts[forkID], fork)
+        XCTAssertEqual(viewModel.cutEditor?.baseCut.id, forkID)
+        XCTAssertEqual(viewModel.cutEditor?.inFrame, 1_500)
+        let derived: String? = try repository.store.dbWriter.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT derived_from_cut_id FROM cut WHERE id = ?",
+                arguments: [forkID.uuidString]
+            )
+        }
+        XCTAssertNil(derived, "uncut default track has no persisted parent cut to derive from")
+
+        viewModel.reloadFromBuilder()
+        XCTAssertFalse(viewModel.hasUnsavedCutChanges)
+        XCTAssertEqual(viewModel.cutEditor?.baseCut.id, forkID)
+        XCTAssertEqual(viewModel.cutEditor?.inFrame, 1_500)
+
+        XCTAssertTrue(try builder.undo())
+        XCTAssertNil(try cutID(in: repository, playlistID: playlist.id, itemID: itemID))
+        XCTAssertNil(try repository.loadCut(id: forkID))
+
+        viewModel.reloadFromBuilder()
+        XCTAssertFalse(viewModel.hasUnsavedCutChanges)
+        XCTAssertNotEqual(viewModel.cutEditor?.baseCut.id, forkID)
+        XCTAssertFalse(viewModel.cutEditor?.hasUnsavedChanges ?? true)
+    }
+
+    func testFractionalCueNoteAndTagCommitKeepBoundsAndUndoOneStep() throws {
+        let repository = try makeRepository()
+        let (playlist, _, itemID) = try seedWorkspace(in: repository, durationSeconds: 100)
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: itemID)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+
+        let section = try builder.addSongSection(
+            itemID: itemID,
+            startSeconds: 10.123456,
+            endSeconds: 20.987654,
+            tag: .build,
+            note: "old"
+        )
+        let eventsAfterAdd = try eventCount(in: repository, playlistID: playlist.id)
+        var draft = CueSectionEditorDraft(section: section)
+        XCTAssertEqual(draft.startText, "10.123")
+        XCTAssertEqual(draft.endText, "20.988")
+        XCTAssertNil(draft.pendingValues())
+        XCTAssertEqual(draft.resolvedValues(), draft.baseline)
+
+        // Note-only edit (as a focus-loss commit would send it).
+        draft.note = "new"
+        var values = try XCTUnwrap(draft.pendingValues())
+        XCTAssertEqual(values.startSeconds, 10.123456)
+        XCTAssertEqual(values.endSeconds, 20.987654)
+        try viewModel.updateSection(
+            itemID: itemID,
+            id: section.id,
+            startSeconds: values.startSeconds,
+            endSeconds: values.endSeconds,
+            tag: values.tag,
+            note: values.note
+        )
+        draft.baseline = values
+        XCTAssertNil(draft.pendingValues(), "a subsequent focus flush must be a no-op")
+        XCTAssertEqual(
+            try eventCount(in: repository, playlistID: playlist.id),
+            eventsAfterAdd + 1
+        )
+        let afterNote = try XCTUnwrap(builder.sections(for: itemID).first)
+        XCTAssertEqual(afterNote.startSeconds, 10.123456)
+        XCTAssertEqual(afterNote.endSeconds, 20.987654)
+        XCTAssertEqual(afterNote.note, "new")
+
+        // Tag-only edit keeps the same exact bounds and adds exactly one event.
+        draft.tag = .drop
+        values = try XCTUnwrap(draft.pendingValues())
+        XCTAssertEqual(values.startSeconds, 10.123456)
+        XCTAssertEqual(values.endSeconds, 20.987654)
+        try viewModel.updateSection(
+            itemID: itemID,
+            id: section.id,
+            startSeconds: values.startSeconds,
+            endSeconds: values.endSeconds,
+            tag: values.tag,
+            note: values.note
+        )
+        XCTAssertEqual(
+            try eventCount(in: repository, playlistID: playlist.id),
+            eventsAfterAdd + 2
+        )
+        let afterTag = try XCTUnwrap(builder.sections(for: itemID).first)
+        XCTAssertEqual(afterTag.startSeconds, 10.123456)
+        XCTAssertEqual(afterTag.endSeconds, 20.987654)
+        XCTAssertEqual(afterTag.tag, .drop)
+
+        // Each Undo goes back exactly one edit, with bounds never shifted.
+        XCTAssertTrue(try builder.undo())
+        let undoneTag = try XCTUnwrap(builder.sections(for: itemID).first)
+        XCTAssertEqual(undoneTag.tag, .build)
+        XCTAssertEqual(undoneTag.note, "new")
+        XCTAssertEqual(undoneTag.startSeconds, 10.123456)
+        XCTAssertEqual(undoneTag.endSeconds, 20.987654)
+
+        XCTAssertTrue(try builder.undo())
+        let undoneNote = try XCTUnwrap(builder.sections(for: itemID).first)
+        XCTAssertEqual(undoneNote.note, "old")
+        XCTAssertEqual(undoneNote.startSeconds, 10.123456)
+        XCTAssertEqual(undoneNote.endSeconds, 20.987654)
+
+        XCTAssertTrue(try builder.undo())
+        XCTAssertTrue(builder.sections(for: itemID).isEmpty)
+    }
+
+    func testApplyAnalysisRefreshesSelectedWaveformAndBeatsWithoutClobberingDrafts() throws {
+        let repository = try makeRepository()
+        let (playlist, track, itemID) = try seedWorkspace(in: repository, durationSeconds: 60)
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: itemID)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+
+        let editor = try XCTUnwrap(viewModel.cutEditor)
+        if case .available = editor.waveform {
+            XCTFail("no waveform rows seeded yet")
+        }
+        XCTAssertTrue(editor.beats.isEmpty)
+
+        editor.fadeInSeconds = 1
+        viewModel.beginRangeDrag(at: 10)
+        viewModel.updateRangeDrag(to: 20)
+        let pending = try XCTUnwrap(viewModel.endRangeDrag())
+        viewModel.titleOverride = "Draft title"
+        XCTAssertTrue(viewModel.hasUnsavedCutChanges)
+
+        let peaks = WaveformPeaks(
+            contentSHA256: track.contentSHA256,
+            resolvedPeaksPerSecond: WaveformPeaks.defaultPeaksPerSecond,
+            channels: 1,
+            encoding: WaveformPeaks.encoding,
+            data: WaveformPeaks.encode(minima: [0, -100], maxima: [100, 0]),
+            generatedFromSHA256: track.contentSHA256
+        )
+        try repository.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO waveform_peaks (
+                    content_sha256, resolved_peaks_per_second, channels,
+                    encoding, data, generated_from_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    peaks.contentSHA256, peaks.resolvedPeaksPerSecond,
+                    peaks.channels, peaks.encoding, peaks.data,
+                    peaks.generatedFromSHA256
+                ]
+            )
+            for beat in [Beat(timeSeconds: 1.0, isDownbeat: true),
+                         Beat(timeSeconds: 2.5, isDownbeat: false)] {
+                try db.execute(
+                    sql: """
+                    INSERT INTO beat (
+                        content_sha256, analyzer_version, time_seconds, is_downbeat
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    arguments: [
+                        track.contentSHA256, "analysis-test",
+                        beat.timeSeconds, beat.isDownbeat ? 1 : 0
+                    ]
+                )
+            }
+        }
+
+        let beforeRevision = builder.revision
+        builder.applyAnalysis(trackID: track.id, analysis: makeAnalysis(track: track))
+        XCTAssertGreaterThan(builder.revision, beforeRevision)
+
+        let refreshed = try XCTUnwrap(viewModel.cutEditor)
+        XCTAssertTrue(refreshed === editor, "dirty cut draft must be preserved")
+        if case let .available(loadedPeaks) = refreshed.waveform {
+            XCTAssertEqual(loadedPeaks, peaks)
+        } else {
+            XCTFail("waveform should become available after applyAnalysis")
+        }
+        XCTAssertEqual(
+            refreshed.beats,
+            [Beat(timeSeconds: 1.0, isDownbeat: true),
+             Beat(timeSeconds: 2.5, isDownbeat: false)]
+        )
+        XCTAssertEqual(refreshed.fadeInSeconds, 1)
+        XCTAssertEqual(refreshed.baseCut.inFrame, 0)
+        XCTAssertTrue(viewModel.hasUnsavedCutChanges)
+        XCTAssertEqual(viewModel.pendingRange, pending)
+        XCTAssertEqual(viewModel.titleOverride, "Draft title")
+        XCTAssertEqual(viewModel.selectedEntry?.item.id, itemID)
+    }
+
+    func testCutSaveErrorMatchesTrimFormAndLastErrorClearsOnSelectionChange() throws {
+        let repository = try makeRepository()
+        let original = makeCut(inFrame: 100, outFrame: 900)
+        let (playlist, _, itemA) = try seedWorkspace(
+            in: repository,
+            durationSeconds: 100,
+            cut: original
+        )
+        let trackB = makeTrack(durationSeconds: 80)
+        try repository.insertTrack(trackB)
+        try repository.addTrack(playlistID: playlist.id, trackID: trackB.id, at: nil)
+        let itemB = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id)
+                .first(where: { $0.item.id != itemA })?.item.id
+        )
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: itemA)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+
+        let editor = try XCTUnwrap(viewModel.cutEditor)
+        editor.inFrame = editor.outFrame
+        XCTAssertThrowsError(try viewModel.saveCut())
+        XCTAssertNotNil(viewModel.lastError)
+        XCTAssertEqual(viewModel.lastError, viewModel.cutEditor?.lastError)
+
+        builder.selectTrack(itemID: itemB)
+        viewModel.reloadFromBuilder()
+        XCTAssertNil(viewModel.lastError)
+        XCTAssertNil(viewModel.cutEditor?.lastError)
+    }
+
     private func repositoryTrackID(
         _ repository: BuildRepository,
         item: UUID,

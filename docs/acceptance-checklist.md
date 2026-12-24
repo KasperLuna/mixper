@@ -67,11 +67,6 @@ independence, other cue tags, sequence-row disabled "File missing", and Block
 resize retaining timing. Build pane minimum is 1040×680, not 960×680: pane
 minima total 300+320+420.
 
-Observed failure: "Save cut (forks)" on a track with `cut_id` NULL (the default
-for newly added playlist tracks) fails with `SQLite error 19: FOREIGN KEY
-constraint failed` because the synthetic default cut is not persisted before
-`BuildRepository.editCut` references it as `derived_from_cut_id`.
-
 ---
 
 ## Part 2 — Session A: BPM ground truth (instructor + Mac)

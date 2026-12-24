@@ -14,6 +14,7 @@ struct PlaylistBuilderView: View {
     var availableTracks: [Track] = []
     var selectedItemID: UUID? = nil
     var onSelectTrack: (PlaylistEntry?) -> Void = { _ in }
+    var onEditCut: ((PlaylistEntry) -> Void)? = nil
     var onGoLive: ([ResolvedItem]) -> Void = { _ in }
     /// Shell hooks so removals and undo can prompt before a dirty cut draft is
     /// discarded with the selected song. Nil falls back to direct mutation.
@@ -160,7 +161,8 @@ struct PlaylistBuilderView: View {
                     viewModel: viewModel,
                     availableTracks: availableTracks,
                     selectedItemID: selectedItemID,
-                    onSelectTrack: onSelectTrack
+                    onSelectTrack: onSelectTrack,
+                    onEditCut: onEditCut
                 )
             }
             .onMove(perform: move)
@@ -269,6 +271,7 @@ private struct BuilderRow: View {
     let availableTracks: [Track]
     let selectedItemID: UUID?
     let onSelectTrack: (PlaylistEntry?) -> Void
+    let onEditCut: ((PlaylistEntry) -> Void)?
 
     var body: some View {
         switch entry.item.kind {
@@ -414,7 +417,11 @@ private struct BuilderRow: View {
         }
         if case .track = entry.item.kind {
             Button("Edit Cut…") {
-                onSelectTrack(entry)
+                if let onEditCut {
+                    onEditCut(entry)
+                } else {
+                    onSelectTrack(entry)
+                }
             }
         }
     }

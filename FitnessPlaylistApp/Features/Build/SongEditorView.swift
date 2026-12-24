@@ -99,9 +99,6 @@ struct SongEditorView: View {
         .onChange(of: builder.selectedTrackItemID) { _, _ in
             viewModel.reloadFromBuilder()
         }
-        .onChange(of: builder.revision) { _, _ in
-            viewModel.reloadFromBuilder()
-        }
         .onChange(of: focusedNoteSectionID) { _, newValue in
             if newValue != nil {
                 viewModel.cancelPendingRange()
@@ -178,7 +175,7 @@ struct SongEditorView: View {
                 detailSection
                 modePicker
                 waveformSection
-                if let error = viewModel.lastError {
+                if let error = viewModel.lastError, !isShownByTrimForm(error) {
                     Label(error, systemImage: "xmark.octagon.fill")
                         .font(.caption)
                         .foregroundStyle(.red)
@@ -200,6 +197,10 @@ struct SongEditorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .onTapGesture { viewModel.cancelPendingRange() }
         }
+    }
+
+    private func isShownByTrimForm(_ error: String) -> Bool {
+        viewModel.mode == .trim && viewModel.cutEditor?.lastError == error
     }
 
     private var detailSection: some View {
@@ -527,14 +528,81 @@ private struct SongWaveformSection: View {
 
 // MARK: - Cue section row
 
-private struct CueSectionRow: View {
-    private struct Draft: Equatable {
-        var start: Double
-        var end: Double?
+/// Editable text backing for one cue row. Start/end text is displayed rounded
+/// to milliseconds; an untouched field reuses the exact stored Double so a
+/// note/tag focus-loss commit cannot rewrite fractional bounds.
+struct CueSectionEditorDraft: Equatable {
+    struct Values: Equatable {
+        var startSeconds: Double
+        var endSeconds: Double?
         var tag: CueTag
         var note: String
     }
 
+    var startText: String
+    var endText: String
+    var tag: CueTag
+    var note: String
+    var baseline: Values
+
+    init(section: SongSection) {
+        baseline = Values(
+            startSeconds: section.startSeconds,
+            endSeconds: section.endSeconds,
+            tag: section.tag,
+            note: section.note
+        )
+        startText = Self.format(section.startSeconds)
+        endText = section.endSeconds.map(Self.format) ?? ""
+        tag = section.tag
+        note = section.note
+    }
+
+    func resolvedValues() -> Values? {
+        let trimmedStart = startText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let start: Double
+        if trimmedStart == Self.format(baseline.startSeconds) {
+            start = baseline.startSeconds
+        } else if let parsedStart = Double(trimmedStart) {
+            start = parsedStart
+        } else {
+            return nil
+        }
+
+        let trimmedEnd = endText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baselineEndText = baseline.endSeconds.map(Self.format) ?? ""
+        let end: Double?
+        if trimmedEnd == baselineEndText {
+            end = baseline.endSeconds
+        } else if trimmedEnd.isEmpty {
+            end = nil
+        } else if let parsedEnd = Double(trimmedEnd) {
+            end = parsedEnd
+        } else {
+            return nil
+        }
+
+        return Values(
+            startSeconds: start,
+            endSeconds: end,
+            tag: tag,
+            note: note
+        )
+    }
+
+    /// Values that differ from the committed baseline, or nil when nothing
+    /// changed (including unchanged rounded start/end text).
+    func pendingValues() -> Values? {
+        guard let values = resolvedValues(), values != baseline else { return nil }
+        return values
+    }
+
+    static func format(_ seconds: Double) -> String {
+        String(format: "%.3f", seconds)
+    }
+}
+
+private struct CueSectionRow: View {
     let section: SongSection
     let coordinator: SongEditorDraftCoordinator
     var noteFocus: FocusState<UUID?>.Binding
@@ -548,11 +616,7 @@ private struct CueSectionRow: View {
     }
 
     @FocusState private var focusedField: Field?
-    @State private var startText: String
-    @State private var endText: String
-    @State private var tag: CueTag
-    @State private var note: String
-    @State private var baseline: Draft
+    @State private var draft: CueSectionEditorDraft
 
     init(
         section: SongSection,
@@ -568,23 +632,14 @@ private struct CueSectionRow: View {
         self.onInteract = onInteract
         self.onCommit = onCommit
         self.onDelete = onDelete
-        _startText = State(initialValue: Self.format(section.startSeconds))
-        _endText = State(initialValue: section.endSeconds.map(Self.format) ?? "")
-        _tag = State(initialValue: section.tag)
-        _note = State(initialValue: section.note)
-        _baseline = State(initialValue: Draft(
-            start: section.startSeconds,
-            end: section.endSeconds,
-            tag: section.tag,
-            note: section.note
-        ))
+        _draft = State(initialValue: CueSectionEditorDraft(section: section))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text("Start").font(.caption).foregroundStyle(.secondary)
-                TextField("Start (s)", text: $startText)
+                TextField("Start (s)", text: $draft.startText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 64)
                     .font(.system(size: 11, design: .monospaced))
@@ -592,14 +647,14 @@ private struct CueSectionRow: View {
                     .onSubmit { commit() }
                     .accessibilityLabel("Cue start seconds")
                 Text("End").font(.caption).foregroundStyle(.secondary)
-                TextField("End (s)", text: $endText, prompt: Text("Point"))
+                TextField("End (s)", text: $draft.endText, prompt: Text("Point"))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 64)
                     .font(.system(size: 11, design: .monospaced))
                     .focused($focusedField, equals: .end)
                     .onSubmit { commit() }
                     .accessibilityLabel("Cue end seconds, blank for a point cue")
-                Picker("Tag", selection: $tag) {
+                Picker("Tag", selection: $draft.tag) {
                     ForEach(CueTag.allCases, id: \.rawValue) { tag in
                         Text(tag.menuTitle).tag(tag)
                     }
@@ -607,12 +662,12 @@ private struct CueSectionRow: View {
                 .labelsHidden()
                 .frame(width: 120)
                 .accessibilityLabel("Cue tag")
-                .onChange(of: tag) { _, _ in
+                .onChange(of: draft.tag) { _, _ in
                     onInteract()
                     commit()
                 }
                 Circle()
-                    .fill(tag.swiftUIColor)
+                    .fill(draft.tag.swiftUIColor)
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
                 Spacer(minLength: 4)
@@ -624,9 +679,10 @@ private struct CueSectionRow: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Delete cue")
-                .accessibilityLabel("Delete \(tag.displayName) cue at \(startText) seconds")
+                .accessibilityLabel("Delete \(draft.tag.displayName) cue at \(draft.startText) seconds")
             }
-            TextField("Cue note", text: $note)
+            TextField("Cue note", text: $draft.note, axis: .vertical)
+                .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11))
                 .focused(noteFocus, equals: section.id)
@@ -669,42 +725,14 @@ private struct CueSectionRow: View {
     }
 
     private func load(_ section: SongSection) {
-        startText = Self.format(section.startSeconds)
-        endText = section.endSeconds.map(Self.format) ?? ""
-        tag = section.tag
-        note = section.note
-        baseline = Draft(
-            start: section.startSeconds,
-            end: section.endSeconds,
-            tag: section.tag,
-            note: section.note
-        )
+        draft = CueSectionEditorDraft(section: section)
     }
 
     private func commit() {
         guard !coordinator.suppressesCommits else { return }
-        guard let start = Self.parse(startText) else { return }
-        let trimmedEnd = endText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let end: Double?
-        if trimmedEnd.isEmpty {
-            end = nil
-        } else if let parsed = Self.parse(trimmedEnd) {
-            end = parsed
-        } else {
-            return
+        guard let values = draft.pendingValues() else { return }
+        if onCommit(values.startSeconds, values.endSeconds, values.tag, values.note) {
+            draft.baseline = values
         }
-        let draft = Draft(start: start, end: end, tag: tag, note: note)
-        guard draft != baseline else { return }
-        if onCommit(draft.start, draft.end, draft.tag, draft.note) {
-            baseline = draft
-        }
-    }
-
-    private static func parse(_ text: String) -> Double? {
-        Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
-    }
-
-    private static func format(_ seconds: Double) -> String {
-        String(format: "%.3f", seconds)
     }
 }

@@ -531,6 +531,40 @@ final class LiveTraversalTests: XCTestCase {
                        "a point at the cut end is outside")
     }
 
+    func testNextCueTextIncludesTagAndNoteLabelWhenBothExist() {
+        func cue(tag: CueTag, note: String) -> LiveCue {
+            let trimmed = note.split(separator: "\n").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.first(where: { !$0.isEmpty })
+            let tagLabel = tag.label
+            return LiveCue(
+                id: UUID(),
+                startSeconds: 0,
+                endSeconds: nil,
+                tag: tag,
+                note: note,
+                label: trimmed ?? (tagLabel.isEmpty ? "Cue" : tagLabel)
+            )
+        }
+
+        XCTAssertEqual(
+            liveNextCueText(cue: cue(tag: .build, note: "Chorus"), remaining: "0:20"),
+            "Build in 0:20 — Chorus"
+        )
+        XCTAssertEqual(
+            liveNextCueText(cue: cue(tag: .build, note: ""), remaining: "0:20"),
+            "Build in 0:20"
+        )
+        XCTAssertEqual(
+            liveNextCueText(cue: cue(tag: .none, note: "Chorus"), remaining: "0:20"),
+            "Chorus in 0:20"
+        )
+        XCTAssertEqual(
+            liveNextCueText(cue: cue(tag: .none, note: ""), remaining: "0:20"),
+            "Cue in 0:20"
+        )
+    }
+
     func testCueLabelPrecedenceAndSorting() {
         let itemID = UUID()
         let trackID = UUID()

@@ -424,6 +424,23 @@ enum AppShellError: Error {
     case noPlaylist
 }
 
+/// Flushes in-progress song-editor detail/cue drafts and cancels a pending
+/// cue range before Go Live starts. Lives outside the view so the ordering is
+/// unit-testable through the coordinator/VM seam.
+@MainActor
+struct BuildGoLiveCoordinator {
+    let songEditor: SongEditorViewModel
+    let drafts: SongEditorDraftCoordinator
+    let goLive: ([ResolvedItem]) -> Void
+
+    func perform(program: [ResolvedItem]) {
+        NSApp?.keyWindow?.makeFirstResponder(nil)
+        drafts.commitPendingEdits()
+        songEditor.cancelPendingRange()
+        goLive(program)
+    }
+}
+
 /// Destructive playlist actions that can invalidate the selected song must ask
 /// before discarding a dirty cut draft, matching the selection-change guard.
 @MainActor
@@ -529,7 +546,14 @@ private struct BuildShellView: View {
                 availableTracks: library.allRows.map(\.track),
                 selectedItemID: builder.selectedTrackItemID,
                 onSelectTrack: { requestSelection($0) },
-                onGoLive: onGoLive,
+                onEditCut: { requestEditCut($0) },
+                onGoLive: { program in
+                    BuildGoLiveCoordinator(
+                        songEditor: songEditor,
+                        drafts: draftCoordinator,
+                        goLive: onGoLive
+                    ).perform(program: program)
+                },
                 onRemoveItems: { requestRemoval($0) },
                 onUndo: { requestUndo() }
             )
@@ -540,9 +564,6 @@ private struct BuildShellView: View {
                 coordinator: draftCoordinator
             )
             .frame(minWidth: 420)
-        }
-        .onChange(of: builder.revision) { _, _ in
-            songEditor.reloadFromBuilder()
         }
         .onChange(of: builder.selectedTrackItemID) { _, _ in
             songEditor.reloadFromBuilder()
@@ -586,6 +607,14 @@ private struct BuildShellView: View {
         }
         builder.selectedTrackItemID = newID
         songEditor.reloadFromBuilder()
+    }
+
+    private func requestEditCut(_ entry: PlaylistEntry) {
+        let targetID = entry.item.id
+        requestSelection(entry)
+        guard builder.selectedTrackItemID == targetID else { return }
+        songEditor.cancelPendingRange()
+        songEditor.mode = .trim
     }
 
     private func promptDiscardSelection(_ newID: UUID?) {
@@ -633,7 +662,7 @@ private struct BuildShellView: View {
     }
 
     private func resignFocusAndCommitDrafts() {
-        NSApp.keyWindow?.makeFirstResponder(nil)
+        NSApp?.keyWindow?.makeFirstResponder(nil)
         draftCoordinator.commitPendingEdits()
     }
 

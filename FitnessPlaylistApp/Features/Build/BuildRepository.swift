@@ -606,6 +606,11 @@ struct BuildRepository {
                   let trackID = UUID(uuidString: trackIDString) else {
                 throw BuildRepositoryError.trackNotFound(itemID)
             }
+            let originalExists = try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM cut WHERE id = ?)",
+                arguments: [original.id.uuidString]
+            ) ?? false
             try insertCutRecord(
                 CutRecord(
                     id: fork.id.uuidString,
@@ -614,7 +619,7 @@ struct BuildRepository {
                     outFrame: fork.outFrame,
                     fadeInSeconds: fork.fadeInSeconds,
                     fadeOutSeconds: fork.fadeOutSeconds,
-                    derivedFromCutID: original.id.uuidString,
+                    derivedFromCutID: originalExists ? original.id.uuidString : nil,
                     version: 1,
                     createdAt: now,
                     updatedAt: now
@@ -816,14 +821,28 @@ struct BuildRepository {
         )
 
         let targetCutIDs = Set(target.cuts.map(\.id))
-        for cut in current.cuts where !targetCutIDs.contains(cut.id) {
-            let references = try Int.fetchOne(
-                db,
-                sql: "SELECT COUNT(*) FROM playlist_item WHERE cut_id = ?",
-                arguments: [cut.id]
-            ) ?? 0
-            if references == 0 {
-                try db.execute(sql: "DELETE FROM cut WHERE id = ?", arguments: [cut.id])
+        var candidates = Set(
+            current.cuts.map(\.id).filter { !targetCutIDs.contains($0) }
+        )
+        var progressed = true
+        while progressed {
+            progressed = false
+            for id in candidates.sorted() {
+                let itemReferences = try Int.fetchOne(
+                    db,
+                    sql: "SELECT COUNT(*) FROM playlist_item WHERE cut_id = ?",
+                    arguments: [id]
+                ) ?? 0
+                guard itemReferences == 0 else { continue }
+                let derivedReferences = try Int.fetchOne(
+                    db,
+                    sql: "SELECT COUNT(*) FROM cut WHERE derived_from_cut_id = ?",
+                    arguments: [id]
+                ) ?? 0
+                guard derivedReferences == 0 else { continue }
+                try db.execute(sql: "DELETE FROM cut WHERE id = ?", arguments: [id])
+                candidates.remove(id)
+                progressed = true
             }
         }
     }

@@ -22,7 +22,7 @@ macOS 14+, arm64, bundle id `com.kasperluna.FitnessPlaylistApp`.
 
 ## Acceptance status
 
-**Not yet achieved.** The automated suite (133 tests, including all four
+**Not yet achieved.** The automated suite (199 tests, including all four
 `AcceptanceTests` drills) is green on macOS 27.0.1 / Xcode 27.3 (2026-12-24)
 via both `swift test` and `xcodebuild test`. Still pending: the two instructor
 calibration sessions (BPM ground truth, live rehearsal), the ONNX Runtime /

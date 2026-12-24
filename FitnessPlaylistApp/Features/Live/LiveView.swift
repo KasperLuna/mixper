@@ -472,8 +472,8 @@ private struct LiveEntryView: View {
     @ViewBuilder private var currentNextLine: some View {
         if let nextCue {
             let remaining = max(nextCue.startSeconds - currentSourceSeconds, 0)
-            let label = cueLabel(nextCue)
-            Label("Next: \(label) in \(liveTimeString(remaining))", systemImage: "arrow.right.circle.fill")
+            let text = liveNextCueText(cue: nextCue, remaining: liveTimeString(remaining))
+            Label("Next: \(text)", systemImage: "arrow.right.circle.fill")
                 .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
         } else if let nextSongTitle {
@@ -722,6 +722,22 @@ private struct UserScrollMonitor: NSViewRepresentable {
             monitor = nil
         }
     }
+}
+
+/// Next-cue line text: tag before the time and the note label after an em dash
+/// when both exist, e.g. `Build in 0:20 — Chorus`; tag-only or note-only cues
+/// keep the single label form.
+func liveNextCueText(cue: LiveCue, remaining: String) -> String {
+    let tagText = cue.tag.label
+    let labelText = cue.label
+    if !tagText.isEmpty {
+        if labelText.isEmpty || labelText == tagText {
+            return "\(tagText) in \(remaining)"
+        }
+        return "\(tagText) in \(remaining) — \(labelText)"
+    }
+    let text = labelText.isEmpty ? "Cue" : labelText
+    return "\(text) in \(remaining)"
 }
 
 private func liveTimeString(_ seconds: Double) -> String {

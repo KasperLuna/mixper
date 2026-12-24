@@ -391,6 +391,111 @@ final class BuildUITests: XCTestCase {
         XCTAssertNotEqual(originalReloaded.outFrame, fork.outFrame)
     }
 
+    func testEditCutOnUncutItemPersistsForkWithoutDerivedReferenceAndUndoRestores() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let track = makeTrack(durationSeconds: 10)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+        try repository.addTrack(playlistID: playlist.id, trackID: track.id, at: nil)
+        let itemID = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id).first?.item.id
+        )
+
+        let syntheticOriginal = makeCut(inFrame: 0, outFrame: 10_000)
+        let edited = makeCut(inFrame: 200, outFrame: 700, fadeIn: 1, fadeOut: 0.5)
+        let fork = try repository.editCut(
+            playlistID: playlist.id,
+            itemID: itemID,
+            original: syntheticOriginal,
+            edited: edited,
+            transitionOutSeconds: 1.5
+        )
+        XCTAssertNotEqual(fork.id, syntheticOriginal.id)
+        XCTAssertEqual(fork.inFrame, 200)
+        XCTAssertEqual(fork.outFrame, 700)
+
+        let derived: String? = try store.dbWriter.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT derived_from_cut_id FROM cut WHERE id = ?",
+                arguments: [fork.id.uuidString]
+            )
+        }
+        XCTAssertNil(derived)
+        let entry = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id).first
+        )
+        guard case let .track(_, cutID, transition) = entry.item.kind else {
+            return XCTFail("expected track item")
+        }
+        XCTAssertEqual(cutID, fork.id)
+        XCTAssertEqual(transition, 1.5)
+        XCTAssertEqual(try repository.loadCut(id: fork.id), fork)
+
+        XCTAssertTrue(try repository.undo(playlistID: playlist.id))
+        let restored = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id).first
+        )
+        guard case let .track(_, restoredCutID, restoredTransition) = restored.item.kind else {
+            return XCTFail("expected track item")
+        }
+        XCTAssertNil(restoredCutID)
+        XCTAssertNil(restoredTransition)
+        XCTAssertNil(try repository.loadCut(id: fork.id))
+    }
+
+    func testUndoCleanupKeepsParentCutReferencedByForkDerivedID() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let track = makeTrack(durationSeconds: 10)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+
+        let parent = makeCut(inFrame: 100, outFrame: 900)
+        try repository.insertCut(parent, trackID: track.id)
+        try repository.addTrack(
+            playlistID: playlist.id,
+            trackID: track.id,
+            cutID: parent.id,
+            at: nil
+        )
+        let firstItemID = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id).first?.item.id
+        )
+        let fork = try repository.editCut(
+            playlistID: playlist.id,
+            itemID: firstItemID,
+            original: parent,
+            edited: makeCut(inFrame: 200, outFrame: 800),
+            transitionOutSeconds: nil
+        )
+        try repository.addTrack(
+            playlistID: playlist.id,
+            trackID: track.id,
+            cutID: parent.id,
+            at: nil
+        )
+
+        // Undo of the second add removes its reference to `parent` while the
+        // fork still derives from it; cleanup must not trip the cut FK.
+        XCTAssertTrue(try repository.undo(playlistID: playlist.id))
+        let entries = try repository.loadEntries(playlistID: playlist.id)
+        XCTAssertEqual(entries.count, 1)
+        guard case let .track(_, cutID, _) = entries[0].item.kind else {
+            return XCTFail("expected track item")
+        }
+        XCTAssertEqual(cutID, fork.id)
+        XCTAssertEqual(try repository.loadCut(id: fork.id), fork)
+        XCTAssertEqual(try repository.loadCut(id: parent.id), parent)
+    }
+
     // MARK: - 4. Target-duration overrun (brief)
 
     func testTargetDurationOverrunFlagged() {
@@ -551,6 +656,70 @@ final class BuildUITests: XCTestCase {
         XCTAssertEqual(created.note, "lift")
         XCTAssertNil(viewModel.pendingRange)
         XCTAssertEqual(builder.sections(for: itemID), [created])
+    }
+
+    func testBuildGoLiveCoordinatorFlushesDraftsAndCancelsPendingRangeBeforeGoLive() throws {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = BuildRepository(store: store, libraryRoot: root)
+        let track = makeTrack(durationSeconds: 60)
+        try repository.insertTrack(track)
+        let playlist = makePlaylist()
+        try repository.insertPlaylist(playlist)
+        try repository.addTrack(playlistID: playlist.id, trackID: track.id, at: nil)
+        let itemID = try XCTUnwrap(
+            try repository.loadEntries(playlistID: playlist.id).first?.item.id
+        )
+        let builder = try PlaylistBuilderViewModel(repository: repository, playlistID: playlist.id)
+        builder.selectTrack(itemID: itemID)
+        let viewModel = SongEditorViewModel(builder: builder)
+        viewModel.reloadFromBuilder()
+
+        let coordinator = SongEditorDraftCoordinator()
+        var rowCommits = 0
+        coordinator.registerDetailCommit {
+            let persisted = builder.detail(for: itemID)
+            if viewModel.titleOverride != (persisted.titleOverride ?? "")
+                || viewModel.subtitle != persisted.subtitle
+                || viewModel.brief != persisted.brief {
+                try? viewModel.commitDetail()
+            }
+        }
+        coordinator.register(id: UUID()) { rowCommits += 1 }
+
+        viewModel.titleOverride = "Live title"
+        viewModel.beginRangeDrag(at: 10)
+        viewModel.updateRangeDrag(to: 20)
+        XCTAssertNotNil(viewModel.endRangeDrag())
+        XCTAssertNotNil(viewModel.pendingRange)
+
+        var stateAtGoLive: (
+            title: String?,
+            pending: SongEditorViewModel.PendingRange?,
+            rowCommits: Int,
+            program: [ResolvedItem]
+        )?
+        let action = BuildGoLiveCoordinator(
+            songEditor: viewModel,
+            drafts: coordinator
+        ) { program in
+            stateAtGoLive = (
+                builder.detail(for: itemID).titleOverride,
+                viewModel.pendingRange,
+                rowCommits,
+                program
+            )
+        }
+        let program = builder.program
+        action.perform(program: program)
+
+        let state = try XCTUnwrap(stateAtGoLive)
+        XCTAssertEqual(state.title, "Live title")
+        XCTAssertNil(state.pending)
+        XCTAssertEqual(state.rowCommits, 1)
+        XCTAssertEqual(state.program.count, program.count)
+        XCTAssertNil(viewModel.pendingRange)
     }
 
     func testDirtyCutDestructiveGuardCoversBlockRemoval() throws {

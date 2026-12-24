@@ -31,12 +31,20 @@ final class SongEditorViewModel: ObservableObject {
     let builder: PlaylistBuilderViewModel
 
     private var loadedItemID: UUID?
+    private var builderRevisionCancellable: AnyCancellable?
     private var baselineDetail: SongDetail?
     private var dragAnchorSeconds: Double?
     private var dragCurrentSeconds: Double?
 
     init(builder: PlaylistBuilderViewModel) {
         self.builder = builder
+        builderRevisionCancellable = builder.$revision
+            .dropFirst()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reloadFromBuilder()
+                }
+            }
     }
 
     var selectedEntry: PlaylistEntry? { builder.selectedTrackEntry }
@@ -73,6 +81,7 @@ final class SongEditorViewModel: ObservableObject {
             titleOverride = ""
             subtitle = ""
             brief = ""
+            lastError = nil
             return
         }
 
@@ -87,6 +96,7 @@ final class SongEditorViewModel: ObservableObject {
             pendingRange = nil
             dragAnchorSeconds = nil
             dragCurrentSeconds = nil
+            lastError = nil
             cutEditor = builder.makeCutEditorViewModel(for: entry)
             cutEditor?.loadWaveform()
             cutEditor?.loadBeats()
@@ -100,6 +110,9 @@ final class SongEditorViewModel: ObservableObject {
 
         if cutEditor == nil || cutEditor?.hasUnsavedChanges == false {
             cutEditor = builder.makeCutEditorViewModel(for: entry)
+            cutEditor?.loadWaveform()
+            cutEditor?.loadBeats()
+        } else {
             cutEditor?.loadWaveform()
             cutEditor?.loadBeats()
         }
@@ -307,6 +320,13 @@ final class SongEditorViewModel: ObservableObject {
         do {
             try cutEditor.save()
             try builder.refresh()
+        } catch let error as CutEditorViewModel.SaveError {
+            if case let .invalid(message) = error {
+                lastError = message
+            } else {
+                lastError = String(describing: error)
+            }
+            throw error
         } catch {
             lastError = String(describing: error)
             throw error

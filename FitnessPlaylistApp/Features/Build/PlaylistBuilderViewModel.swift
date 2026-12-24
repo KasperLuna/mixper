@@ -399,6 +399,9 @@ final class PlaylistBuilderViewModel: ObservableObject {
               let hash = entries.compactMap(\.track).first(where: { $0.id == trackID })?.contentSHA256
         else { return }
         analyses[hash] = analysis
+        if selectedTrackEntry?.track?.id == trackID {
+            revision += 1
+        }
     }
 
     // MARK: - Editor presentation seams
