@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 struct WorkspaceGlyphButton: View {
     let systemName: String
@@ -78,16 +79,20 @@ struct PlaylistTransportStrip: View {
                 if let onPrevious {
                     onPrevious()
                 } else {
-                    selectAdjacent(offset: -1)
+                    viewModel.selectPreviousEntry()
                 }
             }
 
             WorkspaceGlyphButton(
-                systemName: isPlaying ? "pause.fill" : "play.fill",
-                label: isPlaying ? "Pause" : "Play",
-                helpText: isPlaying ? "Pause preview" : "Play preview from the playhead"
+                systemName: displayIsPlaying ? "pause.fill" : "play.fill",
+                label: displayIsPlaying ? "Pause" : "Play",
+                helpText: displayIsPlaying ? "Pause preview" : "Play preview from the playhead"
             ) {
-                onTogglePlayPause?()
+                if let onTogglePlayPause {
+                    onTogglePlayPause()
+                } else {
+                    viewModel.editPreview.togglePlay()
+                }
             }
 
             WorkspaceGlyphButton(
@@ -98,11 +103,11 @@ struct PlaylistTransportStrip: View {
                 if let onNext {
                     onNext()
                 } else {
-                    selectAdjacent(offset: 1)
+                    viewModel.selectNextEntry()
                 }
             }
 
-            TransportScrubber(progress: playheadProgress, onScrub: onScrub)
+            TransportScrubber(progress: displayProgress, onScrub: handleScrub)
 
             classRemainingView
 
@@ -117,6 +122,32 @@ struct PlaylistTransportStrip: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(nsColor: .controlBackgroundColor))
+        .onReceive(Self.ticker) { _ in
+            guard viewModel.editPreview.isPlaying else { return }
+            viewModel.editPreview.tickPosition()
+        }
+    }
+
+    private static let ticker = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
+
+    private var displayIsPlaying: Bool {
+        onTogglePlayPause == nil ? viewModel.editPreview.isPlaying : isPlaying
+    }
+
+    private var displayProgress: Double {
+        if onScrub != nil { return playheadProgress }
+        let preview = viewModel.editPreview
+        guard preview.duration > 0 else { return 0 }
+        return min(max(preview.effectivePosition / preview.duration, 0), 1)
+    }
+
+    private func handleScrub(_ fraction: Double) {
+        if let onScrub {
+            onScrub(fraction)
+        } else {
+            let preview = viewModel.editPreview
+            preview.seek(effectiveTime: fraction * preview.duration)
+        }
     }
 
     private var playlistTitle: String {
@@ -157,24 +188,12 @@ struct PlaylistTransportStrip: View {
 
     private var clampedRemaining: Double {
         let value = classRemainingSeconds
-            ?? viewModel.classRemaining(for: viewModel.selectedEntryID, effectivePosition: 0)
+            ?? viewModel.classRemaining(
+                for: viewModel.selectedEntryID,
+                effectivePosition: viewModel.editPreview.effectivePosition
+            )
         guard value.isFinite else { return 0 }
         return max(value, 0)
-    }
-
-    private func selectAdjacent(offset: Int) {
-        let entries = viewModel.snapshot.entries
-        guard !entries.isEmpty else { return }
-        if let selected = viewModel.selectedEntryID,
-           let index = entries.firstIndex(where: { $0.id == selected }) {
-            let target = min(max(index + offset, 0), entries.count - 1)
-            viewModel.selectEntry(id: entries[target].id)
-        } else {
-            let target = offset >= 0 ? entries.first?.id : entries.last?.id
-            if let target {
-                viewModel.selectEntry(id: target)
-            }
-        }
     }
 
     static func formatDuration(_ seconds: Double) -> String {

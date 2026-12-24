@@ -193,6 +193,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     @Published var mode: WorkspaceMode = .edit {
         didSet {
             guard mode != oldValue else { return }
+            if mode != .edit {
+                editPreview.pause()
+            }
             syncWaveformEditor()
         }
     }
@@ -202,6 +205,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     @Published private(set) var selectedAnnotation: WorkspaceAnnotationSelection?
 
     let waveformEditor: WaveformEditorViewModel
+    let editPreview: EditPreviewController
 
     /// Fired when this workspace changes track-level Segments, including via
     /// undo/redo, so other Playlists using the Track can refresh.
@@ -221,6 +225,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private var history = PlaylistHistory<PlaylistSnapshot>()
     private var analysisMonitorCancellable: AnyCancellable?
     private var waveformAvailabilityCancellable: AnyCancellable?
+    private var previewCancellable: AnyCancellable?
 
     init(
         playlistID: UUID,
@@ -228,7 +233,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         repository: LibraryRepository,
         playlistRepository: PlaylistRepository,
         analysisMonitor: AnalysisMonitor? = nil,
-        waveformAvailabilityPublisher: AnyPublisher<Void, Never>? = nil
+        waveformAvailabilityPublisher: AnyPublisher<Void, Never>? = nil,
+        playbackEngine: PlaybackControlling = PlaybackEngine()
     ) {
         self.playlistID = playlistID
         self.store = store
@@ -236,6 +242,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         self.playlistRepository = playlistRepository
         self.analysisStore = LibraryAnalysisStore(store: store)
         self.waveformEditor = WaveformEditorViewModel(interactionMode: .playlist)
+        self.editPreview = EditPreviewController(engine: playbackEngine)
 
         let now = Date()
         let fallback = PlaylistSnapshot(
@@ -262,6 +269,11 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         selectedEntryID = nil
         mode = .edit
         syncWaveformEditor()
+        previewCancellable = editPreview.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor in
+                self?.objectWillChange.send()
+            }
+        }
         if let analysisMonitor {
             analysisMonitorCancellable = analysisMonitor.objectWillChange.sink { [weak self] _ in
                 Task { @MainActor in
@@ -299,6 +311,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             }
             errorMessage = nil
             syncWaveformEditor()
+            refreshEditPreview()
         } catch {
             errorMessage = "Could not load Playlist: \(error.localizedDescription)"
         }
@@ -360,6 +373,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         snapshot = restored
         notifySegmentsChanged(from: previous, to: restored)
         syncWaveformEditor()
+        refreshEditPreview()
         errorMessage = nil
     }
 
@@ -381,6 +395,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         snapshot = restored
         notifySegmentsChanged(from: previous, to: restored)
         syncWaveformEditor()
+        refreshEditPreview()
         errorMessage = nil
     }
 
@@ -429,6 +444,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         history.record(baseline)
         notifySegmentsChanged(from: baseline, to: next)
         syncWaveformEditor()
+        refreshEditPreview()
         errorMessage = nil
         return true
     }
@@ -553,6 +569,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         guard let id else {
             selectedEntryID = nil
             resetWaveformInteraction()
+            editPreview.reset()
             syncWaveformEditor()
             return
         }
@@ -562,11 +579,72 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             selectedEntryID = id
             syncWaveformEditor()
             waveformEditor.seek(toSourceTime: waveformEditor.playheadSourceSeconds)
+            loadPreviewForSelection()
         }
     }
 
     func selectEntry(_ id: UUID?) {
         selectEntry(id: id)
+    }
+
+    func selectPreviousEntry() {
+        selectAdjacentEntry(offset: -1)
+    }
+
+    func selectNextEntry() {
+        selectAdjacentEntry(offset: 1)
+    }
+
+    func pausePreview() {
+        editPreview.pause()
+    }
+
+    private func selectAdjacentEntry(offset: Int) {
+        let entries = snapshot.entries
+        guard !entries.isEmpty else { return }
+        if let selected = selectedEntryID,
+           let index = entries.firstIndex(where: { $0.id == selected }) {
+            let target = min(max(index + offset, 0), entries.count - 1)
+            selectEntry(id: entries[target].id)
+        } else {
+            let target = offset >= 0 ? entries.first?.id : entries.last?.id
+            if let target {
+                selectEntry(id: target)
+            }
+        }
+    }
+
+    private func refreshEditPreview() {
+        guard mode == .edit else {
+            editPreview.reset()
+            return
+        }
+        loadPreviewForSelection()
+    }
+
+    private func loadPreviewForSelection() {
+        guard let selectedEntryID,
+              let entry = snapshot.entries.first(where: { $0.id == selectedEntryID }),
+              let program = previewProgram(for: entry) else {
+            editPreview.reset()
+            return
+        }
+        editPreview.load(program: program, entryID: entry.id, atEffectiveTime: 0)
+    }
+
+    private func previewProgram(for entry: PlaylistEntry) -> PlaybackProgram? {
+        let program = PlaybackProgramBuilder.build(
+            playlist: snapshot.playlist,
+            entries: [entry],
+            tracks: tracksByID,
+            segments: snapshot.segmentsByTrack,
+            cues: snapshot.cues,
+            edits: snapshot.edits,
+            analyses: analysesByTrack,
+            skipUnavailable: false
+        )
+        guard program.entries.contains(where: { $0.id == entry.id }) else { return nil }
+        return program
     }
 
     @discardableResult

@@ -1,0 +1,719 @@
+import XCTest
+import AVFoundation
+@testable import FitnessPlaylistApp
+
+@MainActor
+final class EditPreviewControllerTests: XCTestCase {
+    private let graphRate: Double = 48_000
+    private let graphChannels: AVAudioChannelCount = 2
+
+    // MARK: - Fake engine
+
+    private final class FakePlaybackEngine: PlaybackControlling {
+        var onInterruption: ((Interruption) -> Void)?
+        var currentPositionSeconds: Double = 0
+        var currentItemIndex: Int = 0
+        var programDurationSeconds: Double = 0
+
+        var playCount = 0
+        var pauseCount = 0
+        var loadedPrograms: [[ResolvedItem]] = []
+        var loadStartIndices: [Int] = []
+        var startAtCalls: [(itemIndex: Int, positionSeconds: Double)] = []
+        var isPlaying = false
+
+        func load(program: [ResolvedItem], startAt index: Int) {
+            loadedPrograms.append(program)
+            loadStartIndices.append(index)
+            currentItemIndex = index
+            currentPositionSeconds = 0
+            programDurationSeconds = program.reduce(0) { $0 + $1.durationSeconds }
+        }
+
+        func play() {
+            playCount += 1
+            isPlaying = true
+        }
+
+        func pause() {
+            pauseCount += 1
+            isPlaying = false
+        }
+
+        func duck(_ on: Bool) {}
+
+        func jumpToItem(_ index: Int) {
+            currentItemIndex = index
+            currentPositionSeconds = 0
+        }
+
+        func restartCurrentItem() {}
+
+        func startAt(itemIndex: Int, positionSeconds: Double) {
+            startAtCalls.append((itemIndex, positionSeconds))
+            currentItemIndex = itemIndex
+            currentPositionSeconds = positionSeconds
+            isPlaying = false
+        }
+    }
+
+    // MARK: - Fixtures
+
+    private func makePlaylist(autoNormalize: Bool = true) -> Playlist {
+        Playlist(
+            id: UUID(),
+            name: "Class",
+            autoNormalize: autoNormalize,
+            createdAt: Date(timeIntervalSince1970: 0),
+            updatedAt: Date(timeIntervalSince1970: 0)
+        )
+    }
+
+    private func makeTrack(
+        id: UUID = UUID(),
+        durationSeconds: Double = 20,
+        url: URL? = nil,
+        sampleRate: Double = 48_000
+    ) -> Track {
+        let url = url ?? URL(fileURLWithPath: "/tmp/\(id.uuidString).wav")
+        return Track(
+            id: id,
+            contentSHA256: id.uuidString,
+            title: "Track \(id.uuidString.prefix(4))",
+            artist: "Artist",
+            album: nil,
+            year: nil,
+            genre: nil,
+            durationFrames: Int64((durationSeconds * sampleRate).rounded()),
+            sampleRate: sampleRate,
+            channelCount: 2,
+            storageMode: .reference(url),
+            sourcePath: url,
+            status: .present,
+            missingSince: nil,
+            importedAt: Date(timeIntervalSince1970: 0),
+            bpmTag: nil
+        )
+    }
+
+    private func makeEntry(
+        playlistID: UUID,
+        trackID: UUID,
+        position: Int,
+        role: PlaylistEntryRole = .main
+    ) -> PlaylistEntry {
+        PlaylistEntry(
+            id: UUID(),
+            playlistID: playlistID,
+            trackID: trackID,
+            role: role,
+            position: position,
+            titleOverride: nil,
+            subtitle: "",
+            brief: "",
+            join: .crossfade1s
+        )
+    }
+
+    private func makeCut(
+        playlistID: UUID,
+        entryID: UUID,
+        start: Double,
+        end: Double
+    ) -> PlaylistEdit {
+        PlaylistEdit(
+            id: UUID(),
+            playlistID: playlistID,
+            entryID: entryID,
+            kind: .hardCut,
+            startSeconds: start,
+            endSeconds: end,
+            gainDB: 0
+        )
+    }
+
+    private func makeLevel(
+        playlistID: UUID,
+        entryID: UUID,
+        start: Double,
+        end: Double,
+        gainDB: Double
+    ) -> PlaylistEdit {
+        PlaylistEdit(
+            id: UUID(),
+            playlistID: playlistID,
+            entryID: entryID,
+            kind: .level,
+            startSeconds: start,
+            endSeconds: end,
+            gainDB: gainDB
+        )
+    }
+
+    private func makeAnalysis(appliedGainDB: Double) -> AudioAnalysis {
+        AudioAnalysis(
+            contentSHA256: "hash",
+            analyzerVersion: "test",
+            bpmTag: nil,
+            bpmDetected: nil,
+            bpmEffective: nil,
+            bpmState: .unmeasured,
+            bpmLocked: false,
+            octaveAmbiguous: false,
+            integratedLUFS: -20,
+            truePeakDBTP: -10,
+            appliedGainDB: appliedGainDB,
+            peakLimited: false,
+            loudnessShortfallLU: nil
+        )
+    }
+
+    private func buildProgram(
+        playlist: Playlist,
+        entries: [PlaylistEntry],
+        tracks: [Track],
+        edits: [PlaylistEdit] = [],
+        analyses: [UUID: AudioAnalysis] = [:]
+    ) -> PlaybackProgram {
+        PlaybackProgramBuilder.build(
+            playlist: playlist,
+            entries: entries,
+            tracks: Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) }),
+            segments: [:],
+            cues: [],
+            edits: edits,
+            analyses: analyses,
+            skipUnavailable: false
+        )
+    }
+
+    // MARK: - Workspace environment
+
+    private struct WorkspaceEnvironment {
+        let store: LibraryStore
+        let importer: Importer
+        let libraryRepository: LibraryRepository
+        let playlistRepository: PlaylistRepository
+        let root: URL
+    }
+
+    private func makeWorkspaceEnvironment() throws -> WorkspaceEnvironment {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditPreview-\(UUID().uuidString)", isDirectory: true)
+        let libraryRoot = root.appendingPathComponent("Library", isDirectory: true)
+        try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return WorkspaceEnvironment(
+            store: store,
+            importer: Importer(store: store, libraryRoot: libraryRoot),
+            libraryRepository: LibraryRepository(store: store, libraryRoot: libraryRoot),
+            playlistRepository: PlaylistRepository(store: store),
+            root: root
+        )
+    }
+
+    private func writeWAV(seconds: Double, name: String, into environment: WorkspaceEnvironment) throws -> URL {
+        let sampleRate = 48_000
+        let frames = Int((Double(sampleRate) * seconds).rounded())
+        let dataSize = frames * 2
+        var data = Data(capacity: 44 + dataSize)
+
+        func appendLE32(_ value: UInt32) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+        }
+        func appendLE16(_ value: UInt16) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+        }
+
+        data.append(contentsOf: Array("RIFF".utf8))
+        appendLE32(UInt32(36 + dataSize))
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8))
+        appendLE32(16)
+        appendLE16(1)
+        appendLE16(1)
+        appendLE32(UInt32(sampleRate))
+        appendLE32(UInt32(sampleRate * 2))
+        appendLE16(2)
+        appendLE16(16)
+        data.append(contentsOf: Array("data".utf8))
+        appendLE32(UInt32(dataSize))
+
+        var samples = [Int16](repeating: 0, count: frames)
+        for index in 0..<frames {
+            let value = sin(2 * Double.pi * 440 * Double(index) / Double(sampleRate)) * 12_000
+            samples[index] = Int16(value.rounded())
+        }
+        samples.withUnsafeBytes { data.append(contentsOf: $0) }
+
+        let directory = environment.root
+            .appendingPathComponent("source-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    private func importTrack(
+        seconds: Double = 4,
+        into environment: WorkspaceEnvironment
+    ) throws -> Track {
+        let url = try writeWAV(seconds: seconds, name: "track-\(UUID().uuidString).wav", into: environment)
+        return try environment.importer.importFile(at: url, mode: .reference)
+    }
+
+    private func saveSnapshot(
+        playlist: Playlist,
+        entries: [PlaylistEntry],
+        edits: [PlaylistEdit] = [],
+        into environment: WorkspaceEnvironment
+    ) throws {
+        try environment.playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: entries,
+                cues: [],
+                edits: edits,
+                segmentsByTrack: [:]
+            )
+        )
+    }
+
+    private func makeViewModel(
+        playlistID: UUID,
+        environment: WorkspaceEnvironment,
+        engine: FakePlaybackEngine
+    ) -> PlaylistWorkspaceViewModel {
+        PlaylistWorkspaceViewModel(
+            playlistID: playlistID,
+            store: environment.store,
+            repository: environment.libraryRepository,
+            playlistRepository: environment.playlistRepository,
+            playbackEngine: engine
+        )
+    }
+
+    private func insertAnalysis(
+        _ analysis: AudioAnalysis,
+        into environment: WorkspaceEnvironment
+    ) throws {
+        try environment.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO audio_analysis (
+                    content_sha256, analyzer_version, bpm_state,
+                    applied_gain_db, true_peak_dbtp, integrated_lufs, analyzed_at
+                ) VALUES (?, ?, 'unmeasured', ?, ?, ?, 1)
+                """,
+                arguments: [
+                    analysis.contentSHA256,
+                    analysis.analyzerVersion,
+                    analysis.appliedGainDB,
+                    analysis.truePeakDBTP,
+                    analysis.integratedLUFS
+                ]
+            )
+        }
+    }
+
+    // MARK: - Real engine fixture helpers
+
+    private func writeRampWAV(
+        at url: URL,
+        sampleRate: Double,
+        channels: AVAudioChannelCount,
+        frames: AVAudioFrameCount
+    ) throws {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else {
+            XCTFail("Could not allocate fixture buffer")
+            return
+        }
+        buffer.frameLength = frames
+        guard let channelData = buffer.floatChannelData else {
+            XCTFail("Fixture buffer has no float channel data")
+            return
+        }
+        for channel in 0..<Int(channels) {
+            for frame in 0..<Int(frames) {
+                channelData[channel][frame] = Float(frame) / Float(frames)
+            }
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        try file.write(from: buffer)
+    }
+
+    private func makeManualEngine() throws -> PlaybackEngine {
+        let engine = PlaybackEngine()
+        let format = AVAudioFormat(standardFormatWithSampleRate: graphRate, channels: graphChannels)!
+        try engine.enableManualRendering(format: format, maximumFrameCount: 4096)
+        return engine
+    }
+
+    @discardableResult
+    private func render(_ engine: PlaybackEngine, frames: Int) throws -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(standardFormatWithSampleRate: graphRate, channels: graphChannels)!
+        guard let output = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(frames)
+        ) else {
+            XCTFail("Could not allocate output buffer")
+            return AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1)!
+        }
+        output.frameLength = 0
+        var rendered = 0
+        while rendered < frames {
+            let blockFrames = min(4096, frames - rendered)
+            guard let block = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(blockFrames)
+            ) else {
+                XCTFail("Could not allocate render block")
+                return output
+            }
+            let status = try engine.renderOffline(AVAudioFrameCount(blockFrames), to: block)
+            XCTAssertEqual(status, .success)
+            let produced = Int(block.frameLength)
+            guard produced > 0 else { return output }
+            for channel in 0..<Int(format.channelCount) {
+                let destination = output.floatChannelData![channel].advanced(by: rendered)
+                let source = block.floatChannelData![channel]
+                destination.update(from: source, count: produced)
+            }
+            rendered += produced
+        }
+        output.frameLength = AVAudioFrameCount(rendered)
+        return output
+    }
+
+    // MARK: - Tests
+
+    func testPlayPreviewsSelectedEntryFromPlayheadAndStopsAtEnd() {
+        let engine = FakePlaybackEngine()
+        let controller = EditPreviewController(engine: engine)
+        let playlist = makePlaylist()
+        let track = makeTrack(durationSeconds: 20)
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let program = buildProgram(playlist: playlist, entries: [entry], tracks: [track])
+
+        controller.load(program: program, entryID: entry.id, atEffectiveTime: 5)
+
+        XCTAssertEqual(controller.duration, 20, accuracy: 1e-9)
+        XCTAssertEqual(controller.effectivePosition, 5, accuracy: 1e-9)
+        XCTAssertEqual(controller.sourcePosition, 5, accuracy: 1e-9)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(engine.loadedPrograms.last?.count, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 0)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 5, accuracy: 1e-9)
+        XCTAssertEqual(engine.playCount, 0)
+
+        controller.togglePlay()
+        XCTAssertTrue(controller.isPlaying)
+        XCTAssertEqual(engine.playCount, 1)
+        XCTAssertEqual(engine.currentPositionSeconds, 5, accuracy: 1e-9)
+
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 15
+        controller.tickPosition()
+        XCTAssertEqual(controller.effectivePosition, 15, accuracy: 1e-9)
+        XCTAssertEqual(controller.sourcePosition, 15, accuracy: 1e-9)
+        XCTAssertTrue(controller.isPlaying)
+
+        engine.currentPositionSeconds = 20
+        controller.tickPosition()
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.effectivePosition, 20, accuracy: 1e-9)
+        XCTAssertEqual(controller.sourcePosition, 20, accuracy: 1e-9)
+        XCTAssertGreaterThanOrEqual(engine.pauseCount, 1)
+        XCTAssertEqual(engine.playCount, 1, "natural end must not restart playback")
+    }
+
+    func testDoesNotAutoAdvanceToNextEntry() {
+        let engine = FakePlaybackEngine()
+        let controller = EditPreviewController(engine: engine)
+        let playlist = makePlaylist()
+        let trackA = makeTrack(durationSeconds: 10)
+        let trackB = makeTrack(durationSeconds: 10)
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        let program = buildProgram(
+            playlist: playlist,
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB]
+        )
+
+        controller.load(program: program, entryID: entryA.id, atEffectiveTime: 8)
+
+        let loaded = engine.loadedPrograms.last ?? []
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertTrue(loaded.allSatisfy { $0.sourceItemID == entryA.id })
+        XCTAssertEqual(controller.duration, 10, accuracy: 1e-9)
+
+        controller.togglePlay()
+        XCTAssertEqual(engine.playCount, 1)
+
+        // The engine reports moving past the selected entry's chunk boundary.
+        engine.currentItemIndex = loaded.count
+        engine.currentPositionSeconds = 0
+        controller.tickPosition()
+
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.effectivePosition, controller.duration, accuracy: 1e-9)
+        XCTAssertEqual(controller.sourcePosition, 10, accuracy: 1e-9)
+        XCTAssertEqual(engine.playCount, 1)
+        XCTAssertTrue(engine.loadedPrograms.last?.allSatisfy { $0.sourceItemID == entryA.id } ?? false)
+    }
+
+    func testSeekEffectiveMapsToSourceAndSnapsOutOfCut() {
+        let engine = FakePlaybackEngine()
+        let controller = EditPreviewController(engine: engine)
+        let playlist = makePlaylist()
+        let track = makeTrack(durationSeconds: 20)
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlist.id, entryID: entry.id, start: 5, end: 10)
+        let program = buildProgram(
+            playlist: playlist,
+            entries: [entry],
+            tracks: [track],
+            edits: [cut]
+        )
+
+        controller.load(program: program, entryID: entry.id, atEffectiveTime: 0)
+        XCTAssertEqual(controller.duration, 15, accuracy: 1e-9)
+        XCTAssertEqual(engine.loadedPrograms.last?.count, 2)
+
+        controller.seek(effectiveTime: 5)
+        XCTAssertEqual(controller.effectivePosition, 5, accuracy: 1e-9)
+        XCTAssertEqual(controller.sourcePosition, 10, accuracy: 1e-9, "cut start jumps to cut end")
+        XCTAssertFalse(controller.sourcePosition > 5 && controller.sourcePosition < 10)
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 0, accuracy: 1e-9)
+
+        controller.seek(effectiveTime: 12)
+        XCTAssertEqual(controller.sourcePosition, 17, accuracy: 1e-9)
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 7, accuracy: 1e-9)
+
+        controller.seek(effectiveTime: 2)
+        XCTAssertEqual(controller.sourcePosition, 2, accuracy: 1e-9)
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 0)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 2, accuracy: 1e-9)
+
+        // Source-time scrubbing into the cut also snaps to a playable edge.
+        controller.seek(toSourceTime: 9)
+        XCTAssertEqual(controller.sourcePosition, 10, accuracy: 1e-9)
+        XCTAssertEqual(controller.effectivePosition, 5, accuracy: 1e-9)
+        XCTAssertFalse(controller.sourcePosition > 5 && controller.sourcePosition < 10)
+    }
+
+    func testSelectedEntryChangeLoadsPausedAtZero() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let trackA = try importTrack(seconds: 4, into: environment)
+        let trackB = try importTrack(seconds: 2, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        try saveSnapshot(playlist: playlist, entries: [entryA, entryB], into: environment)
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        XCTAssertEqual(viewModel.editPreview.duration, 0, accuracy: 1e-9)
+
+        viewModel.selectEntry(id: entryA.id)
+        XCTAssertEqual(viewModel.editPreview.duration, 4, accuracy: 0.01)
+        XCTAssertEqual(viewModel.editPreview.effectivePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.sourcePosition, 0, accuracy: 1e-9)
+        XCTAssertFalse(viewModel.editPreview.isPlaying)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertEqual(engine.playCount, 0)
+        XCTAssertTrue(engine.loadedPrograms.last?.allSatisfy { $0.sourceItemID == entryA.id } ?? false)
+
+        viewModel.editPreview.togglePlay()
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+        XCTAssertEqual(engine.playCount, 1)
+
+        viewModel.selectEntry(id: entryB.id)
+
+        XCTAssertEqual(viewModel.selectedEntryID, entryB.id)
+        XCTAssertFalse(viewModel.editPreview.isPlaying)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertEqual(viewModel.editPreview.effectivePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.sourcePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.duration, 2, accuracy: 0.01)
+        XCTAssertEqual(engine.playCount, 1, "selection change must never autoplay")
+        XCTAssertGreaterThanOrEqual(engine.pauseCount, 1)
+        XCTAssertTrue(engine.loadedPrograms.last?.allSatisfy { $0.sourceItemID == entryB.id } ?? false)
+    }
+
+    func testLeavingEditModePausesPreview() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let track = try importTrack(seconds: 4, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        try saveSnapshot(playlist: playlist, entries: [entry], into: environment)
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        viewModel.selectEntry(id: entry.id)
+        viewModel.editPreview.seek(effectiveTime: 1)
+        viewModel.editPreview.togglePlay()
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+
+        viewModel.mode = .live
+
+        XCTAssertFalse(viewModel.editPreview.isPlaying)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertGreaterThanOrEqual(engine.pauseCount, 1)
+        XCTAssertEqual(viewModel.selectedEntryID, entry.id)
+        XCTAssertEqual(viewModel.editPreview.effectivePosition, 1, accuracy: 0.01)
+    }
+
+    func testPreviewProgramUsesAutoNormalizeAndLevelGains() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let track = try importTrack(seconds: 4, into: environment)
+        var analysis = makeAnalysis(appliedGainDB: -6)
+        analysis.contentSHA256 = track.contentSHA256
+        try insertAnalysis(analysis, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let level = makeLevel(
+            playlistID: playlist.id,
+            entryID: entry.id,
+            start: 1,
+            end: 2,
+            gainDB: 3
+        )
+        try saveSnapshot(
+            playlist: playlist,
+            entries: [entry],
+            edits: [level],
+            into: environment
+        )
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        viewModel.selectEntry(id: entry.id)
+
+        let normalizedChunks = engine.loadedPrograms.last ?? []
+        XCTAssertEqual(normalizedChunks.count, 3)
+        XCTAssertEqual(normalizedChunks.map(\.gainDB), [-6, -3, -6])
+        XCTAssertEqual(normalizedChunks.map(\.durationSeconds)[0], 1, accuracy: 0.01)
+        XCTAssertEqual(normalizedChunks.map(\.durationSeconds)[1], 1, accuracy: 0.01)
+        XCTAssertEqual(normalizedChunks.map(\.durationSeconds)[2], 2, accuracy: 0.01)
+
+        XCTAssertTrue(viewModel.setAutoNormalize(false))
+
+        let unnormalizedChunks = engine.loadedPrograms.last ?? []
+        XCTAssertEqual(unnormalizedChunks.map(\.gainDB), [0, 3, 0])
+    }
+
+    func testPositionAdvancesThroughCutChunksWithoutPlayingCutFrames() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditPreviewEngine-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("ramp.wav")
+        try writeRampWAV(at: url, sampleRate: 48_000, channels: 2, frames: 4_800)
+
+        let playlist = makePlaylist()
+        let track = makeTrack(
+            durationSeconds: 0.1,
+            url: url
+        )
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlist.id, entryID: entry.id, start: 0.02, end: 0.04)
+        let program = buildProgram(
+            playlist: playlist,
+            entries: [entry],
+            tracks: [track],
+            edits: [cut]
+        )
+        XCTAssertEqual(program.items.count, 2)
+        XCTAssertEqual(program.items[0].inFrame, 0)
+        XCTAssertEqual(program.items[0].outFrame, 960)
+        XCTAssertEqual(program.items[1].inFrame, 1_920)
+        XCTAssertEqual(program.items[1].outFrame, 4_800)
+
+        let engine = try makeManualEngine()
+        let controller = EditPreviewController(engine: engine)
+        controller.load(program: program, entryID: entry.id, atEffectiveTime: 0)
+        XCTAssertEqual(controller.duration, 0.08, accuracy: 1e-9)
+
+        controller.togglePlay()
+        XCTAssertTrue(controller.isPlaying)
+
+        let output = try render(engine, frames: 1_440)
+        controller.tickPosition()
+
+        XCTAssertEqual(controller.effectivePosition, 0.03, accuracy: 0.002)
+        XCTAssertEqual(controller.sourcePosition, 0.05, accuracy: 0.002)
+        XCTAssertFalse(controller.sourcePosition > 0.02 && controller.sourcePosition < 0.04)
+
+        let samples = output.floatChannelData![0]
+        XCTAssertEqual(Double(samples[0]), 0, accuracy: 0.01)
+        XCTAssertEqual(Double(samples[959]), 959.0 / 4_800.0, accuracy: 0.01)
+        XCTAssertEqual(
+            Double(samples[960]),
+            1_920.0 / 4_800.0,
+            accuracy: 0.01,
+            "cut frames 960..<1920 must not be played"
+        )
+        controller.pause()
+    }
+
+    func testPreviousNextSelectionDoesNotStartPlayback() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let trackA = try importTrack(seconds: 3, into: environment)
+        let trackB = try importTrack(seconds: 4, into: environment)
+        let trackC = try importTrack(seconds: 5, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        let entryC = makeEntry(playlistID: playlist.id, trackID: trackC.id, position: 2)
+        try saveSnapshot(
+            playlist: playlist,
+            entries: [entryA, entryB, entryC],
+            into: environment
+        )
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        viewModel.selectEntry(id: entryB.id)
+        viewModel.editPreview.togglePlay()
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+        XCTAssertEqual(engine.playCount, 1)
+
+        viewModel.selectNextEntry()
+
+        XCTAssertEqual(viewModel.selectedEntryID, entryC.id)
+        XCTAssertFalse(viewModel.editPreview.isPlaying)
+        XCTAssertEqual(viewModel.editPreview.effectivePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.sourcePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.duration, 5, accuracy: 0.01)
+        XCTAssertEqual(engine.playCount, 1, "Next selects without playing")
+        XCTAssertFalse(engine.isPlaying)
+
+        viewModel.selectPreviousEntry()
+
+        XCTAssertEqual(viewModel.selectedEntryID, entryB.id)
+        XCTAssertFalse(viewModel.editPreview.isPlaying)
+        XCTAssertEqual(viewModel.editPreview.effectivePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.sourcePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.editPreview.duration, 4, accuracy: 0.01)
+        XCTAssertEqual(engine.playCount, 1, "Previous selects without playing")
+        XCTAssertFalse(engine.isPlaying)
+    }
+}
