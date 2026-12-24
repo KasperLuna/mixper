@@ -154,10 +154,10 @@ final class WaveformCanvasView: NSView {
         center.stroke()
 
         for band in overlay.segments {
-            drawSegmentBand(band, geometry: geometry)
+            drawSegmentRegion(band, geometry: geometry)
         }
         for level in overlay.levelSpans {
-            drawLevelSpan(level, geometry: geometry)
+            drawLevelRegion(level, geometry: geometry)
         }
         drawPeaks()
         for cut in overlay.cutSpans {
@@ -165,6 +165,12 @@ final class WaveformCanvasView: NSView {
         }
         if let selection = viewModel.selection {
             drawSelection(selection, geometry: geometry)
+        }
+        for band in overlay.segments {
+            drawSegmentLabel(band, geometry: geometry)
+        }
+        for level in overlay.levelSpans {
+            drawLevelBadge(level, geometry: geometry)
         }
         if !viewModel.isWaveformReady {
             let pendingRect = NSRect(
@@ -210,15 +216,19 @@ final class WaveformCanvasView: NSView {
         }
     }
 
-    private func drawSegmentBand(_ band: WaveformOverlay.SegmentBand, geometry: WaveformGeometry) {
+    private func segmentRect(for band: WaveformOverlay.SegmentBand, geometry: WaveformGeometry) -> NSRect {
         let startX = x(forSeconds: band.range.start, geometry: geometry)
         let endX = x(forSeconds: band.range.end, geometry: geometry)
-        let rect = NSRect(
+        return NSRect(
             x: min(startX, endX),
             y: 1,
             width: max(abs(endX - startX), 2),
             height: bounds.height - 2
         )
+    }
+
+    private func drawSegmentRegion(_ band: WaveformOverlay.SegmentBand, geometry: WaveformGeometry) {
+        let rect = segmentRect(for: band, geometry: geometry)
         let color = band.tag.displayColor
         color.withAlphaComponent(0.22).setFill()
         NSBezierPath(rect: rect).fill()
@@ -226,6 +236,10 @@ final class WaveformCanvasView: NSView {
         let outline = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
         outline.lineWidth = 1.5
         outline.stroke()
+    }
+
+    private func drawSegmentLabel(_ band: WaveformOverlay.SegmentBand, geometry: WaveformGeometry) {
+        let rect = segmentRect(for: band, geometry: geometry)
         let labelRect = NSRect(
             x: rect.minX + 4,
             y: bounds.height - 17,
@@ -235,15 +249,19 @@ final class WaveformCanvasView: NSView {
         drawText("\(band.tag.label) · \(band.name)", in: labelRect, color: .labelColor)
     }
 
-    private func drawLevelSpan(_ level: WaveformOverlay.LevelSpan, geometry: WaveformGeometry) {
+    private func levelRect(for level: WaveformOverlay.LevelSpan, geometry: WaveformGeometry) -> NSRect {
         let startX = x(forSeconds: level.range.start, geometry: geometry)
         let endX = x(forSeconds: level.range.end, geometry: geometry)
-        let rect = NSRect(
+        return NSRect(
             x: min(startX, endX),
             y: 2,
             width: max(abs(endX - startX), 2),
             height: bounds.height - 4
         )
+    }
+
+    private func drawLevelRegion(_ level: WaveformOverlay.LevelSpan, geometry: WaveformGeometry) {
+        let rect = levelRect(for: level, geometry: geometry)
         let color = NSColor.systemTeal
         color.withAlphaComponent(0.12).setFill()
         NSBezierPath(rect: rect).fill()
@@ -255,7 +273,10 @@ final class WaveformCanvasView: NSView {
         region.move(to: NSPoint(x: rect.maxX, y: rect.minY))
         region.line(to: NSPoint(x: rect.maxX, y: rect.maxY))
         region.stroke()
+    }
 
+    private func drawLevelBadge(_ level: WaveformOverlay.LevelSpan, geometry: WaveformGeometry) {
+        let rect = levelRect(for: level, geometry: geometry)
         let label = String(format: "%+.1f dB", level.gainDB)
         let font = NSFont.systemFont(ofSize: 10, weight: .semibold)
         let textSize = (label as NSString).size(withAttributes: [.font: font])
@@ -274,7 +295,7 @@ final class WaveformCanvasView: NSView {
         NSColor.controlBackgroundColor.withAlphaComponent(0.92).setFill()
         let badge = NSBezierPath(roundedRect: badgeRect, xRadius: 4, yRadius: 4)
         badge.fill()
-        color.withAlphaComponent(0.9).setStroke()
+        NSColor.systemTeal.withAlphaComponent(0.9).setStroke()
         badge.lineWidth = 1
         badge.stroke()
         drawText(label, in: badgeRect.insetBy(dx: 5, dy: 2), color: .labelColor, font: font)
