@@ -1,5 +1,7 @@
 # Song Cue Sheets, Three-Pane Build, Live Traversal Implementation Plan
 
+> **Superseded** by `docs/superpowers/plans/2026-12-25-track-library-playlist-workspace.md`. Retained as history only.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add per-song cue sheets, a three-pane Build workspace, and a continuously scrolling whole-class Live view with file reveal, per `docs/superpowers/specs/2026-12-24-song-cue-sheets-live-traversal-design.md`.

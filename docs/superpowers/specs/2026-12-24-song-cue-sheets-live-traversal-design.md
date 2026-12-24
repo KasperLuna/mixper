@@ -1,7 +1,9 @@
 # Song cue sheets, three-pane Build, and whole-class Live traversal
 
+> **Superseded** by `docs/superpowers/specs/2026-12-25-track-library-playlist-workspace-design.md` (shared understanding confirmed 2026-12-25). This document is retained as history only.
+
 Date: 2026-12-24
-Status: Draft for approval
+Status: Superseded
 Related: `docs/superpowers/specs/2026-12-13-fitness-playlist-design.md`,
 `docs/superpowers/plans/2026-12-13-fitness-playlist-v1.md`, demo reference
 `Class player demo.html` (meeting capture, not shipped).
