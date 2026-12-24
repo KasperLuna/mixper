@@ -130,7 +130,9 @@ final class TrackInspectorViewModel: ObservableObject {
                 segments = []
                 peaks = nil
                 errorMessage = "Track not found."
+                selectedSegmentID = nil
                 syncWaveform()
+                waveformEditor.clearSelection()
                 return
             }
             track = loadedTrack
@@ -145,10 +147,27 @@ final class TrackInspectorViewModel: ObservableObject {
         } catch {
             errorMessage = "Could not load Track: \(error.localizedDescription)"
         }
+        syncWaveform()
+        reconcileSelection()
+    }
+
+    /// Keeps the waveform highlight/UUID aligned with the currently persisted
+    /// Segments. A deleted or externally-removed Segment can no longer leave a
+    /// stale selected range behind for the add-Segment action.
+    private func reconcileSelection() {
         if let selectedSegmentID, !segments.contains(where: { $0.id == selectedSegmentID }) {
             self.selectedSegmentID = nil
         }
-        syncWaveform()
+        guard let selection = waveformEditor.selection else { return }
+        if let match = segments.first(where: {
+            abs($0.startSeconds - selection.start) < 0.05
+                && abs($0.endSeconds - selection.end) < 0.05
+        }) {
+            selectedSegmentID = match.id
+        } else {
+            selectedSegmentID = nil
+            waveformEditor.clearSelection()
+        }
     }
 
     private func syncWaveform() {
@@ -267,10 +286,6 @@ final class TrackInspectorViewModel: ObservableObject {
     func deleteSegment(segmentID: UUID) {
         updateSegments { segments in
             segments.removeAll { $0.id == segmentID }
-        }
-        if selectedSegmentID == segmentID {
-            selectedSegmentID = nil
-            waveformEditor.clearSelection()
         }
     }
 

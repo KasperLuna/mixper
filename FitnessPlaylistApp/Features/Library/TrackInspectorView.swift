@@ -63,8 +63,8 @@ struct TrackInspectorView: View {
         .frame(minWidth: 620, idealWidth: 680, minHeight: 620, idealHeight: 720)
         .onChange(of: viewModel.track) { _, _ in syncDrafts() }
         .onChange(of: viewModel.analysis) { _, _ in syncBPMLater() }
-        .onReceive(viewModel.waveformEditor.$selection) { selection in
-            handleSelectionChange(selection)
+        .onReceive(viewModel.waveformEditor.$selectionDragCompleted) { request in
+            handleCompletedDrag(request)
         }
         .alert(
             "Rename Segment",
@@ -561,25 +561,18 @@ struct TrackInspectorView: View {
         viewModel.setManualBPM(value)
     }
 
-    private func handleSelectionChange(_ selection: TimeRange?) {
-        guard let selection, selection.duration > 0 else { return }
-        let matchesExisting = viewModel.segments.contains { segment in
-            abs(segment.startSeconds - selection.start) < 0.05
-                && abs(segment.endSeconds - selection.end) < 0.05
-        }
-        if matchesExisting {
-            if let selectedID = viewModel.segments.first(where: {
-                abs($0.startSeconds - selection.start) < 0.05
-                    && abs($0.endSeconds - selection.end) < 0.05
-            })?.id {
-                viewModel.selectedSegmentID = selectedID
-            }
-            segmentDraft = nil
+    private func handleCompletedDrag(_ request: SelectionRequest?) {
+        guard let request, request.range.duration > 0 else { return }
+        let selection = request.range
+        if let existingID = viewModel.segments.first(where: {
+            abs($0.startSeconds - selection.start) < 0.05
+                && abs($0.endSeconds - selection.end) < 0.05
+        })?.id {
+            viewModel.selectedSegmentID = existingID
             return
         }
-        if segmentDraft?.range != selection {
-            segmentDraft = SegmentDraft(range: selection)
-        }
+        guard segmentDraft == nil else { return }
+        segmentDraft = SegmentDraft(range: selection)
     }
 
     // MARK: - Formatting

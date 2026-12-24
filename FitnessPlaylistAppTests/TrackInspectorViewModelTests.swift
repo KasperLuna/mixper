@@ -88,6 +88,36 @@ final class TrackInspectorViewModelTests: XCTestCase {
         }
     }
 
+    private func insertPeaks(into store: LibraryStore, track: Track) throws {
+        let data = WaveformPeaks.encode(
+            minima: [Int16](repeating: -1000, count: 100),
+            maxima: [Int16](repeating: 1000, count: 100)
+        )
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO waveform_peaks (
+                    content_sha256, resolved_peaks_per_second, channels,
+                    encoding, data, generated_from_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(content_sha256, resolved_peaks_per_second) DO UPDATE SET
+                    channels = excluded.channels,
+                    encoding = excluded.encoding,
+                    data = excluded.data,
+                    generated_from_sha256 = excluded.generated_from_sha256
+                """,
+                arguments: [
+                    track.contentSHA256,
+                    WaveformPeaks.defaultPeaksPerSecond,
+                    1,
+                    WaveformPeaks.encoding,
+                    data,
+                    track.contentSHA256
+                ]
+            )
+        }
+    }
+
     private func duration(of track: Track) -> Double {
         Double(track.durationFrames) / track.sampleRate
     }
@@ -343,5 +373,94 @@ final class TrackInspectorViewModelTests: XCTestCase {
             "Segments are shared by every Playlist that uses this Track."
         )
         XCTAssertTrue(fromPlaylist.focusOnSegments)
+    }
+
+    func testDeletingSelectedSegmentClearsWaveformSelection() throws {
+        let env = try makeEnvironment()
+        let source = try sourceFixture("tone.wav", into: env)
+        let track = try env.importer.importFile(at: source, mode: .reference)
+        let total = duration(of: track)
+        let segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: total * 0.2,
+            endSeconds: total * 0.4,
+            name: "Build",
+            tag: .build
+        )
+        try env.libraryRepository.saveSegments(trackID: track.id, segments: [segment])
+
+        let vm = makeInspector(environment: env, trackID: track.id)
+        vm.selectSegment(id: segment.id)
+        XCTAssertEqual(vm.selectedSegmentID, segment.id)
+        XCTAssertEqual(
+            vm.waveformEditor.selection,
+            TimeRange(start: segment.startSeconds, end: segment.endSeconds)
+        )
+
+        vm.deleteSegment(segmentID: segment.id)
+
+        XCTAssertTrue(vm.segments.isEmpty)
+        XCTAssertNil(vm.selectedSegmentID)
+        XCTAssertNil(vm.waveformEditor.selection)
+        XCTAssertNil(vm.waveformEditor.selectionDragCompleted)
+        XCTAssertNil(vm.waveformEditor.selectionPopover)
+    }
+
+    func testReloadWhenTrackNotFoundClearsSelection() throws {
+        let env = try makeEnvironment()
+        let source = try sourceFixture("tone.wav", into: env)
+        let track = try env.importer.importFile(at: source, mode: .reference)
+        let total = duration(of: track)
+        let segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: total * 0.1,
+            endSeconds: total * 0.3,
+            name: "Drop",
+            tag: .drop
+        )
+        try env.libraryRepository.saveSegments(trackID: track.id, segments: [segment])
+
+        let vm = makeInspector(environment: env, trackID: track.id)
+        vm.selectSegment(id: segment.id)
+        XCTAssertNotNil(vm.waveformEditor.selection)
+
+        try env.store.dbWriter.write { db in
+            try db.execute(
+                sql: "DELETE FROM track WHERE id = ?",
+                arguments: [track.id.uuidString]
+            )
+        }
+        vm.reload()
+
+        XCTAssertNil(vm.track)
+        XCTAssertNil(vm.selectedSegmentID)
+        XCTAssertNil(vm.waveformEditor.selection)
+        XCTAssertNil(vm.waveformEditor.selectionDragCompleted)
+        XCTAssertNil(vm.waveformEditor.selectionPopover)
+    }
+
+    func testDragCompletionEventWaitsForPointerUp() throws {
+        let env = try makeEnvironment()
+        let source = try sourceFixture("tone.wav", into: env)
+        let track = try env.importer.importFile(at: source, mode: .reference)
+        try insertPeaks(into: env.store, track: track)
+
+        let vm = makeInspector(environment: env, trackID: track.id)
+        XCTAssertTrue(vm.waveformEditor.isWaveformReady)
+        var longTrack = track
+        longTrack.durationFrames = Int64(track.sampleRate * 100)
+        vm.waveformEditor.track = longTrack
+
+        vm.waveformEditor.pointerDown(atNormalizedX: 0.2)
+        vm.waveformEditor.pointerMove(toNormalizedX: 0.6)
+        XCTAssertNotNil(vm.waveformEditor.selection)
+        XCTAssertNil(vm.waveformEditor.selectionDragCompleted)
+
+        vm.waveformEditor.pointerUp(atNormalizedX: 0.6)
+        let completed = try XCTUnwrap(vm.waveformEditor.selectionDragCompleted)
+        XCTAssertEqual(completed.range, vm.waveformEditor.selection)
+        XCTAssertNil(vm.waveformEditor.selectionPopover)
     }
 }

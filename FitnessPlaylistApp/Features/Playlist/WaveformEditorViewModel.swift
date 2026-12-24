@@ -31,6 +31,10 @@ final class WaveformEditorViewModel: ObservableObject {
     @Published var edits: [PlaylistEdit]
     @Published var playheadSourceSeconds: Double
     @Published var selection: TimeRange?
+    /// Emitted only when a drag selection finishes (`pointerUp`), never during
+    /// `pointerMove`. Segment-only consumers use this to open their draft UI
+    /// after the drag completes; playlist mode also sets `selectionPopover`.
+    @Published var selectionDragCompleted: SelectionRequest?
     @Published var interactionMode: InteractionMode
     @Published var selectionPopover: SelectionRequest?
     @Published var isReadOnly: Bool
@@ -101,6 +105,7 @@ final class WaveformEditorViewModel: ObservableObject {
         dragAnchorNormalizedX = x
         selection = nil
         selectionPopover = nil
+        selectionDragCompleted = nil
         playheadSourceSeconds = sourceTimeForScrub(atNormalizedX: x)
     }
 
@@ -127,6 +132,7 @@ final class WaveformEditorViewModel: ObservableObject {
         guard let anchorX = dragAnchorNormalizedX else {
             selection = nil
             selectionPopover = nil
+            selectionDragCompleted = nil
             playheadSourceSeconds = sourceTimeForScrub(atNormalizedX: x)
             return
         }
@@ -134,15 +140,18 @@ final class WaveformEditorViewModel: ObservableObject {
         dragAnchorNormalizedX = nil
         if range.duration >= WaveformGeometry.selectionThresholdSeconds {
             selection = range
+            let anchor = min(max((anchorX + x) / 2, 0), 1)
+            let request = SelectionRequest(range: range, anchorNormalizedX: anchor)
             if interactionMode == .playlist {
-                let anchor = min(max((anchorX + x) / 2, 0), 1)
-                selectionPopover = SelectionRequest(range: range, anchorNormalizedX: anchor)
+                selectionPopover = request
             } else {
                 selectionPopover = nil
             }
+            selectionDragCompleted = request
         } else {
             selection = nil
             selectionPopover = nil
+            selectionDragCompleted = nil
             playheadSourceSeconds = sourceTimeForScrub(atNormalizedX: x)
         }
     }
@@ -151,6 +160,7 @@ final class WaveformEditorViewModel: ObservableObject {
         dragAnchorNormalizedX = nil
         selection = nil
         selectionPopover = nil
+        selectionDragCompleted = nil
     }
 
     @discardableResult
@@ -165,6 +175,7 @@ final class WaveformEditorViewModel: ObservableObject {
         }
         selection = TimeRange(start: segment.startSeconds, end: segment.endSeconds)
         selectionPopover = nil
+        selectionDragCompleted = nil
         return segment
     }
 
