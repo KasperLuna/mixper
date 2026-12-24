@@ -1032,6 +1032,166 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(live.currentSourceSeconds, 20, accuracy: 0.01)
     }
 
+    func testLiveReentryRebuildsPlanWhenSecondTrackBecomesUnavailable() throws {
+        let env = try makeEnvironment()
+        let trackA = try importTrack(seconds: 4, frequency: 220, into: env)
+        let trackB = try importTrack(seconds: 4, frequency: 330, into: env)
+        let trackC = try importTrack(seconds: 4, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let hardCut = Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        let mainA = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackA.id,
+            position: 0,
+            join: hardCut
+        )
+        let mainB = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackB.id,
+            position: 1,
+            join: hardCut
+        )
+        let mainC = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackC.id,
+            position: 2,
+            join: hardCut
+        )
+        try save(playlist: playlist, entries: [mainA, mainB, mainC], into: env)
+        try env.libraryRepository.markTrackDeleted(id: trackB.id)
+
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        vm.reload()
+        vm.requestLiveMode()
+        let firstDialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertEqual(firstDialog.unavailableEntries.map(\.entryID), [mainB.id])
+        vm.continueWithoutUnavailable()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        XCTAssertEqual(live.cautionUnavailableCount, 1)
+        XCTAssertEqual(
+            live.info.traversal.entry(forEntryID: mainC.id)?.isTombstone,
+            false
+        )
+        XCTAssertEqual(
+            live.info.traversal.entry(forEntryID: mainC.id)?.programItemIndices.isEmpty,
+            false
+        )
+        XCTAssertEqual(engine.playCount, 0)
+
+        live.onUnlock?()
+        XCTAssertEqual(vm.mode, .edit)
+
+        // A second Track becomes unavailable while the session already had
+        // skipUnavailable == true; the next Live entry must rebuild the plan.
+        try env.libraryRepository.markTrackDeleted(id: trackC.id)
+        vm.reload()
+        vm.requestLiveMode()
+        let secondDialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertEqual(
+            secondDialog.unavailableEntries.map(\.entryID),
+            [mainB.id, mainC.id]
+        )
+        XCTAssertTrue(secondDialog.canContinueWithoutUnavailable)
+        vm.continueWithoutUnavailable()
+
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertTrue(vm.liveViewModel === live)
+        XCTAssertEqual(live.cautionUnavailableCount, 2)
+        let traversal = live.info.traversal
+        XCTAssertEqual(
+            traversal.entries.map(\.id),
+            [mainA.id, mainB.id, mainC.id],
+            "skipped tombstones stay in the Live list"
+        )
+        XCTAssertEqual(traversal.entry(forEntryID: mainB.id)?.isSkipped, true)
+        let skippedC = try XCTUnwrap(traversal.entry(forEntryID: mainC.id))
+        XCTAssertTrue(skippedC.isTombstone)
+        XCTAssertTrue(skippedC.isSkipped)
+        XCTAssertTrue(
+            skippedC.programItemIndices.isEmpty,
+            "rebuilt plan must stop referencing the newly unavailable Track"
+        )
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertEqual(engine.playCount, 0)
+    }
+
+    func testLiveReentryRebuildsPlanWhenSkippedTrackBecomesAvailable() throws {
+        let env = try makeEnvironment()
+        let trackA = try importTrack(seconds: 4, frequency: 220, into: env)
+        let trackB = try importTrack(seconds: 4, frequency: 330, into: env)
+        let trackC = try importTrack(seconds: 4, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let hardCut = Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        let mainA = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackA.id,
+            position: 0,
+            join: hardCut
+        )
+        let mainB = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackB.id,
+            position: 1,
+            join: hardCut
+        )
+        let mainC = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackC.id,
+            position: 2,
+            join: hardCut
+        )
+        try save(playlist: playlist, entries: [mainA, mainB, mainC], into: env)
+        try env.libraryRepository.markTrackDeleted(id: trackB.id)
+        try env.libraryRepository.markTrackDeleted(id: trackC.id)
+
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        vm.reload()
+        vm.requestLiveMode()
+        let firstDialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertEqual(
+            firstDialog.unavailableEntries.map(\.entryID),
+            [mainB.id, mainC.id]
+        )
+        vm.continueWithoutUnavailable()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        XCTAssertEqual(live.cautionUnavailableCount, 2)
+        XCTAssertTrue(live.info.traversal.entry(forEntryID: mainC.id)?.isSkipped == true)
+
+        live.onUnlock?()
+        XCTAssertEqual(vm.mode, .edit)
+
+        // Relink skipped Track C while still skipping Track B.
+        let sourceC = try XCTUnwrap(vm.track(forTrackID: trackC.id)?.sourcePath)
+        try env.libraryRepository.updateTrackAfterLocate(
+            id: trackC.id,
+            url: sourceC,
+            mode: .reference
+        )
+        vm.reload()
+        vm.requestLiveMode()
+        let secondDialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertEqual(secondDialog.unavailableEntries.map(\.entryID), [mainB.id])
+        vm.continueWithoutUnavailable()
+
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertTrue(vm.liveViewModel === live)
+        XCTAssertEqual(live.cautionUnavailableCount, 1)
+        let traversal = live.info.traversal
+        XCTAssertEqual(traversal.entries.map(\.id), [mainA.id, mainB.id, mainC.id])
+        let relinkedC = try XCTUnwrap(traversal.entry(forEntryID: mainC.id))
+        XCTAssertFalse(relinkedC.isTombstone)
+        XCTAssertFalse(relinkedC.isSkipped)
+        XCTAssertFalse(
+            relinkedC.programItemIndices.isEmpty,
+            "rebuilt plan must include the Track that became available again"
+        )
+        XCTAssertEqual(traversal.entry(forEntryID: mainB.id)?.isSkipped, true)
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertEqual(engine.playCount, 0)
+    }
+
     func testCueTimestampLabelsShowInCutAndEffectiveShift() throws {
         let env = try makeEnvironment()
         let track = try importTrack(seconds: 8, frequency: 440, into: env)

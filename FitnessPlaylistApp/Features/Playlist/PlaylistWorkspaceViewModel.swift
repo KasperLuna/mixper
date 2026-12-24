@@ -286,7 +286,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private var waveformPlayheadCancellable: AnyCancellable?
     private var previewSourceCancellable: AnyCancellable?
     private var isSyncingPlayhead = false
-    private var livePlanSnapshot: PlaylistSnapshot?
+    private var livePlanProgram: PlaybackProgram?
+    private var livePlanTraversal: LiveTraversal?
+    private var livePlanPlaylistName: String?
     private var livePlanSkipUnavailable: Bool?
     private var editReturnBaseline: (entryID: UUID, sourceSeconds: Double)?
 
@@ -2038,7 +2040,12 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             return
         }
         let hadLiveSession = liveViewModel != nil
-        let planChanged = livePlanSnapshot != snapshot
+        // Compare the rebuilt program/traversal, not only the Playlist snapshot:
+        // Track availability/status (deleted, missing, relinked) lives outside
+        // the snapshot, so skip/relink changes must still invalidate the plan.
+        let planChanged = livePlanProgram != plan.program
+            || livePlanTraversal != plan.traversal
+            || livePlanPlaylistName != plan.playlistName
             || livePlanSkipUnavailable != skipUnavailable
         let live: LiveViewModel
         if let existing = liveViewModel {
@@ -2053,7 +2060,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             }
             liveViewModel = live
         }
-        livePlanSnapshot = snapshot
+        livePlanProgram = plan.program
+        livePlanTraversal = plan.traversal
+        livePlanPlaylistName = plan.playlistName
         livePlanSkipUnavailable = skipUnavailable
 
         let baselineUnchanged: Bool = {

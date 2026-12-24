@@ -111,6 +111,16 @@ final class LiveTests: XCTestCase {
         func stopTicking() {}
     }
 
+    private final class PeakLoaderBox {
+        var peaks: WaveformPeaks?
+        var calls = 0
+
+        func load(_ track: Track) -> WaveformPeaks? {
+            calls += 1
+            return peaks
+        }
+    }
+
     // MARK: - Fixtures
 
     private func makeTrack(
@@ -185,6 +195,36 @@ final class LiveTests: XCTestCase {
             startSeconds: start,
             endSeconds: end,
             gainDB: 0
+        )
+    }
+
+    private func makeLiveEntry(
+        entry: PlaylistEntry,
+        track: Track,
+        cues: [PlaylistCue] = [],
+        segments: [TrackSegment] = [],
+        edits: [PlaylistEdit] = [],
+        isTombstone: Bool
+    ) -> LiveEntry {
+        let duration = Double(max(track.durationFrames, 0)) / max(track.sampleRate, 1)
+        let mapping = PlaylistTiming.mapping(trackDuration: duration, edits: edits)
+        return LiveEntry(
+            id: entry.id,
+            entry: entry,
+            track: track,
+            title: track.title,
+            subtitle: entry.subtitle,
+            brief: entry.brief,
+            role: entry.role,
+            effectiveDuration: mapping.effectiveDuration,
+            cues: [],
+            sourceCues: cues,
+            segments: segments,
+            edits: edits,
+            sourceMapping: mapping,
+            programItemIndices: [],
+            isTombstone: isTombstone,
+            isSkipped: isTombstone
         )
     }
 
@@ -638,6 +678,199 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(heldState.banner.kind, .interruption)
         XCTAssertTrue(heldState.banner.isAlarm)
         XCTAssertTrue(heldState.banner.message?.contains("device") ?? false)
+    }
+
+    func testHoldGestureLatchesUntilRelease() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 0)
+        var hold = LiveHoldGestureState()
+        hold.begin(at: t0)
+        XCTAssertTrue(hold.isPressed)
+        XCTAssertFalse(hold.advance(to: t0.addingTimeInterval(0.5), duration: 0.6))
+        XCTAssertEqual(hold.progress, 0.5 / 0.6, accuracy: 0.001)
+        XCTAssertFalse(hold.hasFired)
+
+        XCTAssertTrue(hold.advance(to: t0.addingTimeInterval(0.6), duration: 0.6))
+        XCTAssertTrue(hold.hasFired)
+        XCTAssertEqual(hold.progress, 1, accuracy: 1e-9)
+
+        // Continued drag events while still pressed must not re-arm or re-fire.
+        hold.begin(at: t0.addingTimeInterval(0.7))
+        XCTAssertTrue(hold.isPressed)
+        XCTAssertTrue(hold.hasFired)
+        XCTAssertFalse(hold.advance(to: t0.addingTimeInterval(0.8), duration: 0.6))
+        XCTAssertFalse(hold.advance(to: t0.addingTimeInterval(2.0), duration: 0.6))
+        XCTAssertTrue(hold.hasFired)
+
+        hold.end()
+        XCTAssertFalse(hold.isPressed)
+        XCTAssertFalse(hold.hasFired)
+        XCTAssertEqual(hold.progress, 0, accuracy: 1e-9)
+
+        // A fresh press after release arms and fires once again.
+        let t1 = t0.addingTimeInterval(10)
+        hold.begin(at: t1)
+        XCTAssertFalse(hold.advance(to: t1.addingTimeInterval(0.3), duration: 0.6))
+        XCTAssertTrue(hold.advance(to: t1.addingTimeInterval(0.61), duration: 0.6))
+
+        // Unlock-style latch: once marked fired, the same press cannot re-arm.
+        var unlock = LiveHoldGestureState()
+        unlock.begin(at: t0)
+        unlock.updateProgress(0.4)
+        XCTAssertEqual(unlock.progress, 0.4, accuracy: 0.001)
+        unlock.markFired()
+        XCTAssertTrue(unlock.hasFired)
+        unlock.begin(at: t0.addingTimeInterval(0.2))
+        XCTAssertTrue(unlock.isPressed)
+        XCTAssertTrue(unlock.hasFired, "begin during the same press must not re-arm")
+        XCTAssertFalse(unlock.advance(to: t0.addingTimeInterval(2.0), duration: 1.2))
+        unlock.end()
+        XCTAssertFalse(unlock.hasFired)
+    }
+
+    func testLiveWaveformModelReloadsSameEntryChangesAndRetriesPeaks() {
+        let trackID = UUID()
+        let missingTrack = makeTrack(
+            id: trackID,
+            title: "Wave",
+            durationSeconds: 20,
+            status: .missing
+        )
+        let presentTrack = makeTrack(
+            id: trackID,
+            title: "Wave",
+            durationSeconds: 20,
+            status: .present
+        )
+        let entry = makeEntry(
+            playlistID: playlistID,
+            trackID: trackID,
+            position: 0
+        )
+        let peaks = WaveformPeaks(
+            contentSHA256: presentTrack.contentSHA256,
+            resolvedPeaksPerSecond: 1,
+            channels: 1,
+            encoding: WaveformPeaks.encoding,
+            data: WaveformPeaks.encode(minima: [0], maxima: [1000]),
+            generatedFromSHA256: presentTrack.contentSHA256
+        )
+        let loader = PeakLoaderBox()
+        let model = LiveWaveformModel(loadPeaks: { loader.load($0) })
+
+        let missingEntry = makeLiveEntry(
+            entry: entry,
+            track: missingTrack,
+            isTombstone: true
+        )
+        model.update(entry: missingEntry, sourceSeconds: 3)
+        XCTAssertEqual(model.unavailableMessage, "Unavailable")
+        XCTAssertNil(model.editor.track, "unavailable Track must not feed the waveform")
+        XCTAssertNil(model.editor.peaks)
+        XCTAssertEqual(model.editor.playheadSourceSeconds, 0, accuracy: 1e-9)
+        XCTAssertTrue(model.editor.isReadOnly)
+        XCTAssertEqual(loader.calls, 0, "no peak load for an unavailable Track")
+
+        // Same entry/track IDs transition missing -> present; peaks still pending.
+        let presentEntry = makeLiveEntry(
+            entry: entry,
+            track: presentTrack,
+            isTombstone: false
+        )
+        model.update(entry: presentEntry, sourceSeconds: 4)
+        XCTAssertNil(model.unavailableMessage)
+        XCTAssertEqual(model.editor.track?.status, .present)
+        XCTAssertNil(model.editor.peaks)
+        XCTAssertEqual(model.editor.playheadSourceSeconds, 4, accuracy: 1e-9)
+        XCTAssertGreaterThanOrEqual(loader.calls, 1)
+
+        // Analysis completes: same entry must retry nil peaks and pick them up.
+        loader.peaks = peaks
+        model.update(entry: presentEntry, sourceSeconds: 5)
+        XCTAssertEqual(model.editor.peaks, peaks)
+        XCTAssertEqual(model.editor.playheadSourceSeconds, 5, accuracy: 1e-9)
+        let callsAfterPeaks = loader.calls
+
+        // Same-entry Cue/Segment/Edit changes must refresh annotations.
+        let cue1 = PlaylistCue(
+            id: UUID(),
+            playlistID: playlistID,
+            entryID: entry.id,
+            startSeconds: 2,
+            endSeconds: nil,
+            text: "Cue 1",
+            tag: .build
+        )
+        let cue2 = PlaylistCue(
+            id: UUID(),
+            playlistID: playlistID,
+            entryID: entry.id,
+            startSeconds: 6,
+            endSeconds: nil,
+            text: "Cue 2",
+            tag: .drop
+        )
+        let segment1 = TrackSegment(
+            id: UUID(),
+            trackID: trackID,
+            startSeconds: 1,
+            endSeconds: 8,
+            name: "Build",
+            tag: .build
+        )
+        let segment2 = TrackSegment(
+            id: UUID(),
+            trackID: trackID,
+            startSeconds: 8,
+            endSeconds: 16,
+            name: "Drop",
+            tag: .drop
+        )
+        let cut = makeCut(
+            playlistID: playlistID,
+            entryID: entry.id,
+            start: 10,
+            end: 14
+        )
+        let level = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlistID,
+            entryID: entry.id,
+            kind: .level,
+            startSeconds: 2,
+            endSeconds: 6,
+            gainDB: -3
+        )
+
+        let baseEntry = makeLiveEntry(
+            entry: entry,
+            track: presentTrack,
+            cues: [cue1],
+            segments: [segment1],
+            edits: [],
+            isTombstone: false
+        )
+        model.update(entry: baseEntry, sourceSeconds: 7)
+        XCTAssertEqual(model.editor.cues.map(\.id), [cue1.id])
+        XCTAssertEqual(model.editor.segments.map(\.id), [segment1.id])
+        XCTAssertTrue(model.editor.edits.isEmpty)
+        XCTAssertEqual(model.editor.playheadSourceSeconds, 7, accuracy: 1e-9)
+
+        let changedEntry = makeLiveEntry(
+            entry: entry,
+            track: presentTrack,
+            cues: [cue1, cue2],
+            segments: [segment1, segment2],
+            edits: [cut, level],
+            isTombstone: false
+        )
+        model.update(entry: changedEntry, sourceSeconds: 9)
+        XCTAssertEqual(model.editor.cues.map(\.id), [cue1.id, cue2.id])
+        XCTAssertEqual(model.editor.segments.map(\.id), [segment1.id, segment2.id])
+        XCTAssertEqual(model.editor.edits.map(\.id), [cut.id, level.id])
+        XCTAssertEqual(model.editor.peaks, peaks)
+        XCTAssertEqual(model.editor.track?.status, .present)
+        XCTAssertEqual(model.editor.playheadSourceSeconds, 9, accuracy: 1e-9)
+        XCTAssertGreaterThan(loader.calls, callsAfterPeaks)
     }
 
     func testPresentRestoredHoldUsesLogicalEntryPaused() throws {

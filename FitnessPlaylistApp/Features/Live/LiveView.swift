@@ -13,7 +13,7 @@ import Combine
 final class LiveWaveformModel: ObservableObject {
     let editor: WaveformEditorViewModel
     private let loadPeaks: (Track) -> WaveformPeaks?
-    private var loadedEntryID: UUID?
+    private var loadedKey: ReloadKey?
 
     @Published private(set) var unavailableMessage: String?
 
@@ -22,22 +22,47 @@ final class LiveWaveformModel: ObservableObject {
         self.editor = WaveformEditorViewModel(interactionMode: .playlist, isReadOnly: true)
     }
 
+    private struct ReloadKey: Equatable {
+        let entryID: UUID
+        let track: Track?
+        let isTombstone: Bool
+        let edits: [PlaylistEdit]
+        let sourceCues: [PlaylistCue]
+        let segments: [TrackSegment]
+
+        init(_ entry: LiveEntry) {
+            self.entryID = entry.id
+            self.track = entry.track
+            self.isTombstone = entry.isTombstone
+            self.edits = entry.edits
+            self.sourceCues = entry.sourceCues
+            self.segments = entry.segments
+        }
+    }
+
     func update(entry: LiveEntry?, sourceSeconds: Double) {
         guard let entry else {
-            loadedEntryID = nil
+            loadedKey = nil
             unavailableMessage = nil
             clearEditor()
             return
         }
-        if loadedEntryID != entry.id || editor.track?.id != entry.track?.id {
-            load(entry)
-            loadedEntryID = entry.id
+        let key = ReloadKey(entry)
+        let playableTrack = playableTrack(for: entry)
+        if loadedKey != key {
+            loadedKey = key
+            load(entry, playableTrack: playableTrack)
+        } else if editor.peaks == nil, let track = playableTrack {
+            // Analysis may finish after the entry opened; retry nil peaks while
+            // the same entry stays current.
+            editor.peaks = loadPeaks(track)
         }
-        if let track = entry.track, track.status == .present, !entry.isTombstone {
-            let duration = editor.sourceDuration
+        if let track = playableTrack {
+            let duration = Double(track.durationFrames) / max(track.sampleRate, 1)
+            let usableDuration = duration.isFinite && duration > 0 ? duration : editor.sourceDuration
             let clamped: Double
-            if duration > 0 {
-                clamped = min(max(sourceSeconds, 0), duration)
+            if usableDuration > 0 {
+                clamped = min(max(sourceSeconds, 0), usableDuration)
             } else {
                 clamped = 0
             }
@@ -49,12 +74,17 @@ final class LiveWaveformModel: ObservableObject {
         }
     }
 
-    private func load(_ entry: LiveEntry) {
-        editor.isReadOnly = true
-        editor.clearSelection()
+    private func playableTrack(for entry: LiveEntry) -> Track? {
         guard !entry.isTombstone,
               let track = entry.track,
-              track.status == .present else {
+              track.status == .present else { return nil }
+        return track
+    }
+
+    private func load(_ entry: LiveEntry, playableTrack track: Track?) {
+        editor.isReadOnly = true
+        editor.clearSelection()
+        guard let track else {
             clearEditor()
             unavailableMessage = "Unavailable"
             return
@@ -847,6 +877,63 @@ private enum LivePalette {
     static let divider = Color.white.opacity(0.12)
 }
 
+// MARK: - Hold gesture state
+
+/// Pure press/hold latch used by Live's hold-to-fire controls (Restart, Next)
+/// and the hold-to-edit unlock. Once a press fires it stays latched as fired
+/// until `end()` (finger release), so continued drag events during the same
+/// press can never re-arm or fire the action a second time.
+struct LiveHoldGestureState: Equatable {
+    private(set) var isPressed = false
+    private(set) var hasFired = false
+    private(set) var startedAt: Date?
+    private(set) var progress: Double = 0
+
+    mutating func begin(at date: Date) {
+        guard !isPressed else { return }
+        isPressed = true
+        hasFired = false
+        startedAt = date
+        progress = 0
+    }
+
+    /// Advances the hold. Returns true exactly once when `duration` is reached
+    /// during this press; further calls while still pressed return false.
+    @discardableResult
+    mutating func advance(to date: Date, duration: TimeInterval) -> Bool {
+        guard isPressed, !hasFired, let startedAt else { return false }
+        let elapsed = max(date.timeIntervalSince(startedAt), 0)
+        let threshold = max(duration, 0.05)
+        progress = min(max(elapsed / threshold, 0), 1)
+        if elapsed >= threshold {
+            hasFired = true
+            progress = 1
+            return true
+        }
+        return false
+    }
+
+    /// Latches an externally-timed hold (the unlock hold is timed by
+    /// `LiveViewModel`) so the same press cannot begin again.
+    mutating func markFired() {
+        guard isPressed else { return }
+        hasFired = true
+        progress = 1
+    }
+
+    mutating func updateProgress(_ value: Double) {
+        guard isPressed, !hasFired else { return }
+        progress = min(max(value, 0), 1)
+    }
+
+    mutating func end() {
+        isPressed = false
+        hasFired = false
+        startedAt = nil
+        progress = 0
+    }
+}
+
 // MARK: - Glyph controls
 
 struct LiveGlyphButton: View {
@@ -932,10 +1019,8 @@ private struct LiveHoldGlyphButton: View {
     let holdSeconds: Double
     let action: () -> Void
 
-    @State private var progress: Double = 0
-    @State private var startedAt: Date?
+    @State private var gesture = LiveHoldGestureState()
     @State private var timer: Timer?
-    @State private var fired = false
 
     var body: some View {
         ZStack(alignment: .leading) {
@@ -944,7 +1029,7 @@ private struct LiveHoldGlyphButton: View {
             GeometryReader { proxy in
                 RoundedRectangle(cornerRadius: 8)
                     .fill(Color.white.opacity(0.24))
-                    .frame(width: proxy.size.width * CGFloat(min(max(progress, 0), 1)))
+                    .frame(width: proxy.size.width * CGFloat(min(max(gesture.progress, 0), 1)))
             }
             Image(systemName: systemName)
                 .font(.system(size: 18, weight: .semibold))
@@ -958,7 +1043,10 @@ private struct LiveHoldGlyphButton: View {
                 .onChanged { _ in beginHold() }
                 .onEnded { _ in endHold() }
         )
-        .onDisappear { stopTimer() }
+        .onDisappear {
+            stopTimer()
+            gesture.end()
+        }
         .help(helpText)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
@@ -967,10 +1055,8 @@ private struct LiveHoldGlyphButton: View {
     }
 
     private func beginHold() {
-        guard !isDisabled, startedAt == nil else { return }
-        fired = false
-        progress = 0
-        startedAt = Date()
+        guard !isDisabled, !gesture.isPressed else { return }
+        gesture.begin(at: Date())
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
             Task { @MainActor in tick() }
         }
@@ -979,24 +1065,19 @@ private struct LiveHoldGlyphButton: View {
     }
 
     private func tick() {
-        guard let start = startedAt, !fired else { return }
-        let elapsed = Date().timeIntervalSince(start)
-        progress = min(max(elapsed / max(holdSeconds, 0.05), 0), 1)
-        if elapsed >= holdSeconds {
-            fired = true
+        guard gesture.isPressed, !gesture.hasFired else {
             stopTimer()
-            self.startedAt = nil
+            return
+        }
+        if gesture.advance(to: Date(), duration: holdSeconds) {
+            stopTimer()
             action()
-            progress = 0
-            fired = false
         }
     }
 
     private func endHold() {
         stopTimer()
-        startedAt = nil
-        progress = 0
-        fired = false
+        gesture.end()
     }
 
     private func stopTimer() {
@@ -1008,6 +1089,7 @@ private struct LiveHoldGlyphButton: View {
 private struct LiveUnlockButton: View {
     @ObservedObject var viewModel: LiveViewModel
 
+    @State private var gesture = LiveHoldGestureState()
     @State private var timer: Timer?
 
     var body: some View {
@@ -1018,7 +1100,7 @@ private struct LiveUnlockButton: View {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(LivePalette.accent.opacity(0.6))
                     .frame(
-                        width: proxy.size.width * CGFloat(min(max(viewModel.unlockProgress, 0), 1))
+                        width: proxy.size.width * CGFloat(min(max(displayProgress, 0), 1))
                     )
             }
             HStack(spacing: 6) {
@@ -1041,28 +1123,48 @@ private struct LiveUnlockButton: View {
                 .onChanged { _ in beginHold() }
                 .onEnded { _ in endHold() }
         )
-        .onDisappear { stopTimer() }
+        .onDisappear {
+            stopTimer()
+            if viewModel.isUnlocking {
+                viewModel.cancelUnlockHold()
+            }
+            gesture.end()
+        }
         .help("Hold to edit — press and hold for 1.2 seconds to return to Edit")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Hold to edit")
-        .accessibilityValue("\(Int((viewModel.unlockProgress * 100).rounded()))% held")
+        .accessibilityValue("\(Int((displayProgress * 100).rounded()))% held")
         .accessibilityHint("Press and hold for 1.2 seconds to return to Edit")
         .accessibilityAddTraits(.isButton)
     }
 
+    private var displayProgress: Double {
+        gesture.isPressed ? gesture.progress : viewModel.unlockProgress
+    }
+
     private func beginHold() {
-        guard !viewModel.isUnlocking else { return }
+        guard !gesture.isPressed, !viewModel.isUnlocking else { return }
+        gesture.begin(at: Date())
         viewModel.beginUnlockHold()
         stopTimer()
         let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
-            Task { @MainActor in
-                if viewModel.continueUnlockHold() {
-                    stopTimer()
-                }
-            }
+            Task { @MainActor in tick() }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+    }
+
+    private func tick() {
+        guard gesture.isPressed, !gesture.hasFired else {
+            stopTimer()
+            return
+        }
+        if viewModel.continueUnlockHold() {
+            gesture.markFired()
+            stopTimer()
+        } else {
+            gesture.updateProgress(viewModel.unlockProgress)
+        }
     }
 
     private func endHold() {
@@ -1070,6 +1172,7 @@ private struct LiveUnlockButton: View {
         if viewModel.isUnlocking {
             viewModel.cancelUnlockHold()
         }
+        gesture.end()
     }
 
     private func stopTimer() {
