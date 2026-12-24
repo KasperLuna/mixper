@@ -149,6 +149,12 @@ final class ProcessInfoSleepAssertion: LiveSleepAsserting {
 
 // MARK: - Program metadata
 
+/// Logical Live position: a Playlist Entry ID plus Effective Time inside it.
+struct LivePosition: Equatable {
+    var entryID: UUID
+    var effectivePosition: Double
+}
+
 struct LiveProgramInfo: Equatable {
     var playlistName: String = "Class"
     var notes: String = ""
@@ -189,6 +195,7 @@ final class LiveViewModel: ObservableObject {
     @Published private(set) var isUnlocking: Bool = false
     @Published private(set) var currentEntryIndex: Int = 0
     @Published private(set) var currentProgramEntryID: UUID?
+    @Published private(set) var currentEffectivePosition: Double = 0
     @Published private(set) var currentPosition: Double = 0
     @Published private(set) var currentSourceSeconds: Double = 0
     @Published private(set) var activeCueID: UUID?
@@ -200,17 +207,27 @@ final class LiveViewModel: ObservableObject {
     var entries: [LiveEntry] { info.traversal.entries }
     var isWireless: Bool { output.isWireless }
 
+    /// Current logical entry + Effective Time, suitable as the seed for a
+    /// rebuilt program when Task 14 returns to Live after edits.
+    var currentLogicalPosition: LivePosition? {
+        guard let entryID = currentProgramEntryID else { return nil }
+        return LivePosition(
+            entryID: entryID,
+            effectivePosition: currentEffectivePosition
+        )
+    }
+
     /// Fired when the hold-to-confirm unlock reaches its threshold. The shell
     /// uses it to leave Live; the Live view has no other edit affordances.
     var onUnlock: (() -> Void)?
 
     let playlistID: UUID
-    let info: LiveProgramInfo
+    @Published private(set) var info: LiveProgramInfo
 
     private let controller: RecoveryController
     private let engine: PlaybackControlling
-    private let program: PlaybackProgram?
-    private let traversal: LiveTraversal
+    private var program: PlaybackProgram?
+    private var traversal: LiveTraversal
     private let outputProvider: LiveOutputProviding
     private let sleep: LiveSleepAsserting
     private let now: () -> Date
@@ -257,56 +274,137 @@ final class LiveViewModel: ObservableObject {
 
     /// Go Live. First call starts paused at the first sequence entry (first
     /// Walk-in else first Main, 0:00). Returning to Live within the same
-    /// session preserves the last logical position, still paused.
-    func beginLive() {
+    /// session preserves the last logical position, still paused, and a
+    /// completed session stays terminal `.complete`. An explicit `seed` starts
+    /// paused at that logical entry + Effective Time (clamped/snapped into the
+    /// current program); it never autoplays.
+    func beginLive(seed: LivePosition? = nil) {
         guard let program, !program.items.isEmpty,
               !traversal.playableEntries.isEmpty else { return }
-        if activated {
+        if state == .complete, seed == nil {
+            if !activated { activate() }
             refresh()
             return
         }
-        if sessionStarted,
-           let preserved = lastPosition,
-           let location = traversal.chunkLocation(
-               entryID: preserved.entryID,
-               effectivePosition: preserved.effectivePosition
-           ) {
-            requiresRestoreBeforeResume = false
-            controller.prepareLive(
-                playlistID: playlistID,
-                program: program.items,
-                startAt: location.chunkIndex,
-                positionSeconds: location.localPosition
-            )
-            activate()
-            resetCompleteIfNeeded()
-            syncFromController()
+        if activated, seed == nil {
             refresh()
             return
         }
-        guard let startID = traversal.firstSequenceEntryID(),
-              let startEntry = traversal.entry(forEntryID: startID),
-              let firstChunk = startEntry.programItemIndices.first else { return }
+        let requested = seed ?? (sessionStarted ? lastPosition.map {
+            LivePosition(entryID: $0.entryID, effectivePosition: $0.effectivePosition)
+        } : nil)
+        let target = requested.flatMap(normalizedSeed) ?? defaultStartPosition()
+        guard let target else { return }
         sessionStarted = true
         requiresRestoreBeforeResume = false
+        guard preparePaused(at: target) else { return }
+        activate()
+    }
+
+    private func defaultStartPosition() -> LivePosition? {
+        guard let startID = traversal.firstSequenceEntryID(),
+              let startEntry = traversal.entry(forEntryID: startID),
+              !startEntry.programItemIndices.isEmpty else { return nil }
+        return LivePosition(entryID: startID, effectivePosition: 0)
+    }
+
+    /// Clamps a logical seed into its entry's Effective Time and resolves it
+    /// through the current chunk map, so cuts/removals cannot leave playback
+    /// inside a cut or outside the program.
+    private func normalizedSeed(_ seed: LivePosition) -> LivePosition? {
+        guard let entry = traversal.entry(forEntryID: seed.entryID),
+              !entry.isTombstone,
+              !entry.programItemIndices.isEmpty else { return nil }
+        let position: Double
+        if seed.effectivePosition.isNaN {
+            position = 0
+        } else if seed.effectivePosition < 0 {
+            position = 0
+        } else {
+            position = min(seed.effectivePosition, entry.effectiveDuration)
+        }
+        guard let location = traversal.chunkLocation(
+            entryID: entry.id,
+            effectivePosition: position
+        ) else { return nil }
+        guard let snapped = traversal.effectivePosition(
+            forChunkIndex: location.chunkIndex,
+            localPositionSeconds: location.localPosition
+        ) else {
+            return LivePosition(entryID: entry.id, effectivePosition: position)
+        }
+        return LivePosition(
+            entryID: entry.id,
+            effectivePosition: min(max(snapped.effectivePosition, 0), entry.effectiveDuration)
+        )
+    }
+
+    /// Loads the current program paused at `target` (no `play()`). Used by
+    /// `beginLive` and program replacement/seed paths.
+    @discardableResult
+    private func preparePaused(at target: LivePosition) -> Bool {
+        guard let program, !program.items.isEmpty,
+              let location = traversal.chunkLocation(
+                  entryID: target.entryID,
+                  effectivePosition: target.effectivePosition
+              ) else { return false }
+        lastEndObservation = nil
         controller.prepareLive(
             playlistID: playlistID,
             program: program.items,
-            startAt: firstChunk,
-            positionSeconds: 0
+            startAt: location.chunkIndex,
+            positionSeconds: location.localPosition
         )
-        lastPosition = (startID, 0)
-        activate()
-        resetCompleteIfNeeded()
-        syncFromController()
+        lastPosition = (target.entryID, target.effectivePosition)
+        state = Self.map(controller.state)
         refresh()
+        return true
     }
 
-    private func resetCompleteIfNeeded() {
-        if state == .complete {
-            lastEndObservation = nil
-            state = Self.map(controller.state)
+    /// Replaces the Live program after edits (Task 14 rebuild path). Keeps the
+    /// current logical entry + Effective Time, clamped/snapped into the new
+    /// program, and leaves playback paused (never autoplays). If the session
+    /// was active, the timer/sleep attachment is re-armed while remaining
+    /// paused until the user explicitly resumes.
+    func replaceProgram(
+        _ newProgram: PlaybackProgram?,
+        info newInfo: LiveProgramInfo? = nil
+    ) {
+        let preserved = currentLogicalPosition
+            ?? lastPosition.map {
+                LivePosition(entryID: $0.entryID, effectivePosition: $0.effectivePosition)
+            }
+        let wasActive = activated
+        if wasActive { deactivate() }
+        program = newProgram
+        var resolved = newInfo ?? info
+        if let newInfo, !newInfo.traversal.entries.isEmpty {
+            resolved = newInfo
+        } else if let newProgram {
+            resolved.traversal = LiveTraversal.make(
+                program: newProgram,
+                skipUnavailable: true
+            )
+        } else {
+            resolved.traversal = .empty
         }
+        info = resolved
+        traversal = resolved.traversal
+        cautionUnavailableCount = resolved.traversal.unavailableCount
+
+        guard let newProgram, !newProgram.items.isEmpty,
+              !traversal.playableEntries.isEmpty else {
+            lastPosition = preserved.map { ($0.entryID, $0.effectivePosition) }
+            resetPresentation()
+            return
+        }
+        guard sessionStarted else {
+            lastPosition = preserved.map { ($0.entryID, $0.effectivePosition) }
+            return
+        }
+        let target = preserved.flatMap(normalizedSeed) ?? defaultStartPosition()
+        guard let target, preparePaused(at: target) else { return }
+        if wasActive { activate() }
     }
 
     /// Wires a launch-restored hold (after `restoreHeldStateOnLaunch` returned a
@@ -368,7 +466,12 @@ final class LiveViewModel: ObservableObject {
             return
         }
         if requiresRestoreBeforeResume {
-            controller.restore(snapshot: snapshot, program: program.items)
+            let restored = controller.restore(snapshot: snapshot, program: program.items)
+            syncFromController()
+            guard restored, case .heldPaused = state else {
+                refresh()
+                return
+            }
             requiresRestoreBeforeResume = false
         }
         controller.resumeFromHold()
@@ -658,6 +761,7 @@ final class LiveViewModel: ObservableObject {
         let entry = mapped.entry
         let effective = mapped.effectivePosition
         currentProgramEntryID = entry.id
+        currentEffectivePosition = effective
         currentEntryIndex = traversal.entries.firstIndex { $0.id == entry.id } ?? 0
         currentTitle = entry.title
         nextTitle = traversal.nextPlayableEntry(after: entry.id)?.title
@@ -713,6 +817,7 @@ final class LiveViewModel: ObservableObject {
         elapsedSeconds = 0
         currentEntryIndex = 0
         currentProgramEntryID = nil
+        currentEffectivePosition = 0
         currentPosition = 0
         currentSourceSeconds = 0
         activeCueID = nil

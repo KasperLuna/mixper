@@ -32,6 +32,7 @@ final class LiveTests: XCTestCase {
         var startAtCalls: [(itemIndex: Int, positionSeconds: Double)] = []
         var masterGainCalls: [Double] = []
         var duckCalls: [Bool] = []
+        var onStartAt: (() -> Void)?
 
         func load(program: [ResolvedItem], startAt index: Int) {
             events.append("load")
@@ -76,6 +77,7 @@ final class LiveTests: XCTestCase {
             currentItemIndex = itemIndex
             currentPositionSeconds = positionSeconds
             isPlaying = false
+            onStartAt?()
         }
 
         func setMasterGainDB(_ db: Double) {
@@ -628,5 +630,243 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(engine.playCount, 1, "resume is explicit")
         XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 1)
         XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 8, accuracy: 1e-9)
+    }
+
+    // MARK: - Review regressions
+
+    func testInterruptedRestoreNeverPlays() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(title: "Main", durationSeconds: 60)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let snapshot = PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: 0,
+            positionSeconds: 12,
+            inCrossfade: false,
+            savedAt: Date(),
+            entryID: entry.id,
+            effectivePositionSeconds: 12,
+            sourcePositionSeconds: 12
+        )
+        journal.save(snapshot)
+        let controller = RecoveryController(engine: engine, journal: journal, clock: NoopClock())
+        XCTAssertNotNil(controller.restoreHeldStateOnLaunch())
+        let traversal = LiveTraversal.make(program: program, skipUnavailable: true)
+        let viewModel = LiveViewModel(
+            controller: controller,
+            engine: engine,
+            playlistID: playlistID,
+            program: program,
+            info: LiveProgramInfo(
+                playlistName: "Morning Class",
+                notes: "",
+                traversal: traversal
+            ),
+            outputProvider: FakeOutput(info: LiveOutputInfo(name: "System output", kind: .wired)),
+            sleep: FakeSleep(),
+            now: { Date(timeIntervalSinceReferenceDate: 0) }
+        )
+        liveViewModels.append(viewModel)
+        viewModel.presentRestoredHold()
+
+        var interrupted = false
+        engine.onStartAt = {
+            guard !interrupted else { return }
+            interrupted = true
+            engine.fire(.fileMissing(trackID: track.id))
+        }
+
+        viewModel.resume()
+
+        XCTAssertTrue(interrupted)
+        XCTAssertEqual(engine.playCount, 0, "an interrupted restore must never play")
+        XCTAssertFalse(engine.isPlaying)
+        guard case let .heldPaused(reason, _) = viewModel.state else {
+            return XCTFail("Expected interruption hold, got \(viewModel.state)")
+        }
+        XCTAssertTrue(reason.lowercased().contains("missing"), reason)
+        XCTAssertTrue(viewModel.canResume)
+
+        // Explicit retry after the interruption hold restores then plays.
+        viewModel.resume()
+        XCTAssertEqual(engine.playCount, 1)
+        XCTAssertEqual(viewModel.state, .playing)
+    }
+
+    func testCompleteStaysTerminalAcrossDeactivateAndReentry() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(durationSeconds: 30)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let viewModel = makeViewModel(program: program, engine: engine, journal: journal)
+
+        viewModel.beginLive()
+        viewModel.resume()
+        let loadsBeforeComplete = engine.loadCalls.count
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 30
+        engine.isPlaying = false
+        viewModel.tick()
+        XCTAssertEqual(viewModel.state, .complete)
+
+        viewModel.deactivate()
+        viewModel.beginLive()
+
+        XCTAssertEqual(viewModel.state, .complete, "completion survives Edit↔Live re-entry")
+        XCTAssertTrue(viewModel.isComplete)
+        XCTAssertEqual(engine.playCount, 1, "re-entry must not autoplay")
+        XCTAssertEqual(
+            engine.loadCalls.count,
+            loadsBeforeComplete,
+            "re-entry must not reset a completed program to 0:00"
+        )
+        viewModel.tick()
+        XCTAssertEqual(viewModel.state, .complete)
+    }
+
+    func testHoldReasonsUseEffectiveTimeAfterCut() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(durationSeconds: 60)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlistID, entryID: entry.id, start: 10, end: 20)
+        let program = buildProgram(entries: [entry], tracks: [track], edits: [cut])
+        let viewModel = makeViewModel(program: program, engine: engine, journal: journal)
+
+        viewModel.beginLive()
+        viewModel.resume()
+        // Second chunk local 15 s = logical effective 25 s (chunk-local would
+        // have been reported as 0:15).
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 15
+        viewModel.tick()
+        XCTAssertEqual(viewModel.currentEffectivePosition, 25, accuracy: 1e-9)
+
+        viewModel.togglePlayPause()
+        let pauseReason = try XCTUnwrap(viewModel.heldReason)
+        XCTAssertTrue(pauseReason.contains("0:25"), pauseReason)
+        XCTAssertFalse(pauseReason.contains("0:15"), pauseReason)
+
+        viewModel.resume()
+        XCTAssertEqual(viewModel.state, .playing)
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 15
+        engine.fire(.deviceChanged)
+        viewModel.tick()
+        let holdReason = try XCTUnwrap(viewModel.heldReason)
+        XCTAssertTrue(holdReason.contains("0:25"), holdReason)
+        XCTAssertFalse(holdReason.contains("0:15"), holdReason)
+    }
+
+    func testReplaceProgramPreservesLogicalEffectivePositionAcrossCutShift() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let trackA = makeTrack(title: "A", durationSeconds: 10)
+        let trackB = makeTrack(title: "B", durationSeconds: 60)
+        let entryA = makeEntry(
+            playlistID: playlistID,
+            trackID: trackA.id,
+            position: 0,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let entryB = makeEntry(playlistID: playlistID, trackID: trackB.id, position: 1)
+        let oldCut = makeCut(playlistID: playlistID, entryID: entryB.id, start: 10, end: 20)
+        let oldProgram = buildProgram(
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB],
+            edits: [oldCut]
+        )
+        let viewModel = makeViewModel(program: oldProgram, engine: engine, journal: journal)
+        viewModel.beginLive()
+        viewModel.resume()
+
+        // Old program: B chunks are 0–10 (global 1) and 20–60 (global 2);
+        // chunk 2 local 15 = Effective 25, Source 35.
+        engine.currentItemIndex = 2
+        engine.currentPositionSeconds = 15
+        viewModel.tick()
+        XCTAssertEqual(viewModel.currentProgramEntryID, entryB.id)
+        XCTAssertEqual(viewModel.currentEffectivePosition, 25, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.currentSourceSeconds, 35, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.currentPosition, 35, accuracy: 1e-9)
+        XCTAssertEqual(
+            viewModel.currentLogicalPosition,
+            LivePosition(entryID: entryB.id, effectivePosition: 25)
+        )
+        viewModel.deactivate()
+
+        // Edit shifts the cut to 10–30; same logical B + Effective 25 now maps
+        // to Source 45 in the rebuilt program's post-cut chunk.
+        let newCut = makeCut(playlistID: playlistID, entryID: entryB.id, start: 10, end: 30)
+        let newProgram = buildProgram(
+            entries: [entryA, entryB],
+            tracks: [trackA, trackB],
+            edits: [newCut]
+        )
+        let newInfo = LiveProgramInfo(
+            playlistName: "Morning Class",
+            notes: "",
+            traversal: LiveTraversal.make(program: newProgram, skipUnavailable: true)
+        )
+        viewModel.replaceProgram(newProgram, info: newInfo)
+
+        XCTAssertEqual(engine.playCount, 1, "program replacement never autoplays")
+        XCTAssertNotEqual(viewModel.state, .playing)
+        XCTAssertEqual(viewModel.currentProgramEntryID, entryB.id)
+        XCTAssertEqual(viewModel.currentEffectivePosition, 25, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.currentSourceSeconds, 45, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.currentPosition, 35, accuracy: 1e-9)
+        XCTAssertEqual(engine.currentItemIndex, 2)
+        XCTAssertEqual(engine.currentPositionSeconds, 15, accuracy: 1e-9)
+
+        viewModel.beginLive()
+        XCTAssertEqual(engine.playCount, 1, "re-entry stays paused")
+        XCTAssertEqual(viewModel.currentProgramEntryID, entryB.id)
+        XCTAssertEqual(viewModel.currentEffectivePosition, 25, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.currentSourceSeconds, 45, accuracy: 1e-9)
+    }
+
+    func testBeginLiveSeedClampsAndSnapsOutOfCuts() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(title: "Main", durationSeconds: 60)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlistID, entryID: entry.id, start: 10, end: 20)
+        let program = buildProgram(entries: [entry], tracks: [track], edits: [cut])
+        let viewModel = makeViewModel(program: program, engine: engine, journal: journal)
+
+        // Effective 12 is Source 22 (outside the 10–20 cut).
+        viewModel.beginLive(
+            seed: LivePosition(entryID: entry.id, effectivePosition: 12)
+        )
+        XCTAssertEqual(engine.playCount, 0)
+        XCTAssertEqual(viewModel.currentProgramEntryID, entry.id)
+        XCTAssertEqual(viewModel.currentEffectivePosition, 12, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.currentSourceSeconds, 22, accuracy: 1e-9)
+        XCTAssertEqual(engine.currentItemIndex, 1)
+        XCTAssertEqual(engine.currentPositionSeconds, 2, accuracy: 1e-9)
+
+        let engine2 = FakeEngine()
+        let journal2 = try makeJournal()
+        let viewModel2 = makeViewModel(program: program, engine: engine2, journal: journal2)
+        viewModel2.beginLive(
+            seed: LivePosition(entryID: entry.id, effectivePosition: 999)
+        )
+        XCTAssertEqual(engine2.playCount, 0)
+        XCTAssertEqual(viewModel2.currentEffectivePosition, 50, accuracy: 1e-9)
+        XCTAssertEqual(viewModel2.currentSourceSeconds, 60, accuracy: 1e-9)
+
+        let engine3 = FakeEngine()
+        let journal3 = try makeJournal()
+        let viewModel3 = makeViewModel(program: program, engine: engine3, journal: journal3)
+        viewModel3.beginLive(
+            seed: LivePosition(entryID: entry.id, effectivePosition: -5)
+        )
+        XCTAssertEqual(engine3.playCount, 0)
+        XCTAssertEqual(viewModel3.currentEffectivePosition, 0, accuracy: 1e-9)
+        XCTAssertEqual(viewModel3.currentSourceSeconds, 0, accuracy: 1e-9)
     }
 }

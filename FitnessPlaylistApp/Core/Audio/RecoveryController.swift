@@ -181,7 +181,7 @@ final class RecoveryController {
             state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
         } else {
             state = .heldPaused(
-                reason: "Paused at \(formatted(snapshot.positionSeconds)). Press play to resume.",
+                reason: "Paused at \(formatted(displayPosition(for: snapshot))). Press play to resume.",
                 snapshot: snapshot
             )
         }
@@ -215,7 +215,10 @@ final class RecoveryController {
     func handle(_ interruption: Interruption) {
         interruptionGeneration &+= 1
         let snapshot = liveSnapshot()
-        let base = reason(for: interruption, positionSeconds: snapshot.positionSeconds)
+        let base = reason(
+            for: interruption,
+            positionSeconds: displayPosition(for: snapshot)
+        )
         engine.pause()
         stopTicking()
         if let error = persist(snapshot) {
@@ -264,19 +267,24 @@ final class RecoveryController {
     }
 
     /// Rebuilds the engine paused at the snapshot's hold point. Never plays.
-    func restore(snapshot: PlaybackSnapshot, program: [ResolvedItem]) {
+    /// Returns `false` when `startAt` synchronously reported an interruption;
+    /// in that case the controller published the interruption hold and callers
+    /// must not proceed to `resumeFromHold()`.
+    @discardableResult
+    func restore(snapshot: PlaybackSnapshot, program: [ResolvedItem]) -> Bool {
         stopTicking()
         self.playlistID = snapshot.playlistID
         self.program = program
         let point = restorePoint(for: snapshot)
         let generation = interruptionGeneration
         engine.startAt(itemIndex: point.index, positionSeconds: point.position)
-        guard interruptionGeneration == generation else { return }
+        guard interruptionGeneration == generation else { return false }
         let display = snapshot.effectivePositionSeconds ?? point.position
         state = .heldPaused(
             reason: "Paused at \(formatted(display)). Press play to resume.",
             snapshot: snapshot
         )
+        return true
     }
 
     // MARK: - Journaling

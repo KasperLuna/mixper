@@ -17,6 +17,7 @@ final class RecoveryTests: XCTestCase {
         var startAtCalls: [(itemIndex: Int, positionSeconds: Double)] = []
         var loadedPrograms: [[ResolvedItem]] = []
         var isPlaying = false
+        var onStartAt: (() -> Void)?
 
         func load(program: [ResolvedItem], startAt index: Int) {
             loadedPrograms.append(program)
@@ -48,6 +49,7 @@ final class RecoveryTests: XCTestCase {
             currentItemIndex = itemIndex
             currentPositionSeconds = positionSeconds
             isPlaying = false
+            onStartAt?()
         }
 
         func fire(_ interruption: Interruption) {
@@ -479,5 +481,81 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(relaunchEngine.startAtCalls.count, 1)
         XCTAssertEqual(relaunchEngine.startAtCalls.first?.itemIndex, 1)
         XCTAssertEqual(relaunchEngine.startAtCalls.first?.positionSeconds ?? -1, 15, accuracy: 1e-9)
+    }
+
+    // MARK: - Review fix regressions
+
+    func testRestoreReturnsFalseWhenStartAtInterrupts() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let entry = UUID()
+        let trackID = UUID()
+        let program = [
+            ResolvedItem(
+                sourceItemID: entry,
+                trackID: trackID,
+                url: URL(fileURLWithPath: "/dev/null"),
+                isSilence: false,
+                durationSeconds: 30,
+                inFrame: 0,
+                outFrame: 3_000,
+                fadeInSeconds: 0,
+                fadeOutSeconds: 0,
+                transitionOutSeconds: 0,
+                gainDB: 0,
+                segmentID: nil
+            )
+        ]
+        let snapshot = PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: 0,
+            positionSeconds: 10,
+            inCrossfade: false,
+            savedAt: Date(),
+            entryID: entry,
+            effectivePositionSeconds: 10,
+            sourcePositionSeconds: 10
+        )
+        journal.save(snapshot)
+        let controller = makeController(engine: engine, journal: journal)
+        _ = controller.restoreHeldStateOnLaunch()
+        engine.onStartAt = {
+            engine.fire(.fileMissing(trackID: trackID))
+        }
+
+        let restored = controller.restore(snapshot: snapshot, program: program)
+
+        XCTAssertFalse(restored)
+        XCTAssertEqual(engine.playCount, 0)
+        let held = try XCTUnwrap(heldState(controller.state))
+        XCTAssertTrue(held.reason.lowercased().contains("missing"), held.reason)
+    }
+
+    func testHoldReasonsUseEffectiveTimeAfterCut() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let clock = FakeClock()
+        let entry = UUID()
+        let program = [
+            makeChunk(sourceItemID: entry, inFrame: 0, outFrame: 1_000),
+            makeChunk(sourceItemID: entry, inFrame: 2_000, outFrame: 6_000)
+        ]
+        let controller = makeController(engine: engine, journal: journal, clock: clock)
+        controller.beginLive(playlistID: playlistID, program: program, startAt: 0)
+
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 15
+        controller.pause()
+        var held = try XCTUnwrap(heldState(controller.state))
+        XCTAssertTrue(held.reason.contains("0:25"), held.reason)
+        XCTAssertFalse(held.reason.contains("0:15"), held.reason)
+
+        controller.resumeFromHold()
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 15
+        engine.fire(.deviceChanged)
+        held = try XCTUnwrap(heldState(controller.state))
+        XCTAssertTrue(held.reason.contains("0:25"), held.reason)
+        XCTAssertFalse(held.reason.contains("0:15"), held.reason)
     }
 }
