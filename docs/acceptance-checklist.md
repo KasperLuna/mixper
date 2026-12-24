@@ -4,7 +4,7 @@
 MAC SPIKES NOT YET EXECUTED.** Automated verification ran on macOS 27.0.1 /
 Xcode 27.3 on 2026-12-25: `swift test` and
 `xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`
-→ 304 tests, 0 failures. No manual visual, gesture, or audible verification of
+→ 306 tests, 0 failures. No manual visual, gesture, or audible verification of
 the redesign has been performed. The two instructor calibration sessions below
 have never happened. **Do not claim acceptance until every box on this page is
 checked on the Mac and both sessions are recorded.**

@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import Combine
 @testable import FitnessPlaylistApp
 
 @MainActor
@@ -336,6 +337,117 @@ final class AppShellIntegrationTests: XCTestCase {
         XCTAssertEqual(environment.shell.startTab, .playlists)
         XCTAssertEqual(environment.shell.catalog?.cards.map(\.id), [playlistID])
         XCTAssertEqual(environment.liveEngine.playCount, 0)
+    }
+
+
+    func testAppShellPublishesLiveMenuGatingChanges() throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, _) = try makePlaylist(
+            name: "Menu Gating",
+            trackID: track.id,
+            in: environment
+        )
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        defer { environment.shell.closeWorkspace() }
+
+        var changes = 0
+        let cancellable = environment.shell.objectWillChange.sink { _ in
+            changes += 1
+        }
+        defer { cancellable.cancel() }
+
+        let beforeEnter = changes
+        workspace.requestMode(.live)
+        XCTAssertTrue(environment.shell.isLiveActive)
+        XCTAssertFalse(environment.shell.importMenuEnabled)
+        XCTAssertGreaterThan(
+            changes,
+            beforeEnter,
+            "entering Live must invalidate shell observers/menu disabled state"
+        )
+
+        let beforeLeave = changes
+        workspace.requestMode(.edit)
+        XCTAssertFalse(environment.shell.isLiveActive)
+        XCTAssertTrue(environment.shell.importMenuEnabled)
+        XCTAssertGreaterThan(
+            changes,
+            beforeLeave,
+            "leaving Live must invalidate shell observers/menu disabled state"
+        )
+
+        let beforeClose = changes
+        workspace.requestMode(.live)
+        environment.shell.closeWorkspace()
+        XCTAssertFalse(environment.shell.isLiveActive)
+        XCTAssertTrue(environment.shell.importMenuEnabled)
+        XCTAssertGreaterThan(
+            changes,
+            beforeClose,
+            "closing a Live workspace must invalidate shell observers"
+        )
+    }
+
+    func testInspectorSegmentEditRefreshesOpenWorkspace() throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, entry) = try makePlaylist(
+            name: "Shared Segments",
+            trackID: track.id,
+            in: environment
+        )
+        let unwrappedEntry = try XCTUnwrap(entry)
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        workspace.selectEntry(id: unwrappedEntry.id)
+
+        environment.shell.openTrackInspector(
+            trackID: track.id,
+            focus: .segments,
+            openedFromPlaylist: true
+        )
+        let inspector = try XCTUnwrap(environment.shell.inspector)
+        let added = inspector.addSegment(
+            name: "Build",
+            tag: .build,
+            range: TimeRange(start: 0.02, end: 0.10)
+        )
+        XCTAssertTrue(added)
+        let firstSegment = try XCTUnwrap(inspector.segments.first)
+        XCTAssertEqual(workspace.snapshot.segmentsByTrack[track.id]?.map(\.id), [firstSegment.id])
+        XCTAssertEqual(workspace.segments(for: unwrappedEntry.id).map(\.id), [firstSegment.id])
+        let libraryRow = try XCTUnwrap(environment.shell.library?.rows.first { $0.id == track.id })
+        XCTAssertEqual(libraryRow.segmentsCount, 1)
+
+        // The onSegmentsChanged callback itself must refresh the open workspace
+        // (not rely on a later onTracksChanged notification).
+        let second = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: 0.10,
+            endSeconds: 0.20,
+            name: "Drop",
+            tag: .drop
+        )
+        var persisted = try environment.libraryRepository.loadSegments(trackID: track.id)
+        persisted.append(second)
+        try environment.libraryRepository.saveSegments(trackID: track.id, segments: persisted)
+        inspector.onSegmentsChanged?(track.id, persisted)
+
+        XCTAssertEqual(
+            Set(workspace.snapshot.segmentsByTrack[track.id]?.map(\.id) ?? []),
+            Set([firstSegment.id, second.id])
+        )
+        XCTAssertEqual(
+            Set(workspace.segments(for: unwrappedEntry.id).map(\.id)),
+            Set([firstSegment.id, second.id])
+        )
+        let refreshedRow = try XCTUnwrap(
+            environment.shell.library?.rows.first { $0.id == track.id }
+        )
+        XCTAssertEqual(refreshedRow.segmentsCount, 2)
     }
 
     func testRelaunchRestoresHeldLivePausedWithoutAutoplay() throws {

@@ -332,6 +332,10 @@ final class AppShell: ObservableObject {
             liveEngine.duck(false)
             analysisQueue?.setLiveActive(false)
         }
+        // Live-active gating (Import/Update commands, Source Folder closure)
+        // derives from the workspace mode, so shell observers must invalidate
+        // immediately when Edit<->Live changes.
+        objectWillChange.send()
     }
 
     private func restoreLiveSessionIfApplicable() {
@@ -488,6 +492,7 @@ final class AppShell: ObservableObject {
         inspector.onSegmentsChanged = { [weak self] _, _ in
             self?.library?.refresh()
             self?.catalog?.reload()
+            self?.workspace?.reload()
         }
         self.inspector = inspector
     }
