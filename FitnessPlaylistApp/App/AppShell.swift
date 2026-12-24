@@ -11,6 +11,7 @@ final class AppShell: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var updatesFrozen: Bool
     @Published private(set) var lastImportSummary: ImportSummary?
+    @Published private(set) var inspector: TrackInspectorViewModel?
 
     let updateFlow: UpdateFlowController
     private(set) var library: LibraryViewModel?
@@ -20,6 +21,7 @@ final class AppShell: ObservableObject {
     private let recentErrorKinds = RecentErrorKinds()
     private var updateFlowCancellable: AnyCancellable?
     private var store: LibraryStore?
+    private var repository: LibraryRepository?
     private var importer: Importer?
     private var analysisQueue: AnalysisQueue?
     private var analysisMonitor: AnalysisMonitor?
@@ -159,6 +161,7 @@ final class AppShell: ObservableObject {
             recentErrorKinds: { errorKinds.snapshot() }
         )
         let repository = LibraryRepository(store: store, libraryRoot: root)
+        self.repository = repository
         let playlistRepository = PlaylistRepository(store: store)
         let importer = Importer(store: store, libraryRoot: root)
         self.importer = importer
@@ -226,9 +229,34 @@ final class AppShell: ObservableObject {
         }
     }
 
-    /// Task 7 attaches Track Inspector presentation here; the Library already
-    /// routes both context actions through the same focus-typed callback.
-    func openTrackInspector(trackID: UUID, focus: TrackInspectorFocus) {}
+    /// Presents the Track Inspector. Library routes both context actions through
+    /// the same focus-typed callback; Playlist callers pass `openedFromPlaylist`
+    /// so the shared-scope Segment hint is shown.
+    func openTrackInspector(
+        trackID: UUID,
+        focus: TrackInspectorFocus,
+        openedFromPlaylist: Bool = false
+    ) {
+        guard let store, let repository else { return }
+        let inspector = TrackInspectorViewModel(
+            store: store,
+            repository: repository,
+            trackID: trackID,
+            focus: focus,
+            openedFromPlaylist: openedFromPlaylist
+        )
+        inspector.onTracksChanged = { [weak self] in
+            self?.library?.refresh()
+        }
+        inspector.onSegmentsChanged = { [weak self] _, _ in
+            self?.library?.refresh()
+        }
+        self.inspector = inspector
+    }
+
+    func closeTrackInspector() {
+        inspector = nil
+    }
 
     private static func libraryRoot() -> URL {
         let base = FileManager.default.urls(
@@ -264,5 +292,17 @@ struct AppShellView: View {
             }
         }
         .frame(minWidth: 1040, minHeight: 680)
+        .sheet(
+            isPresented: Binding(
+                get: { shell.inspector != nil },
+                set: { if !$0 { shell.closeTrackInspector() } }
+            )
+        ) {
+            if let inspector = shell.inspector {
+                TrackInspectorView(viewModel: inspector) {
+                    shell.closeTrackInspector()
+                }
+            }
+        }
     }
 }

@@ -362,6 +362,7 @@ final class LibraryViewModel: ObservableObject {
     let sourceFolderCoordinator: SourceFolderCoordinator?
 
     private let analysisStore: LibraryAnalysisStore
+    private let manualBPMStore: ManualBPMEditStore
     private let trashHandler: (URL) throws -> Void
     private let revealHandler: (Track) -> Void
     private let locateURLProvider: ((Track) -> URL?)?
@@ -387,7 +388,12 @@ final class LibraryViewModel: ObservableObject {
         self.analysisQueue = analysisQueue
         self.analysisMonitor = analysisMonitor
         self.sourceFolderCoordinator = sourceFolderCoordinator
-        self.analysisStore = LibraryAnalysisStore(store: store)
+        let analysisStore = LibraryAnalysisStore(store: store)
+        self.analysisStore = analysisStore
+        self.manualBPMStore = ManualBPMEditStore(
+            repository: repository,
+            analysisStore: analysisStore
+        )
         self.trashHandler = trashHandler
         self.revealHandler = revealHandler
         self.locateURLProvider = locateURLProvider
@@ -501,32 +507,7 @@ final class LibraryViewModel: ObservableObject {
             return
         }
         do {
-            guard let track = try repository.loadTrack(id: trackID) else { return }
-            var analysis: AudioAnalysis
-            if let existing = try analysisStore.latestAnalysis(contentSHA256: track.contentSHA256) {
-                analysis = existing
-            } else {
-                analysis = AudioAnalysis(
-                    contentSHA256: track.contentSHA256,
-                    analyzerVersion: "manual",
-                    bpmTag: track.bpmTag,
-                    bpmDetected: nil,
-                    bpmEffective: nil,
-                    bpmState: .unmeasured,
-                    bpmLocked: false,
-                    octaveAmbiguous: false,
-                    integratedLUFS: nil,
-                    truePeakDBTP: nil,
-                    appliedGainDB: nil,
-                    peakLimited: false,
-                    loudnessShortfallLU: nil
-                )
-            }
-            if case .unmeasured = analysis.bpmState {
-                analysis.bpmState = .measured(confidence: .high)
-            }
-            BeatGrid.lockEffectiveBPM(&analysis, bpm)
-            try analysisStore.persistManualBPM(analysis)
+            try manualBPMStore.setManualBPM(trackID: trackID, bpm: bpm)
             refresh()
         } catch {
             errorMessage = "Could not update BPM: \(error.localizedDescription)"
