@@ -261,6 +261,32 @@ final class ExportTests: XCTestCase {
             transitionOutSeconds: 4,
             at: nil
         )
+        let item = try XCTUnwrap(
+            try environment.repository.loadItems(playlistID: playlist.id).first
+        )
+        try environment.repository.updateSongDetail(
+            playlistID: playlist.id,
+            itemID: item.id,
+            titleOverride: "Managed Override",
+            subtitle: "Managed Subtitle",
+            brief: "Managed Brief"
+        )
+        try environment.repository.addSongSection(
+            playlistID: playlist.id,
+            itemID: item.id,
+            startSeconds: 0.02,
+            endSeconds: 0.08,
+            tag: .build,
+            note: "build"
+        )
+        try environment.repository.addSongSection(
+            playlistID: playlist.id,
+            itemID: item.id,
+            startSeconds: 0.18,
+            endSeconds: nil,
+            tag: .drop,
+            note: "hit"
+        )
 
         let bundleURL = makeBundleURL()
         let summary = try ExportBundle(store: environment.store, libraryRoot: environment.root)
@@ -299,6 +325,8 @@ final class ExportTests: XCTestCase {
         )
         XCTAssertEqual(manifest.analysisKeys.count, 2)
         XCTAssertEqual(manifest.beatCount, 2)
+        XCTAssertEqual(manifest.songDetailCount, 1)
+        XCTAssertEqual(manifest.songSectionCount, 2)
 
         let audioRoot = fixture.bundleURL.appendingPathComponent("Audio", isDirectory: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: audioRoot.path))
@@ -371,6 +399,14 @@ final class ExportTests: XCTestCase {
             try source.repository.loadItems(playlistID: fixture.playlist.id)
         )
         XCTAssertEqual(try targetRepository.loadCut(id: fixture.cut.id), fixture.cut)
+        XCTAssertEqual(
+            try targetRepository.loadSongDetails(playlistID: fixture.playlist.id),
+            try source.repository.loadSongDetails(playlistID: fixture.playlist.id)
+        )
+        XCTAssertEqual(
+            try targetRepository.loadSongSections(playlistID: fixture.playlist.id),
+            try source.repository.loadSongSections(playlistID: fixture.playlist.id)
+        )
 
         // The manifest inventory matches what the restored database holds.
         XCTAssertEqual(try rowCount("playlist", in: targetStore), manifest.playlists.count)
@@ -378,6 +414,8 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(try rowCount("cut", in: targetStore), manifest.cutIDs.count)
         XCTAssertEqual(try rowCount("audio_analysis", in: targetStore), manifest.analysisKeys.count)
         XCTAssertEqual(try rowCount("beat", in: targetStore), manifest.beatCount)
+        XCTAssertEqual(try rowCount("song_detail", in: targetStore), manifest.songDetailCount)
+        XCTAssertEqual(try rowCount("song_section", in: targetStore), manifest.songSectionCount)
 
         // Zero re-analysis: a stale scan sees the restored rows as fresh.
         let recorder = CallRecorder()
@@ -593,7 +631,10 @@ final class ExportTests: XCTestCase {
         var object = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: data) as? [String: Any]
         )
-        for key in ["playlists", "itemCount", "cutIDs", "analysisKeys", "beatCount"] {
+        for key in [
+            "playlists", "itemCount", "cutIDs", "analysisKeys", "beatCount",
+            "songDetailCount", "songSectionCount"
+        ] {
             object.removeValue(forKey: key)
         }
         let stripped = try JSONSerialization.data(withJSONObject: object)
@@ -605,5 +646,7 @@ final class ExportTests: XCTestCase {
         XCTAssertEqual(manifest.cutIDs, [])
         XCTAssertEqual(manifest.analysisKeys, [])
         XCTAssertEqual(manifest.beatCount, 0)
+        XCTAssertEqual(manifest.songDetailCount, 0)
+        XCTAssertEqual(manifest.songSectionCount, 0)
     }
 }

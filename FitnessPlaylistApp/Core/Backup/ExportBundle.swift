@@ -111,6 +111,8 @@ struct ExportManifest: Codable, Equatable {
     var cutIDs: [String]
     var analysisKeys: [ManifestAnalysisKey]
     var beatCount: Int
+    var songDetailCount: Int
+    var songSectionCount: Int
 
     static let fileName = "manifest.json"
 
@@ -123,7 +125,9 @@ struct ExportManifest: Codable, Equatable {
         itemCount: Int = 0,
         cutIDs: [String] = [],
         analysisKeys: [ManifestAnalysisKey] = [],
-        beatCount: Int = 0
+        beatCount: Int = 0,
+        songDetailCount: Int = 0,
+        songSectionCount: Int = 0
     ) {
         self.schemaVersion = schemaVersion
         self.appVersion = appVersion
@@ -134,6 +138,8 @@ struct ExportManifest: Codable, Equatable {
         self.cutIDs = cutIDs
         self.analysisKeys = analysisKeys
         self.beatCount = beatCount
+        self.songDetailCount = songDetailCount
+        self.songSectionCount = songSectionCount
     }
 
     // Bundles are same-app-version artifacts: older exports without the
@@ -152,11 +158,19 @@ struct ExportManifest: Codable, Equatable {
             forKey: .analysisKeys
         ) ?? []
         beatCount = try container.decodeIfPresent(Int.self, forKey: .beatCount) ?? 0
+        songDetailCount = try container.decodeIfPresent(
+            Int.self,
+            forKey: .songDetailCount
+        ) ?? 0
+        songSectionCount = try container.decodeIfPresent(
+            Int.self,
+            forKey: .songSectionCount
+        ) ?? 0
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, appVersion, exportedAt, tracks, playlists, itemCount,
-             cutIDs, analysisKeys, beatCount
+             cutIDs, analysisKeys, beatCount, songDetailCount, songSectionCount
     }
 
     static func load(from url: URL) throws -> ExportManifest {
@@ -325,7 +339,9 @@ struct ExportBundle {
             itemCount: inventory.itemCount,
             cutIDs: inventory.cutIDs,
             analysisKeys: inventory.analysisKeys,
-            beatCount: inventory.beatCount
+            beatCount: inventory.beatCount,
+            songDetailCount: inventory.songDetailCount,
+            songSectionCount: inventory.songSectionCount
         )
         try manifest.write(to: staging.appendingPathComponent(ExportManifest.fileName))
 
@@ -613,6 +629,8 @@ struct ExportBundle {
         var cutIDs: [String]
         var analysisKeys: [ManifestAnalysisKey]
         var beatCount: Int
+        var songDetailCount: Int
+        var songSectionCount: Int
     }
 
     private func loadInventory() throws -> Inventory {
@@ -642,12 +660,22 @@ struct ExportBundle {
                 )
             }
             let beatCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM beat") ?? 0
+            let songDetailCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM song_detail"
+            ) ?? 0
+            let songSectionCount = try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM song_section"
+            ) ?? 0
             return Inventory(
                 playlists: playlists,
                 itemCount: itemCount,
                 cutIDs: cutIDs,
                 analysisKeys: analysisKeys,
-                beatCount: beatCount
+                beatCount: beatCount,
+                songDetailCount: songDetailCount,
+                songSectionCount: songSectionCount
             )
         }
     }
