@@ -35,6 +35,10 @@ final class PlaylistBuilderViewModel: ObservableObject {
     @Published private(set) var cuts: [UUID: Cut]
     @Published private(set) var analyses: [String: AudioAnalysis]
     @Published var notes: String
+    @Published private(set) var songDetails: [UUID: SongDetail]
+    @Published private(set) var songSections: [UUID: [SongSection]]
+    @Published var selectedTrackItemID: UUID?
+    @Published private(set) var revision: Int
     /// `nil` = no target set; no overrun warning.
     @Published var targetDurationSeconds: Double? = nil
 
@@ -46,6 +50,8 @@ final class PlaylistBuilderViewModel: ObservableObject {
         entries: [PlaylistEntry],
         cuts: [UUID: Cut],
         analyses: [String: AudioAnalysis],
+        songDetails: [UUID: SongDetail] = [:],
+        songSections: [UUID: [SongSection]] = [:],
         repository: BuildRepository? = nil,
         fileExists: @escaping (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
     ) {
@@ -53,6 +59,10 @@ final class PlaylistBuilderViewModel: ObservableObject {
         self.entries = entries
         self.cuts = cuts
         self.analyses = analyses
+        self.songDetails = songDetails
+        self.songSections = songSections
+        self.selectedTrackItemID = nil
+        self.revision = 0
         self.notes = playlist.notes
         self.repository = repository
         self.fileExists = fileExists
@@ -72,8 +82,109 @@ final class PlaylistBuilderViewModel: ObservableObject {
             entries: entries,
             cuts: cuts,
             analyses: try repository.loadLatestAnalyses(),
+            songDetails: try repository.loadSongDetails(playlistID: playlistID),
+            songSections: try repository.loadSongSections(playlistID: playlistID),
             repository: repository
         )
+        revision = 1
+    }
+
+    // MARK: - Song workspace selection and cue-sheet state
+
+    var selectedTrackEntry: PlaylistEntry? {
+        guard let id = selectedTrackItemID else { return nil }
+        return entries.first { $0.item.id == id && Self.isTrack($0.item.kind) }
+    }
+
+    func selectTrack(itemID: UUID?) {
+        guard let itemID,
+              entries.contains(where: { $0.item.id == itemID && Self.isTrack($0.item.kind) }) else {
+            selectedTrackItemID = nil
+            return
+        }
+        selectedTrackItemID = itemID
+    }
+
+    func detail(for itemID: UUID) -> SongDetail {
+        songDetails[itemID] ?? SongDetail(
+            playlistItemID: itemID,
+            titleOverride: nil,
+            subtitle: "",
+            brief: ""
+        )
+    }
+
+    func sections(for itemID: UUID) -> [SongSection] {
+        songSections[itemID] ?? []
+    }
+
+    func updateSongDetail(
+        itemID: UUID,
+        titleOverride: String?,
+        subtitle: String,
+        brief: String
+    ) throws {
+        guard let repository else { throw BuildRepositoryError.playlistNotFound(playlist.id) }
+        try repository.updateSongDetail(
+            playlistID: playlist.id,
+            itemID: itemID,
+            titleOverride: titleOverride,
+            subtitle: subtitle,
+            brief: brief
+        )
+        try refresh()
+    }
+
+    @discardableResult
+    func addSongSection(
+        itemID: UUID,
+        startSeconds: Double,
+        endSeconds: Double?,
+        tag: CueTag,
+        note: String
+    ) throws -> SongSection {
+        guard let repository else { throw BuildRepositoryError.playlistNotFound(playlist.id) }
+        let section = try repository.addSongSection(
+            playlistID: playlist.id,
+            itemID: itemID,
+            startSeconds: startSeconds,
+            endSeconds: endSeconds,
+            tag: tag,
+            note: note
+        )
+        try refresh()
+        return section
+    }
+
+    func updateSongSection(
+        itemID: UUID,
+        sectionID: UUID,
+        startSeconds: Double,
+        endSeconds: Double?,
+        tag: CueTag,
+        note: String
+    ) throws {
+        guard let repository else { throw BuildRepositoryError.playlistNotFound(playlist.id) }
+        try repository.updateSongSection(
+            playlistID: playlist.id,
+            itemID: itemID,
+            sectionID: sectionID,
+            startSeconds: startSeconds,
+            endSeconds: endSeconds,
+            tag: tag,
+            note: note
+        )
+        try refresh()
+    }
+
+    func deleteSongSection(itemID: UUID, sectionID: UUID) throws {
+        guard let repository else { throw BuildRepositoryError.playlistNotFound(playlist.id) }
+        try repository.deleteSongSection(
+            playlistID: playlist.id,
+            itemID: itemID,
+            sectionID: sectionID
+        )
+        try refresh()
     }
 
     // MARK: - Ordering helpers for the view
@@ -254,6 +365,15 @@ final class PlaylistBuilderViewModel: ObservableObject {
         cuts = reloadedCuts
         analyses = try repository.loadLatestAnalyses()
         notes = playlist.notes
+        songDetails = try repository.loadSongDetails(playlistID: playlist.id)
+        songSections = try repository.loadSongSections(playlistID: playlist.id)
+        if let selectedTrackItemID,
+           !entries.contains(where: {
+               $0.item.id == selectedTrackItemID && Self.isTrack($0.item.kind)
+           }) {
+            self.selectedTrackItemID = nil
+        }
+        revision += 1
     }
 
     // MARK: - Analysis callbacks (hop to main before publishing)
@@ -276,6 +396,7 @@ final class PlaylistBuilderViewModel: ObservableObject {
     /// Builds the cut editor for a track row. An uncut row starts from a
     /// whole-track cut so the first save writes a real fork.
     func makeCutEditorViewModel(for entry: PlaylistEntry) -> CutEditorViewModel? {
+        guard entries.contains(where: { $0.item.id == entry.item.id }) else { return nil }
         guard let repository, let track = entry.track,
               case let .track(_, cutID, _) = entry.item.kind else { return nil }
         let cut: Cut
@@ -305,6 +426,11 @@ final class PlaylistBuilderViewModel: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    private static func isTrack(_ kind: PlaylistItem.Kind) -> Bool {
+        if case .track = kind { return true }
+        return false
+    }
 
     private static func cutIDs(in entries: [PlaylistEntry]) -> Set<UUID> {
         Set(entries.compactMap { entry -> UUID? in
