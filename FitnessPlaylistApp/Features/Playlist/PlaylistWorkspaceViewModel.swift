@@ -84,13 +84,20 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
 
     // MARK: - Loading
 
-    /// Re-reads persisted state and library data, preserving session history.
+    /// External re-sync: re-reads persisted Playlist, Tracks/analyses and
+    /// shared Track Segments from the repository, and clears session undo/redo
+    /// so stale history can never overwrite shared Segments.
     func reload() {
         do {
-            let loaded = try playlistRepository.loadSnapshot(playlistID: playlistID)
+            var loaded = try playlistRepository.loadSnapshot(playlistID: playlistID)
+            for trackID in Set(loaded.entries.map(\.trackID)) {
+                loaded.segmentsByTrack[trackID] = try repository.loadSegments(trackID: trackID)
+            }
             reloadTracksAndAnalyses()
-            snapshot = canonicalized(loaded, loadSegments: true)
-            if let selectedEntryID, !snapshot.entries.contains(where: { $0.id == selectedEntryID }) {
+            let refreshed = canonicalized(loaded, loadSegments: true)
+            history = PlaylistHistory<PlaylistSnapshot>()
+            snapshot = refreshed
+            if let selectedEntryID, !refreshed.entries.contains(where: { $0.id == selectedEntryID }) {
                 self.selectedEntryID = nil
             }
             errorMessage = nil
@@ -123,8 +130,14 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     // MARK: - History / saving
 
     func save() {
+        var payload = snapshot
+        for trackID in snapshot.segmentsByTrack.keys {
+            if let persisted = try? repository.loadSegments(trackID: trackID) {
+                payload.segmentsByTrack[trackID] = persisted
+            }
+        }
         do {
-            try playlistRepository.saveSnapshot(snapshot)
+            try playlistRepository.saveSnapshot(payload)
             errorMessage = nil
         } catch {
             errorMessage = "Could not save Playlist: \(error.localizedDescription)"
@@ -132,60 +145,148 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     func undo() {
+        guard mode == .edit else { return }
+        guard !resyncExternalSegmentsIfDrifted() else { return }
         guard let restored = history.undo(current: snapshot) else { return }
+        let previous = snapshot
+        let changedSegments = changedSegmentTrackIDs(from: previous, to: restored)
         do {
-            try playlistRepository.saveSnapshot(restored)
+            try playlistRepository.saveSnapshot(
+                persistencePayload(restored, changingSegments: changedSegments)
+            )
         } catch {
             _ = history.redo(current: snapshot)
             errorMessage = "Could not undo: \(error.localizedDescription)"
             return
         }
-        let previous = snapshot
         snapshot = restored
         notifySegmentsChanged(from: previous, to: restored)
         errorMessage = nil
     }
 
     func redo() {
+        guard mode == .edit else { return }
+        guard !resyncExternalSegmentsIfDrifted() else { return }
         guard let restored = history.redo(current: snapshot) else { return }
+        let previous = snapshot
+        let changedSegments = changedSegmentTrackIDs(from: previous, to: restored)
         do {
-            try playlistRepository.saveSnapshot(restored)
+            try playlistRepository.saveSnapshot(
+                persistencePayload(restored, changingSegments: changedSegments)
+            )
         } catch {
             _ = history.undo(current: snapshot)
             errorMessage = "Could not redo: \(error.localizedDescription)"
             return
         }
-        let previous = snapshot
         snapshot = restored
         notifySegmentsChanged(from: previous, to: restored)
         errorMessage = nil
     }
 
     private func apply(_ candidate: PlaylistSnapshot) -> Bool {
-        let next = canonicalized(candidate, loadSegments: true)
-        guard next != snapshot else { return false }
+        let intentionalSegments = changedSegmentTrackIDs(from: snapshot, to: candidate)
+        var nextInput = candidate
+        var persistedSegments: [UUID: [TrackSegment]] = [:]
+        let trackIDs = Set(snapshot.segmentsByTrack.keys)
+            .union(candidate.segmentsByTrack.keys)
+        for trackID in trackIDs {
+            guard let persisted = try? repository.loadSegments(trackID: trackID) else { continue }
+            persistedSegments[trackID] = persisted
+            if !intentionalSegments.contains(trackID), nextInput.segmentsByTrack[trackID] != nil {
+                nextInput.segmentsByTrack[trackID] = persisted
+            }
+        }
+        let drifted = snapshot.segmentsByTrack.contains { trackID, old in
+            if let persisted = persistedSegments[trackID] { return old != persisted }
+            return false
+        }
+        let baseline = drifted
+            ? refreshedForExternalSegments(snapshot, persisted: persistedSegments)
+            : snapshot
+        let next = canonicalized(nextInput, loadSegments: true)
+        guard next != baseline else {
+            if drifted {
+                snapshot = baseline
+                history = PlaylistHistory<PlaylistSnapshot>()
+            }
+            return false
+        }
+        let changedSegments = changedSegmentTrackIDs(from: baseline, to: next)
         do {
-            try playlistRepository.saveSnapshot(next)
+            try playlistRepository.saveSnapshot(
+                persistencePayload(next, changingSegments: changedSegments)
+            )
         } catch {
             errorMessage = "Could not save Playlist: \(error.localizedDescription)"
             return false
         }
-        let previous = snapshot
+        if drifted {
+            history = PlaylistHistory<PlaylistSnapshot>()
+        }
         snapshot = next
-        history.record(previous)
-        notifySegmentsChanged(from: previous, to: next)
+        history.record(baseline)
+        notifySegmentsChanged(from: baseline, to: next)
         errorMessage = nil
         return true
     }
 
-    private func notifySegmentsChanged(from previous: PlaylistSnapshot, to next: PlaylistSnapshot) {
-        let keys = Set(previous.segmentsByTrack.keys).union(next.segmentsByTrack.keys)
-        for trackID in keys.sorted(by: { $0.uuidString < $1.uuidString }) {
-            let old = previous.segmentsByTrack[trackID] ?? []
-            let new = next.segmentsByTrack[trackID] ?? []
-            if old != new {
-                onSegmentsChanged?(trackID, new)
+    /// External Segment edits are a resync boundary: refresh the shared lists
+    /// and drop stale history rather than letting a later undo overwrite them.
+    private func resyncExternalSegmentsIfDrifted() -> Bool {
+        var refreshed = snapshot
+        var drifted = false
+        for (trackID, old) in snapshot.segmentsByTrack {
+            guard let persisted = try? repository.loadSegments(trackID: trackID) else { continue }
+            if persisted != old {
+                refreshed.segmentsByTrack[trackID] = persisted
+                drifted = true
             }
+        }
+        guard drifted else { return false }
+        snapshot = refreshed
+        history = PlaylistHistory<PlaylistSnapshot>()
+        return true
+    }
+
+    private func refreshedForExternalSegments(
+        _ input: PlaylistSnapshot,
+        persisted: [UUID: [TrackSegment]]
+    ) -> PlaylistSnapshot {
+        var refreshed = input
+        for (trackID, segments) in persisted where refreshed.segmentsByTrack[trackID] != nil {
+            refreshed.segmentsByTrack[trackID] = segments
+        }
+        return refreshed
+    }
+
+    private func changedSegmentTrackIDs(
+        from previous: PlaylistSnapshot,
+        to next: PlaylistSnapshot
+    ) -> Set<UUID> {
+        var changed = Set<UUID>()
+        for (trackID, old) in previous.segmentsByTrack {
+            guard let new = next.segmentsByTrack[trackID], old != new else { continue }
+            changed.insert(trackID)
+        }
+        return changed
+    }
+
+    private func persistencePayload(
+        _ snapshot: PlaylistSnapshot,
+        changingSegments changed: Set<UUID>
+    ) -> PlaylistSnapshot {
+        var payload = snapshot
+        payload.segmentsByTrack = snapshot.segmentsByTrack.filter { changed.contains($0.key) }
+        return payload
+    }
+
+    private func notifySegmentsChanged(from previous: PlaylistSnapshot, to next: PlaylistSnapshot) {
+        for trackID in previous.segmentsByTrack.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let old = previous.segmentsByTrack[trackID],
+                  let new = next.segmentsByTrack[trackID],
+                  old != new else { continue }
+            onSegmentsChanged?(trackID, new)
         }
     }
 
@@ -501,7 +602,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             errorMessage = "Track duration is unavailable."
             return false
         }
-        let existing = segments(forTrackID: segment.trackID)
+        let existing = segments(forTrackID: segment.trackID, preferRepository: true)
         do {
             let merged = try AnnotationRules.insertingSegment(
                 segment,
@@ -523,7 +624,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             errorMessage = "Track duration is unavailable."
             return false
         }
-        let existing = segments(forTrackID: segment.trackID)
+        let existing = segments(forTrackID: segment.trackID, preferRepository: true)
         guard existing.contains(where: { $0.id == segment.id }) else {
             errorMessage = "Segment not found."
             return false
@@ -546,7 +647,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
 
     @discardableResult
     func deleteSegment(id: UUID, trackID: UUID) -> Bool {
-        let existing = segments(forTrackID: trackID)
+        let existing = segments(forTrackID: trackID, preferRepository: true)
         guard existing.contains(where: { $0.id == id }) else { return false }
         var next = snapshot
         next.segmentsByTrack[trackID] = existing.filter { $0.id != id }
@@ -559,7 +660,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             .union(snapshot.entries.map(\.trackID))
         for trackID in candidateTrackIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
             if snapshot.segmentsByTrack[trackID]?.contains(where: { $0.id == id }) == true
-                || segments(forTrackID: trackID).contains(where: { $0.id == id }) {
+                || segments(forTrackID: trackID, preferRepository: true).contains(where: { $0.id == id }) {
                 return deleteSegment(id: id, trackID: trackID)
             }
         }
@@ -575,10 +676,18 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         segments(forTrackID: trackID)
     }
 
-    private func segments(forTrackID trackID: UUID) -> [TrackSegment] {
-        let stored = snapshot.segmentsByTrack[trackID]
-            ?? (try? repository.loadSegments(trackID: trackID))
-            ?? []
+    private func segments(
+        forTrackID trackID: UUID,
+        preferRepository: Bool = false
+    ) -> [TrackSegment] {
+        let stored: [TrackSegment]
+        if preferRepository, let persisted = try? repository.loadSegments(trackID: trackID) {
+            stored = persisted
+        } else {
+            stored = snapshot.segmentsByTrack[trackID]
+                ?? (try? repository.loadSegments(trackID: trackID))
+                ?? []
+        }
         guard let duration = trackDuration(forTrackID: trackID), duration > 0 else {
             return stored.sorted { lhs, rhs in
                 if lhs.startSeconds != rhs.startSeconds { return lhs.startSeconds < rhs.startSeconds }
@@ -649,28 +758,24 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             errorMessage = "Edit kind mismatch."
             return false
         }
-        return upsertEdit(edit, replacingExisting: false)
+        return upsertEdit(edit)
     }
 
     @discardableResult
     func updateEdit(_ edit: PlaylistEdit) -> Bool {
-        guard snapshot.edits.contains(where: { $0.id == edit.id }) else {
+        guard let existing = snapshot.edits.first(where: { $0.id == edit.id }) else {
             errorMessage = "Edit not found."
             return false
         }
-        return upsertEdit(edit, replacingExisting: true)
-    }
-
-    @discardableResult
-    func restoreEdit(_ edit: PlaylistEdit) -> Bool {
-        guard snapshot.edits.contains(where: { $0.id == edit.id }) == false else {
+        guard edit.entryID == existing.entryID, edit.kind == existing.kind else {
+            errorMessage = "Edit cannot move between entries or change kind."
             return false
         }
-        return upsertEdit(edit, replacingExisting: false)
+        return upsertEdit(edit)
     }
 
-    /// "Restore" for a cut/edit row: removes the edit, restoring the cut audio
-    /// while leaving the entry's Cues intact.
+    /// "Restore" for a cut/edit row: removes the edit, restoring cut audio while
+    /// leaving the entry's Cues intact. Same persistence effect as `deleteEdit`.
     @discardableResult
     func restoreEdit(id: UUID) -> Bool {
         deleteEdit(id: id)
@@ -684,7 +789,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         return apply(next)
     }
 
-    private func upsertEdit(_ edit: PlaylistEdit, replacingExisting _: Bool) -> Bool {
+    private func upsertEdit(_ edit: PlaylistEdit) -> Bool {
         guard let entry = snapshot.entries.first(where: { $0.id == edit.entryID }) else {
             errorMessage = "Playlist Entry not found."
             return false

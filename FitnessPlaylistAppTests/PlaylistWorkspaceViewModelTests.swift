@@ -308,7 +308,9 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(persisted.edits.first { $0.id == levelID }?.gainDB, 6)
 
         XCTAssertTrue(vm.deleteEdit(id: levelID))
-        XCTAssertTrue(vm.restoreEdit(level))
+        persisted = try env.playlistRepository.loadSnapshot(playlistID: playlist.id)
+        XCTAssertEqual(persisted.edits.map(\.id), [cutID])
+        XCTAssertTrue(vm.insertLevel(level))
         persisted = try env.playlistRepository.loadSnapshot(playlistID: playlist.id)
         XCTAssertEqual(persisted.edits.count, 2)
         XCTAssertEqual(persisted.edits.first { $0.id == levelID }?.gainDB, 6)
@@ -429,13 +431,13 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         states.append(vm.snapshot)
 
         vm.selectEntry(id: entryA.id)
-        vm.mode = .live
+        XCTAssertEqual(vm.mode, .edit)
 
         for index in stride(from: states.count - 2, through: 0, by: -1) {
             vm.undo()
             XCTAssertEqual(vm.snapshot, states[index])
             XCTAssertEqual(vm.selectedEntryID, entryA.id)
-            XCTAssertEqual(vm.mode, .live)
+            XCTAssertEqual(vm.mode, .edit)
             try assertPersisted(states[index], environment: env)
         }
         XCTAssertFalse(vm.canUndo)
@@ -452,9 +454,37 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertFalse(vm.canRedo)
 
         vm.redo()
-        XCTAssertEqual(vm.snapshot, states.last)
+        let finalState = try XCTUnwrap(states.last)
+        XCTAssertEqual(vm.snapshot, finalState)
         XCTAssertEqual(vm.selectedEntryID, entryA.id)
-        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(vm.mode, .edit)
+
+        // Live has no undo/redo; both are no-ops without consuming history.
+        vm.mode = .live
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertFalse(vm.canRedo)
+        vm.undo()
+        XCTAssertEqual(vm.snapshot, finalState)
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertFalse(vm.canRedo)
+        vm.redo()
+        XCTAssertEqual(vm.snapshot, finalState)
+        XCTAssertTrue(vm.canUndo)
+        XCTAssertFalse(vm.canRedo)
+
+        vm.mode = .edit
+        vm.undo()
+        XCTAssertEqual(vm.snapshot, states[states.count - 2])
+        XCTAssertTrue(vm.canRedo)
+        vm.mode = .live
+        vm.redo()
+        XCTAssertEqual(vm.snapshot, states[states.count - 2])
+        XCTAssertTrue(vm.canRedo)
+        vm.mode = .edit
+        vm.redo()
+        XCTAssertEqual(vm.snapshot, finalState)
+        XCTAssertFalse(vm.canRedo)
+        XCTAssertEqual(vm.selectedEntryID, entryA.id)
     }
 
     func testRedoClearedAfterNewEdit() throws {
@@ -940,6 +970,11 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
 
         firstVM.reload()
         XCTAssertEqual(firstVM.segments(for: firstEntry.id), [segment])
+        XCTAssertFalse(firstVM.canUndo)
+        XCTAssertFalse(firstVM.canRedo)
+        firstVM.undo()
+        firstVM.redo()
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
 
         secondVM.undo()
         XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [
@@ -985,4 +1020,244 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertFalse(thirdVM.canUndo)
         XCTAssertFalse(thirdVM.canRedo)
     }
+    func testEntryRemovalAndUndoDoNotEmitFalseSegmentCallbacks() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 4, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: 0.5,
+            endSeconds: 1.5,
+            name: "Peak",
+            tag: .drop
+        )
+        try save(
+            playlist: playlist,
+            entries: [entry],
+            segmentsByTrack: [track.id: [segment]],
+            into: env
+        )
+
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        var callbacks: [(UUID, [TrackSegment])] = []
+        vm.onSegmentsChanged = { trackID, segments in
+            callbacks.append((trackID, segments))
+        }
+
+        XCTAssertTrue(vm.removeEntries(ids: [entry.id]))
+        XCTAssertTrue(callbacks.isEmpty)
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
+
+        vm.undo()
+        XCTAssertTrue(callbacks.isEmpty)
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
+
+        XCTAssertTrue(vm.addTracks([track.id]))
+        XCTAssertTrue(callbacks.isEmpty)
+        vm.undo()
+        XCTAssertTrue(callbacks.isEmpty)
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
+    }
+
+    func testReloadAfterExternalSegmentEditClearsStaleHistoryAndPreservesSharedSegments() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 4, frequency: 440, into: env)
+        let firstPlaylist = try env.playlistRepository.createPlaylist(name: "First")
+        let secondPlaylist = try env.playlistRepository.createPlaylist(name: "Second")
+        let firstEntry = makeEntry(playlistID: firstPlaylist.id, trackID: track.id, position: 0)
+        let secondEntry = makeEntry(playlistID: secondPlaylist.id, trackID: track.id, position: 0)
+        try save(playlist: firstPlaylist, entries: [firstEntry], into: env)
+        try save(playlist: secondPlaylist, entries: [secondEntry], into: env)
+
+        let firstVM = makeViewModel(playlistID: firstPlaylist.id, environment: env)
+        let secondVM = makeViewModel(playlistID: secondPlaylist.id, environment: env)
+        var segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: 0.5,
+            endSeconds: 1.5,
+            name: "Peak",
+            tag: .drop
+        )
+        XCTAssertTrue(firstVM.insertSegment(segment))
+        XCTAssertTrue(firstVM.canUndo)
+
+        segment.endSeconds = 2
+        segment.name = "Sprint"
+        XCTAssertTrue(secondVM.updateSegment(segment))
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
+
+        firstVM.reload()
+        XCTAssertEqual(firstVM.segments(for: firstEntry.id), [segment])
+        XCTAssertFalse(firstVM.canUndo)
+        XCTAssertFalse(firstVM.canRedo)
+
+        firstVM.undo()
+        firstVM.redo()
+        XCTAssertEqual(firstVM.segments(for: firstEntry.id), [segment])
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
+    }
+
+    func testMutationAfterExternalSegmentEditDoesNotOverwriteSharedSegments() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 4, frequency: 440, into: env)
+        let firstPlaylist = try env.playlistRepository.createPlaylist(name: "First")
+        let secondPlaylist = try env.playlistRepository.createPlaylist(name: "Second")
+        let firstEntry = makeEntry(playlistID: firstPlaylist.id, trackID: track.id, position: 0)
+        let secondEntry = makeEntry(playlistID: secondPlaylist.id, trackID: track.id, position: 0)
+        try save(playlist: firstPlaylist, entries: [firstEntry], into: env)
+        try save(playlist: secondPlaylist, entries: [secondEntry], into: env)
+
+        let firstVM = makeViewModel(playlistID: firstPlaylist.id, environment: env)
+        let secondVM = makeViewModel(playlistID: secondPlaylist.id, environment: env)
+        var segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: 0.5,
+            endSeconds: 1.5,
+            name: "Peak",
+            tag: .drop
+        )
+        XCTAssertTrue(firstVM.insertSegment(segment))
+        segment.endSeconds = 2
+        segment.name = "Sprint"
+        XCTAssertTrue(secondVM.updateSegment(segment))
+
+        XCTAssertTrue(firstVM.setPresentation(entryID: firstEntry.id, title: "Edited", subtitle: "", brief: ""))
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
+        XCTAssertEqual(firstVM.segments(for: firstEntry.id), [segment])
+        XCTAssertEqual(
+            try env.playlistRepository.loadSnapshot(playlistID: firstPlaylist.id).entries.first?.titleOverride,
+            "Edited"
+        )
+
+        firstVM.undo()
+        XCTAssertEqual(try env.libraryRepository.loadSegments(trackID: track.id), [segment])
+        XCTAssertEqual(firstVM.snapshot.entries.first?.titleOverride, nil)
+        XCTAssertEqual(firstVM.segments(for: firstEntry.id), [segment])
+    }
+
+    func testUpdateEditPinsEntryAndKind() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 4, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entryA = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: track.id, position: 1)
+        try save(playlist: playlist, entries: [entryA, entryB], into: env)
+
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        let cut = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entryA.id,
+            kind: .hardCut,
+            startSeconds: 1,
+            endSeconds: 2,
+            gainDB: 0
+        )
+        var level = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entryB.id,
+            kind: .level,
+            startSeconds: 0,
+            endSeconds: nil,
+            gainDB: 3
+        )
+        XCTAssertTrue(vm.insertHardCut(cut))
+        XCTAssertTrue(vm.insertLevel(level))
+
+        level.gainDB = 6
+        XCTAssertTrue(vm.updateEdit(level))
+        XCTAssertEqual(vm.edits(for: entryB.id).first { $0.id == level.id }?.gainDB, 6)
+
+        var moved = level
+        moved.entryID = entryA.id
+        moved.gainDB = 9
+        XCTAssertFalse(vm.updateEdit(moved))
+        XCTAssertEqual(vm.edits(for: entryA.id).map(\.id), [cut.id])
+        XCTAssertEqual(vm.edits(for: entryB.id).map(\.id), [level.id])
+        XCTAssertEqual(vm.edits(for: entryB.id).first?.gainDB, 6)
+
+        var kindChanged = cut
+        kindChanged.kind = .level
+        kindChanged.gainDB = 2
+        XCTAssertFalse(vm.updateEdit(kindChanged))
+        XCTAssertEqual(vm.edits(for: entryA.id).map(\.id), [cut.id])
+        XCTAssertEqual(vm.edits(for: entryA.id).first?.kind, .hardCut)
+
+        let persisted = try env.playlistRepository.loadSnapshot(playlistID: playlist.id)
+        XCTAssertEqual(persisted.edits.count, 2)
+        XCTAssertEqual(Set(persisted.edits.map(\.id)), [cut.id, level.id])
+        XCTAssertEqual(persisted.edits.first { $0.id == level.id }?.gainDB, 6)
+        XCTAssertEqual(persisted.edits.first { $0.id == cut.id }?.kind, .hardCut)
+    }
+
+    func testRestoreEditRemovesEditAndRestoresCutAudio() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 8, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        try save(playlist: playlist, entries: [entry], into: env)
+
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        let cut = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            kind: .hardCut,
+            startSeconds: 2,
+            endSeconds: 4,
+            gainDB: 0
+        )
+        let cue = PlaylistCue(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            startSeconds: 3,
+            endSeconds: nil,
+            text: "Inside",
+            tag: nil
+        )
+        XCTAssertTrue(vm.insertHardCut(cut))
+        XCTAssertTrue(vm.insertCue(cue))
+        XCTAssertEqual(vm.cueLabels(for: entry.id).first?.isInCut, true)
+
+        XCTAssertTrue(vm.restoreEdit(id: cut.id))
+        XCTAssertTrue(vm.edits(for: entry.id).isEmpty)
+        XCTAssertEqual(vm.cues(for: entry.id).map(\.id), [cue.id])
+        XCTAssertEqual(vm.cueLabels(for: entry.id).first?.isInCut, false)
+        XCTAssertEqual(vm.cueLabels(for: entry.id).first?.editText, "0:03")
+        XCTAssertTrue(try env.playlistRepository.loadSnapshot(playlistID: playlist.id).edits.isEmpty)
+
+        let level = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            kind: .level,
+            startSeconds: 0,
+            endSeconds: nil,
+            gainDB: 3
+        )
+        XCTAssertTrue(vm.insertLevel(level))
+        XCTAssertTrue(vm.restoreEdit(id: level.id))
+        XCTAssertTrue(vm.edits(for: entry.id).isEmpty)
+
+        let secondCut = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            kind: .hardCut,
+            startSeconds: 1,
+            endSeconds: 2,
+            gainDB: 0
+        )
+        XCTAssertTrue(vm.insertHardCut(secondCut))
+        XCTAssertTrue(vm.deleteEdit(id: secondCut.id))
+        XCTAssertTrue(vm.edits(for: entry.id).isEmpty)
+        XCTAssertTrue(try env.playlistRepository.loadSnapshot(playlistID: playlist.id).edits.isEmpty)
+    }
+
 }
