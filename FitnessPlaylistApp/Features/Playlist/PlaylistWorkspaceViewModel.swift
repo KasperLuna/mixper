@@ -19,6 +19,69 @@ enum WorkspaceMode: Equatable {
     case live
 }
 
+struct PlaylistEntryPresentation: Equatable {
+    let entryID: UUID
+    let title: String
+    let titleOverride: String?
+    let subtitle: String
+    let brief: String
+    let defaultTitle: String
+
+    var isTitleOverridden: Bool { titleOverride != nil }
+}
+
+struct PlaylistCueRow: Identifiable, Equatable {
+    let cue: PlaylistCue
+    let label: CueTimestampLabel
+
+    var id: UUID { cue.id }
+    var text: String { cue.text }
+    var tag: AnnotationTag? { cue.tag }
+}
+
+struct PlaylistEditRow: Identifiable, Equatable {
+    let edit: PlaylistEdit
+    let title: String
+    let rangeText: String
+    let statusText: String?
+    let gainText: String?
+    let detailText: String
+    let actionTitle: String
+
+    var id: UUID { edit.id }
+}
+
+struct PlaylistTracklistRow: Identifiable, Equatable {
+    let entry: PlaylistEntry
+    let title: String
+    let subtitle: String
+    let effectiveDuration: Double
+    let isUnavailable: Bool
+    let cautionText: String?
+    let join: Join
+    let autoGainDB: Double?
+
+    var id: UUID { entry.id }
+}
+
+struct PlaylistTracklistSection: Identifiable, Equatable {
+    let role: PlaylistEntryRole
+    let title: String
+    let rows: [PlaylistTracklistRow]
+
+    var id: String { role.rawValue }
+}
+
+extension PlaylistEntryRole {
+    var displayName: String {
+        switch self {
+        case .walkIn: return "Walk-in"
+        case .main: return "Main"
+        case .walkOut: return "Walk-out"
+        }
+    }
+}
+
 /// Live workspace state for one Playlist: auto-saving mutations through
 /// `AnnotationRules`/`PlaylistTiming`, shared track Segments, preflight, and
 /// session-only undo/redo. No explicit Save step and no draft coordinator.
@@ -294,7 +357,11 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     /// storage, and keeps one segment list per entry Track.
     private func canonicalized(_ input: PlaylistSnapshot, loadSegments: Bool) -> PlaylistSnapshot {
         var result = input
-        result.entries = normalizeEntries(result.entries)
+        result.entries = normalizeEntries(result.entries).map { entry in
+            var normalized = entry
+            normalized.join = normalizedJoin(entry.join)
+            return normalized
+        }
         result.cues.sort { lhs, rhs in
             if lhs.startSeconds != rhs.startSeconds { return lhs.startSeconds < rhs.startSeconds }
             return lhs.id.uuidString < rhs.id.uuidString
@@ -463,9 +530,14 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         var result = join
         result.outSeconds = finiteNonNegative(join.outSeconds)
         result.inSeconds = finiteNonNegative(join.inSeconds)
-        if result.mode == .hardCut {
+        switch result.mode {
+        case .hardCut:
             result.outSeconds = 0
             result.inSeconds = 0
+        case .crossfade:
+            result.inSeconds = result.outSeconds
+        case .fadeOutIn:
+            break
         }
         return result
     }
@@ -841,6 +913,118 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     // MARK: - Derived state
+
+    func presentation(for entryID: UUID) -> PlaylistEntryPresentation? {
+        guard let entry = snapshot.entries.first(where: { $0.id == entryID }) else { return nil }
+        let trackTitle = tracksByID[entry.trackID]?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultTitle: String
+        if let trackTitle, !trackTitle.isEmpty {
+            defaultTitle = trackTitle
+        } else {
+            defaultTitle = tracksByID[entry.trackID] == nil ? "Unavailable Track" : "Untitled Track"
+        }
+        let override = entry.titleOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOverride = (override?.isEmpty ?? true) ? nil : override
+        return PlaylistEntryPresentation(
+            entryID: entryID,
+            title: effectiveOverride ?? defaultTitle,
+            titleOverride: effectiveOverride,
+            subtitle: entry.subtitle,
+            brief: entry.brief,
+            defaultTitle: defaultTitle
+        )
+    }
+
+    func cueRows(for entryID: UUID) -> [PlaylistCueRow] {
+        let cues = cues(for: entryID)
+        let labels = cueLabels(for: entryID)
+        return zip(cues, labels).map { PlaylistCueRow(cue: $0, label: $1) }
+    }
+
+    func editRows(for entryID: UUID) -> [PlaylistEditRow] {
+        edits(for: entryID).map { edit in
+            let startText = PlaylistTiming.timeText(edit.startSeconds)
+            switch edit.kind {
+            case .hardCut:
+                let endText = PlaylistTiming.timeText(edit.endSeconds ?? edit.startSeconds)
+                let rangeText = "\(startText)–\(endText)"
+                return PlaylistEditRow(
+                    edit: edit,
+                    title: "Hard Cut",
+                    rangeText: rangeText,
+                    statusText: "In cut",
+                    gainText: nil,
+                    detailText: "\(rangeText) · In cut",
+                    actionTitle: "Restore"
+                )
+            case .level:
+                let rangeText: String
+                if let end = edit.endSeconds {
+                    rangeText = "\(startText)–\(PlaylistTiming.timeText(end))"
+                } else {
+                    rangeText = "Whole entry"
+                }
+                let gainText = String(format: "%+.1f dB", edit.gainDB)
+                return PlaylistEditRow(
+                    edit: edit,
+                    title: "Level",
+                    rangeText: rangeText,
+                    statusText: nil,
+                    gainText: gainText,
+                    detailText: "\(rangeText) · \(gainText)",
+                    actionTitle: "Delete"
+                )
+            }
+        }
+    }
+
+    var tracklistSections: [PlaylistTracklistSection] {
+        let ordered = snapshot.entries.sorted { lhs, rhs in
+            if lhs.position != rhs.position { return lhs.position < rhs.position }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        return [PlaylistEntryRole.walkIn, .main, .walkOut].map { role in
+            let rows = ordered.filter { $0.role == role }.map { entry in
+                let track = tracksByID[entry.trackID]
+                let unavailable = track?.status != .present
+                let autoGain: Double? = snapshot.playlist.autoNormalize
+                    ? analysesByTrack[entry.trackID]?.appliedGainDB
+                    : nil
+                return PlaylistTracklistRow(
+                    entry: entry,
+                    title: presentation(for: entry.id)?.title ?? "Unavailable Track",
+                    subtitle: entry.subtitle,
+                    effectiveDuration: effectiveDuration(for: entry.id),
+                    isUnavailable: unavailable,
+                    cautionText: unavailable ? "Unavailable" : nil,
+                    join: entry.join,
+                    autoGainDB: autoGain
+                )
+            }
+            return PlaylistTracklistSection(role: role, title: role.displayName, rows: rows)
+        }
+    }
+
+    func classClock(for entryID: UUID?, effectivePosition: Double = 0) -> PlaylistClassClock {
+        let ordered = snapshot.entries.sorted { lhs, rhs in
+            if lhs.position != rhs.position { return lhs.position < rhs.position }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        let durations = Dictionary(uniqueKeysWithValues: ordered.map { entry in
+            let available = tracksByID[entry.trackID]?.status == .present
+            return (entry.id, available ? effectiveDuration(for: entry.id) : 0)
+        })
+        return PlaylistTiming.classClock(
+            entries: ordered,
+            effectiveDurations: durations,
+            currentEntryID: entryID,
+            effectivePosition: effectivePosition
+        )
+    }
+
+    func classRemaining(for entryID: UUID?, effectivePosition: Double = 0) -> Double {
+        classClock(for: entryID, effectivePosition: effectivePosition).remaining
+    }
 
     func effectiveDuration(for entryID: UUID) -> Double {
         guard let entry = snapshot.entries.first(where: { $0.id == entryID }) else { return 0 }

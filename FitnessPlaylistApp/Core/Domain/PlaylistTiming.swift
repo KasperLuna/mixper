@@ -92,6 +92,11 @@ struct TimeMapping: Equatable {
     }
 }
 
+struct PlaylistClassClock: Equatable {
+    let mainWallClockDuration: Double
+    let remaining: Double
+}
+
 struct CueTimestampLabel: Equatable {
     let sourceText: String
     let effectiveText: String?
@@ -137,7 +142,11 @@ enum PlaylistTiming {
         effectiveDurations: [UUID: Double]
     ) -> Double {
         let mains = entries
-            .filter { $0.role == .main }
+            .filter { entry in
+                guard entry.role == .main else { return false }
+                let duration = effectiveDurations[entry.id] ?? 0
+                return duration.isFinite && duration > 0
+            }
             .sorted { lhs, rhs in
                 if lhs.position != rhs.position { return lhs.position < rhs.position }
                 return lhs.id.uuidString < rhs.id.uuidString
@@ -155,6 +164,80 @@ enum PlaylistTiming {
             }
         }
         return max(total, 0)
+    }
+
+    /// Class clock over a playable sequence. Main wall clock counts playable
+    /// Main effective durations minus Main→Main crossfade overlaps. Walk-in
+    /// shows the upcoming Main time; Walk-out shows zero. For a Main entry at
+    /// effective position `p`, remaining is the scheduled Main wall clock from
+    /// that Main's start through the last Main minus `p`, clamped at zero.
+    static func classClock(
+        entries: [PlaylistEntry],
+        effectiveDurations: [UUID: Double],
+        currentEntryID: UUID?,
+        effectivePosition: Double
+    ) -> PlaylistClassClock {
+        let clamp: (Double) -> Double = { value in
+            guard value.isFinite else { return 0 }
+            return max(value, 0)
+        }
+        let ordered = entries.sorted { lhs, rhs in
+            if lhs.position != rhs.position { return lhs.position < rhs.position }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        let mains = ordered.filter { entry in
+            guard entry.role == .main else { return false }
+            return clamp(effectiveDurations[entry.id] ?? 0) > 0
+        }
+        let durations = Dictionary(
+            uniqueKeysWithValues: mains.map { ($0.id, clamp(effectiveDurations[$0.id] ?? 0)) }
+        )
+        let total = mainWallClockDuration(entries: mains, effectiveDurations: durations)
+
+        var offsets: [UUID: Double] = [:]
+        var cursor = 0.0
+        for (index, main) in mains.enumerated() {
+            offsets[main.id] = cursor
+            guard index + 1 < mains.count else { continue }
+            let duration = durations[main.id] ?? 0
+            let nextDuration = durations[mains[index + 1].id] ?? 0
+            let overlap = joinOverlap(
+                join: main.join,
+                outgoingEffectiveDuration: duration,
+                incomingEffectiveDuration: nextDuration
+            )
+            cursor += max(duration - overlap, 0)
+        }
+
+        guard let currentEntryID,
+              let current = ordered.first(where: { $0.id == currentEntryID }) else {
+            return PlaylistClassClock(mainWallClockDuration: total, remaining: total)
+        }
+
+        let position = clamp(effectivePosition)
+        let remaining: Double
+        switch current.role {
+        case .walkIn:
+            remaining = total
+        case .walkOut:
+            remaining = 0
+        case .main:
+            if let start = offsets[current.id] {
+                remaining = max(total - start - position, 0)
+            } else if let currentIndex = ordered.firstIndex(where: { $0.id == current.id }) {
+                let nextStart = ordered.enumerated().first { index, entry in
+                    index > currentIndex && entry.role == .main && offsets[entry.id] != nil
+                }.flatMap { offsets[$0.element.id] } ?? total
+                remaining = max(total - nextStart - position, 0)
+            } else {
+                remaining = total
+            }
+        }
+        return PlaylistClassClock(mainWallClockDuration: total, remaining: remaining)
+    }
+
+    static func timeText(_ seconds: Double) -> String {
+        format(seconds)
     }
 
     static func cueLabel(_ cue: PlaylistCue, mapping: TimeMapping) -> CueTimestampLabel {

@@ -1,0 +1,533 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+extension UTType {
+    static let playlistEntryID = UTType(
+        exportedAs: "com.kasperluna.fitnessplaylist.playlist-entry-id",
+        conformingTo: .data
+    )
+}
+
+struct PlaylistEntryDragPayload: Codable, Equatable, Transferable {
+    let entryIDs: [UUID]
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .playlistEntryID)
+    }
+}
+
+struct PlaylistTracklistView: View {
+    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    var onShowInFinder: ((Track) -> Void)? = nil
+    var onLocateTrack: ((UUID) -> Void)? = nil
+    var onShowTrackInfo: ((UUID) -> Void)? = nil
+
+    @State private var showingAddTracks = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(viewModel.tracklistSections) { section in
+                        TracklistSectionView(
+                            viewModel: viewModel,
+                            section: section,
+                            lastEntryID: lastEntryID,
+                            onShowInFinder: onShowInFinder,
+                            onLocateTrack: onLocateTrack,
+                            onShowTrackInfo: onShowTrackInfo
+                        )
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
+            }
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var lastEntryID: UUID? {
+        viewModel.snapshot.entries.last?.id
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    showingAddTracks = true
+                } label: {
+                    Label("Add Tracks", systemImage: "plus")
+                        .font(.callout.weight(.medium))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Add Tracks from the Track Library to Main")
+                .accessibilityLabel("Add Tracks")
+                .popover(isPresented: $showingAddTracks, arrowEdge: .trailing) {
+                    AddTracksPickerView(
+                        viewModel: viewModel,
+                        onCancel: { showingAddTracks = false }
+                    ) { trackIDs in
+                        viewModel.addTracks(trackIDs)
+                        showingAddTracks = false
+                    }
+                }
+                Spacer(minLength: 0)
+                Text("Tracklist")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Toggle(
+                    "Auto Normalize",
+                    isOn: Binding(
+                        get: { viewModel.snapshot.playlist.autoNormalize },
+                        set: { viewModel.setAutoNormalize($0) }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help("Apply automatic loudness gain to each entry")
+                Text(viewModel.snapshot.playlist.autoNormalize ? "On" : "Off")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(
+                        "Auto Normalize \(viewModel.snapshot.playlist.autoNormalize ? "On" : "Off")"
+                    )
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+}
+
+private struct TracklistSectionView: View {
+    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    let section: PlaylistTracklistSection
+    let lastEntryID: UUID?
+    let onShowInFinder: ((Track) -> Void)?
+    let onLocateTrack: ((UUID) -> Void)?
+    let onShowTrackInfo: ((UUID) -> Void)?
+
+    @State private var isEntryDropTargeted = false
+    @State private var isLibraryDropTargeted = false
+
+    private var isDropTargeted: Bool {
+        isEntryDropTargeted || isLibraryDropTargeted
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(section.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text("\(section.rows.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 6)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(section.title) section, \(section.rows.count) tracks")
+
+            if section.rows.isEmpty {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(
+                        isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.4),
+                        style: StrokeStyle(lineWidth: 1, dash: [4])
+                    )
+                    .frame(minHeight: 44)
+                    .overlay {
+                        Text("Drop Tracks here")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+            } else {
+                ForEach(section.rows) { row in
+                    TracklistRowView(
+                        viewModel: viewModel,
+                        row: row,
+                        isSelected: viewModel.selectedEntryID == row.id,
+                        onShowInFinder: onShowInFinder,
+                        onLocateTrack: onLocateTrack,
+                        onShowTrackInfo: onShowTrackInfo
+                    )
+                    if row.id != lastEntryID {
+                        JoinChipView(viewModel: viewModel, join: row.join, entryID: row.id)
+                    }
+                }
+            }
+        }
+        .padding(6)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
+        )
+        .dropDestination(for: PlaylistEntryDragPayload.self) { payloads, _ in
+            handleEntryDrop(payloads)
+        } isTargeted: { targeted in
+            isEntryDropTargeted = targeted
+        }
+        .dropDestination(for: LibraryTrackDragPayload.self) { payloads, _ in
+            let trackIDs = payloads.flatMap(\.trackIDs)
+            guard !trackIDs.isEmpty else { return false }
+            return viewModel.addTracks(trackIDs, role: section.role)
+        } isTargeted: { targeted in
+            isLibraryDropTargeted = targeted
+        }
+    }
+
+    private func handleEntryDrop(_ payloads: [PlaylistEntryDragPayload]) -> Bool {
+        guard let sourceID = payloads.first?.entryIDs.first,
+              viewModel.snapshot.entries.contains(where: { $0.id == sourceID }) else {
+            return false
+        }
+        let remaining = viewModel.snapshot.entries.filter {
+            $0.role == section.role && $0.id != sourceID
+        }
+        _ = viewModel.moveEntry(id: sourceID, toRole: section.role, index: remaining.count)
+        return true
+    }
+}
+
+private struct TracklistRowView: View {
+    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    let row: PlaylistTracklistRow
+    let isSelected: Bool
+    let onShowInFinder: ((Track) -> Void)?
+    let onLocateTrack: ((UUID) -> Void)?
+    let onShowTrackInfo: ((UUID) -> Void)?
+
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        Button {
+            viewModel.selectEntry(id: row.id)
+        } label: {
+            rowContent
+        }
+        .buttonStyle(.plain)
+        .draggable(PlaylistEntryDragPayload(entryIDs: [row.id]))
+        .dropDestination(for: PlaylistEntryDragPayload.self) { payloads, _ in
+            handleEntryDrop(payloads)
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
+        .contextMenu {
+            contextMenuContent
+        }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [5]))
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityLabel(accessibilityText)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 8) {
+            if row.isUnavailable {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+            } else if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(row.isUnavailable ? Color.secondary : Color.primary)
+                if row.isUnavailable {
+                    Text(row.cautionText ?? "Unavailable")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+                if !row.subtitle.isEmpty {
+                    Text(row.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let gain = row.autoGainDB {
+                    Text("Auto \(String(format: "%+.1f", gain)) dB")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            Text(PlaylistTransportStrip.formatDuration(row.effectiveDuration))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(minHeight: 44, alignment: .leading)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(
+                    isSelected ? Color.accentColor.opacity(0.55) : Color.clear,
+                    lineWidth: 1
+                )
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var accessibilityText: String {
+        var parts = [row.title]
+        if row.isUnavailable {
+            parts.append("Unavailable")
+        } else if !row.subtitle.isEmpty {
+            parts.append(row.subtitle)
+        }
+        parts.append("effective \(PlaylistTransportStrip.formatDuration(row.effectiveDuration))")
+        if let gain = row.autoGainDB {
+            parts.append("auto gain \(String(format: "%+.1f", gain)) dB")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    @ViewBuilder
+    private var contextMenuContent: some View {
+        Menu("Move to Role") {
+            ForEach([PlaylistEntryRole.walkIn, .main, .walkOut], id: \.rawValue) { role in
+                Button(role.displayName) {
+                    moveToRole(role)
+                }
+                .disabled(role == row.entry.role)
+            }
+        }
+        Button("Remove from Playlist", role: .destructive) {
+            viewModel.removeEntries(ids: [row.id])
+        }
+        Divider()
+        if let track = viewModel.track(for: row.id) {
+            Button("Show in Finder") {
+                if let onShowInFinder {
+                    onShowInFinder(track)
+                } else {
+                    TrackFileAccess.reveal(track)
+                }
+            }
+            .disabled(!TrackFileAccess.canReveal(track))
+        } else {
+            Button("Show in Finder") {}
+                .disabled(true)
+        }
+        if row.isUnavailable {
+            Button("Locate…") {
+                onLocateTrack?(row.entry.trackID)
+            }
+            .disabled(onLocateTrack == nil)
+        }
+        Button("Track Info") {
+            onShowTrackInfo?(row.entry.trackID)
+        }
+        .disabled(onShowTrackInfo == nil)
+    }
+
+    private func moveToRole(_ role: PlaylistEntryRole) {
+        let remaining = viewModel.snapshot.entries.filter {
+            $0.role == role && $0.id != row.id
+        }
+        _ = viewModel.moveEntry(id: row.id, toRole: role, index: remaining.count)
+    }
+
+    private func handleEntryDrop(_ payloads: [PlaylistEntryDragPayload]) -> Bool {
+        guard let sourceID = payloads.first?.entryIDs.first,
+              sourceID != row.id,
+              viewModel.snapshot.entries.contains(where: { $0.id == sourceID }) else {
+            return false
+        }
+        let remaining = viewModel.snapshot.entries.filter {
+            $0.role == row.entry.role && $0.id != sourceID
+        }
+        let index = remaining.firstIndex(where: { $0.id == row.id }) ?? remaining.count
+        _ = viewModel.moveEntry(id: sourceID, toRole: row.entry.role, index: index)
+        return true
+    }
+}
+
+private struct JoinChipView: View {
+    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    let join: Join
+    let entryID: UUID
+
+    @State private var showingPopover = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                showingPopover.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: iconName)
+                        .font(.caption2)
+                        .accessibilityHidden(true)
+                    Text(labelText)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                    if join.beatSnap {
+                        Image(systemName: "metronome.fill")
+                            .font(.caption2)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.secondary.opacity(0.1), in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Edit Join: \(accessibleText)")
+            .accessibilityLabel("Edit Join after Track: \(accessibleText)")
+            .popover(isPresented: $showingPopover, arrowEdge: .trailing) {
+                JoinEditorPopover(viewModel: viewModel, entryID: entryID)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+    }
+
+    private var labelText: String {
+        switch join.mode {
+        case .crossfade:
+            return "Crossfade \(Self.formatSeconds(join.outSeconds))"
+        case .fadeOutIn:
+            return "Fade out \(Self.formatSeconds(join.outSeconds)) / in \(Self.formatSeconds(join.inSeconds))"
+        case .hardCut:
+            return "Hard cut"
+        }
+    }
+
+    private var accessibleText: String {
+        join.beatSnap ? "\(labelText), beat snap on" : labelText
+    }
+
+    private var iconName: String {
+        switch join.mode {
+        case .crossfade: return "arrow.left.arrow.right"
+        case .fadeOutIn: return "waveform"
+        case .hardCut: return "scissors"
+        }
+    }
+
+    private static func formatSeconds(_ seconds: Double) -> String {
+        guard seconds.isFinite else { return "0 s" }
+        let rounded = (max(seconds, 0) * 100).rounded() / 100
+        return String(format: "%g s", rounded)
+    }
+}
+
+private struct AddTracksPickerView: View {
+    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    let onCancel: () -> Void
+    let onAdd: ([UUID]) -> Void
+
+    @State private var selection: Set<UUID> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Add Tracks to Main")
+                .font(.headline)
+            let tracks = availableTracks
+            if tracks.isEmpty {
+                Text("No Tracks in the Track Library.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(tracks) { track in
+                            trackRow(track)
+                        }
+                    }
+                }
+                .frame(height: 240)
+            }
+            HStack {
+                Spacer()
+                Button(action: onCancel) {
+                    Text("Cancel")
+                        .frame(minHeight: 44)
+                }
+                .keyboardShortcut(.cancelAction)
+                Button {
+                    let ordered = tracks.map(\.id).filter { selection.contains($0) }
+                    guard !ordered.isEmpty else { return }
+                    onAdd(ordered)
+                } label: {
+                    Text("Add Tracks")
+                        .frame(minHeight: 44)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(selection.isEmpty)
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
+    private var availableTracks: [Track] {
+        viewModel.tracksByID.values
+            .filter { $0.status == .present }
+            .sorted { lhs, rhs in
+                let comparison = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+                if comparison != .orderedSame { return comparison == .orderedAscending }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+    }
+
+    private func trackRow(_ track: Track) -> some View {
+        let isSelected = selection.contains(track.id)
+        return Button {
+            if isSelected {
+                selection.remove(track.id)
+            } else {
+                selection.insert(track.id)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(track.title.isEmpty ? "Untitled" : track.title)
+                        .font(.callout)
+                        .lineLimit(1)
+                    if !track.artist.isEmpty {
+                        Text(track.artist)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(track.title.isEmpty ? "Untitled" : track.title)
+        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+    }
+}
