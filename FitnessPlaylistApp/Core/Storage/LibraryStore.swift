@@ -6,7 +6,7 @@ enum LibraryStoreError: Error {
 }
 
 final class LibraryStore {
-    static let schemaVersion = 3
+    static let schemaVersion = 4
 
     let dbWriter: any DatabaseWriter
 
@@ -83,6 +83,11 @@ final class LibraryStore {
             )
             try db.execute(sql: "ALTER TABLE track ADD COLUMN bpm_tag REAL")
         }
+        migrator.registerMigration("v4_song_cue_sheets") { db in
+            for statement in songCueSchemaStatements {
+                try db.execute(sql: statement)
+            }
+        }
         try migrator.migrate(writer)
     }
 
@@ -110,6 +115,38 @@ final class LibraryStore {
             PRIMARY KEY (content_sha256, analyzer_version, time_seconds)
         )
         """
+
+    /// v4: per-song detail and cue sections, owned by the playlist item so
+    /// removing an item (or its playlist) cascades the sheet.
+    private static let songCueSchemaStatements: [String] = [
+        """
+        CREATE TABLE song_detail (
+            playlist_item_id TEXT PRIMARY KEY NOT NULL REFERENCES playlist_item(id) ON DELETE CASCADE,
+            playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
+            title_override TEXT,
+            subtitle TEXT NOT NULL DEFAULT '',
+            brief TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE song_section (
+            id TEXT PRIMARY KEY NOT NULL,
+            playlist_item_id TEXT NOT NULL REFERENCES playlist_item(id) ON DELETE CASCADE,
+            playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
+            start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
+            end_seconds REAL CHECK (end_seconds IS NULL OR end_seconds > start_seconds),
+            tag TEXT NOT NULL DEFAULT 'none',
+            note TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE INDEX idx_song_section_playlist_item_start
+            ON song_section (playlist_item_id, start_seconds)
+        """
+    ]
 
     private static let schemaStatements: [String] = [
         """
