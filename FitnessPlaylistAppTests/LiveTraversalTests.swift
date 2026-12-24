@@ -478,6 +478,59 @@ final class LiveTraversalTests: XCTestCase {
         XCTAssertNil(silence.nextCue(entryIndex: 5, sourceSeconds: 1))
     }
 
+    func testCueEligibilityMatchesTask8CutRule() {
+        let itemID = UUID()
+        let trackID = UUID()
+        let overlapStartID = UUID()
+        let endsAtStartID = UUID()
+        let pointBeforeID = UUID()
+        let pointAtStartID = UUID()
+        let overlapEndID = UUID()
+        let startsAtEndID = UUID()
+        let pointAtEndID = UUID()
+        let sections = [
+            makeSection(id: overlapStartID, itemID: itemID, start: 5, end: 15),
+            makeSection(id: endsAtStartID, itemID: itemID, start: 5, end: 10),
+            makeSection(id: pointBeforeID, itemID: itemID, start: 5),
+            makeSection(id: pointAtStartID, itemID: itemID, start: 10),
+            makeSection(id: overlapEndID, itemID: itemID, start: 45, end: 55),
+            makeSection(id: startsAtEndID, itemID: itemID, start: 50, end: 60),
+            makeSection(id: pointAtEndID, itemID: itemID, start: 50)
+        ]
+        let traversal = LiveTraversal.make(
+            program: [makeItem(
+                sourceItemID: itemID,
+                trackID: trackID,
+                durationSeconds: 50,
+                inFrame: 1000,
+                outFrame: 5000
+            )],
+            tracks: [trackID: makeTrack(id: trackID, sampleRate: 100)],
+            details: [:],
+            sections: [itemID: sections],
+            segmentNames: [:]
+        )
+        let entry = traversal.entries[0]
+        XCTAssertEqual(entry.audibleStartSeconds, 10)
+        XCTAssertEqual(entry.audibleEndSeconds, 50)
+        let byID = Dictionary(uniqueKeysWithValues: entry.cues.map { ($0.id, $0) })
+
+        XCTAssertTrue(byID[overlapStartID]?.isEligible(for: entry) == true,
+                      "a range starting before the cut but overlapping is eligible")
+        XCTAssertFalse(byID[endsAtStartID]?.isEligible(for: entry) == true,
+                       "a range ending exactly at the cut start does not overlap")
+        XCTAssertFalse(byID[pointBeforeID]?.isEligible(for: entry) == true,
+                       "a point before the cut start is outside")
+        XCTAssertTrue(byID[pointAtStartID]?.isEligible(for: entry) == true,
+                      "a point at the cut start is inside")
+        XCTAssertTrue(byID[overlapEndID]?.isEligible(for: entry) == true,
+                      "a range starting inside and ending past the cut is eligible")
+        XCTAssertFalse(byID[startsAtEndID]?.isEligible(for: entry) == true,
+                       "a range starting at the cut end is outside")
+        XCTAssertFalse(byID[pointAtEndID]?.isEligible(for: entry) == true,
+                       "a point at the cut end is outside")
+    }
+
     func testCueLabelPrecedenceAndSorting() {
         let itemID = UUID()
         let trackID = UUID()

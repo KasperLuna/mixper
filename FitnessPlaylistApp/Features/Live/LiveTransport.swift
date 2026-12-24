@@ -678,7 +678,11 @@ final class LiveViewModel: ObservableObject {
             entryIndex: index,
             sourceSeconds: sourceSeconds
         )
-        nextSongTitle = info.traversal.nextPlayableEntry(after: index)?.title ?? nextTitle
+        if info.traversal.entries.isEmpty {
+            nextSongTitle = nextTitle
+        } else {
+            nextSongTitle = info.traversal.nextPlayableEntry(after: index)?.title
+        }
 
         if let window = LiveTime.segmentWindow(resolved: program, currentIndex: index) {
             segmentRemaining = max(window.startSeconds + window.durationSeconds - elapsed, 0)

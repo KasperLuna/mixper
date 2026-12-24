@@ -283,7 +283,7 @@ struct LiveView: View {
                 }
                 .padding(4)
             }
-            .onChange(of: viewModel.currentEntryIndex) { _, newValue in
+            .onChange(of: viewModel.currentEntryIndex, initial: true) { _, newValue in
                 guard viewModel.autoFollowActive else { return }
                 withAnimation(.easeInOut(duration: 0.35)) {
                     proxy.scrollTo(newValue, anchor: .top)
@@ -512,6 +512,12 @@ private struct LiveEntryView: View {
                     .foregroundStyle(.white.opacity(0.55))
                     .lineLimit(1)
             }
+            if !entry.brief.isEmpty {
+                Text(entry.brief)
+                    .font(.system(size: 24))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(2)
+            }
             ForEach(entry.cues) { cue in
                 LiveCueRow(
                     cue: cue,
@@ -527,8 +533,7 @@ private struct LiveEntryView: View {
     }
 
     private func isOutsideCut(_ cue: LiveCue) -> Bool {
-        cue.startSeconds < entry.audibleStartSeconds
-            || cue.startSeconds >= entry.audibleEndSeconds
+        !cue.isEligible(for: entry)
     }
 
     private func cueLabel(_ cue: LiveCue) -> String {

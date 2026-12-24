@@ -7,6 +7,17 @@ struct LiveCue: Identifiable, Equatable {
     var tag: CueTag
     var note: String
     var label: String
+
+    /// Task 8 eligible-cut rule shared by active-cue lookup and the Live
+    /// whole-class list: a range cue is eligible when it overlaps the audible
+    /// window; a point cue must start inside the audible window.
+    func isEligible(for entry: LiveEntry) -> Bool {
+        if let end = endSeconds {
+            return end > entry.audibleStartSeconds && startSeconds < entry.audibleEndSeconds
+        }
+        return startSeconds >= entry.audibleStartSeconds
+            && startSeconds < entry.audibleEndSeconds
+    }
 }
 
 struct LiveEntry: Identifiable, Equatable {
@@ -74,13 +85,7 @@ struct LiveTraversal: Equatable {
             }
             return lhs.id.uuidString < rhs.id.uuidString
         }
-        let eligible = cues.filter { cue in
-            if let end = cue.endSeconds {
-                return end > entry.audibleStartSeconds && cue.startSeconds < entry.audibleEndSeconds
-            }
-            return cue.startSeconds >= entry.audibleStartSeconds
-                && cue.startSeconds < entry.audibleEndSeconds
-        }
+        let eligible = cues.filter { $0.isEligible(for: entry) }
         guard let candidate = eligible.last(where: { $0.startSeconds <= sourceSeconds }) else {
             return nil
         }

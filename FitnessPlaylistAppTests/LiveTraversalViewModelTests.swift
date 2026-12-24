@@ -391,4 +391,129 @@ final class LiveTraversalViewModelTests: XCTestCase {
         viewModel.tick()
         XCTAssertTrue(viewModel.autoFollowActive)
     }
+
+    func testTrailingSilenceNextSongTitleIsNilWhenTraversalExists() throws {
+        let itemA = UUID()
+        let itemSilence = UUID()
+        let trackAID = UUID()
+        let trackA = makeTrack(id: trackAID, title: "Track A")
+        let program = [
+            makeItem(sourceItemID: itemA, trackID: trackAID, durationSeconds: 30),
+            makeItem(sourceItemID: itemSilence, trackID: nil, isSilence: true, durationSeconds: 10)
+        ]
+        let traversal = LiveTraversal.make(
+            program: program,
+            tracks: [trackAID: trackA],
+            details: [:],
+            sections: [:],
+            segmentNames: [:]
+        )
+        XCTAssertFalse(traversal.entries.isEmpty)
+        XCTAssertTrue(traversal.entries[1].isSilence)
+
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let viewModel = makeViewModel(
+            program: program,
+            traversal: traversal,
+            tracks: [trackAID: trackA],
+            engine: engine,
+            journal: journal
+        )
+        viewModel.beginLive()
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 5
+        viewModel.tick()
+        XCTAssertNil(viewModel.nextSongTitle, "trailing silence must not be named as the next song")
+
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 1
+        viewModel.tick()
+        XCTAssertNil(viewModel.nextSongTitle)
+    }
+
+    func testNextSongTitleFallsBackToLegacyWhenTraversalEmpty() throws {
+        let itemA = UUID()
+        let itemB = UUID()
+        let trackAID = UUID()
+        let trackBID = UUID()
+        let trackA = makeTrack(id: trackAID, title: "Track A")
+        let trackB = makeTrack(id: trackBID, title: "Track B")
+        let program = [
+            makeItem(sourceItemID: itemA, trackID: trackAID, durationSeconds: 30),
+            makeItem(sourceItemID: itemB, trackID: trackBID, durationSeconds: 30)
+        ]
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let viewModel = makeViewModel(
+            program: program,
+            traversal: .empty,
+            tracks: [trackAID: trackA, trackBID: trackB],
+            engine: engine,
+            journal: journal
+        )
+        XCTAssertTrue(viewModel.entries.isEmpty)
+        viewModel.beginLive()
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 5
+        viewModel.tick()
+        XCTAssertEqual(viewModel.nextSongTitle, "Track B")
+    }
+
+    func testDeactivateResetsAutoFollow() throws {
+        let itemID = UUID()
+        let trackID = UUID()
+        let track = makeTrack(id: trackID, title: "Warmup")
+        let program = [makeItem(sourceItemID: itemID, trackID: trackID, durationSeconds: 60)]
+        let traversal = LiveTraversal.make(
+            program: program,
+            tracks: [trackID: track],
+            details: [:],
+            sections: [:],
+            segmentNames: [:]
+        )
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let viewModel = makeViewModel(
+            program: program,
+            traversal: traversal,
+            tracks: [trackID: track],
+            engine: engine,
+            journal: journal
+        )
+        viewModel.beginLive()
+        viewModel.noteManualScroll()
+        XCTAssertFalse(viewModel.autoFollowActive)
+        viewModel.deactivate()
+        XCTAssertTrue(viewModel.autoFollowActive)
+    }
+
+    func testEmptyProgramResetsTraversalFields() throws {
+        let itemID = UUID()
+        let trackID = UUID()
+        let track = makeTrack(id: trackID, title: "Warmup")
+        let program = [makeItem(sourceItemID: itemID, trackID: trackID, durationSeconds: 60)]
+        let traversal = LiveTraversal.make(
+            program: program,
+            tracks: [trackID: track],
+            details: [:],
+            sections: [itemID: [makeSection(itemID: itemID, start: 10, end: 20, tag: .build, note: "Lift")]],
+            segmentNames: [:]
+        )
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let viewModel = makeViewModel(
+            program: nil,
+            traversal: traversal,
+            tracks: [trackID: track],
+            engine: engine,
+            journal: journal
+        )
+        XCTAssertEqual(viewModel.currentEntryIndex, 0)
+        XCTAssertEqual(viewModel.currentSourceSeconds, 0)
+        XCTAssertNil(viewModel.activeCueID)
+        XCTAssertNil(viewModel.nextCue)
+        XCTAssertNil(viewModel.nextSongTitle)
+        XCTAssertEqual(viewModel.entries, traversal.entries)
+    }
 }
