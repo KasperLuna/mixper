@@ -841,6 +841,15 @@ final class PlaybackEngine: PlaybackControlling {
         return actual
     }
 
+    private static func clampTransition(
+        _ seconds: Double,
+        outgoingDuration: Double,
+        incomingDuration: Double
+    ) -> Double {
+        guard seconds > 0 else { return 0 }
+        return min(seconds, max(outgoingDuration, 0), max(incomingDuration, 0))
+    }
+
     /// Overlap length for item `index` -> `index+1`: track-to-track only, never
     /// negative, and re-clamped to both audible durations (the scheduler already
     /// applies the same rule; this is defence in depth).
@@ -852,7 +861,7 @@ final class PlaybackEngine: PlaybackControlling {
               outgoing.segmentID == nil, incoming.segmentID == nil,
               outgoing.url != nil, incoming.url != nil,
               outgoing.transitionOutSeconds > 0 else { return 0 }
-        let clamped = CutGeometry.clampTransition(
+        let clamped = Self.clampTransition(
             outgoing.transitionOutSeconds,
             outgoingDuration: outgoing.durationSeconds,
             incomingDuration: incoming.durationSeconds

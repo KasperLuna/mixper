@@ -19,6 +19,7 @@ struct Track: Identifiable, Equatable {
     enum Status: String, Equatable {
         case present
         case missing
+        case deleted
     }
 
     let id: UUID
@@ -38,6 +39,7 @@ struct Track: Identifiable, Equatable {
     var importedAt: Date
     /// Embedded BPM tag read at ingest (ID3 TBPM / MP4 tmpo / Vorbis BPM).
     var bpmTag: Double?
+    var deletedAt: Date? = nil
 }
 
 struct AudioAnalysis: Equatable {
@@ -57,27 +59,6 @@ struct AudioAnalysis: Equatable {
     var loudnessShortfallLU: Double?
 }
 
-struct Cut: Identifiable, Equatable {
-    let id: UUID
-    var inFrame: Int64
-    var outFrame: Int64
-    var fadeInSeconds: Double
-    var fadeOutSeconds: Double
-}
-
-struct PlaylistItem: Identifiable, Equatable {
-    let id: UUID
-    var playlistID: UUID
-    var position: Int
-    var kind: Kind
-
-    enum Kind: Equatable {
-        // `nil` means "use the default 4 s crossfade"; Task 8 applies the default.
-        case track(trackID: UUID, cutID: UUID?, transitionOutSeconds: Double?)
-        case segment(id: UUID, name: String, durationSeconds: Double, childIDs: [UUID])
-    }
-}
-
 struct PlaybackSnapshot: Codable, Equatable {
     var playlistID: UUID
     var itemIndex: Int
@@ -86,20 +67,12 @@ struct PlaybackSnapshot: Codable, Equatable {
     var savedAt: Date
 }
 
-enum PlaylistKind: String, Equatable {
-    case `class`
-    case template
-}
-
-struct Playlist: Identifiable, Equatable {
+struct SourceFolder: Identifiable, Equatable {
     let id: UUID
-    var kind: PlaylistKind
-    var name: String
-    var notes: String
-    var templateID: UUID?
-    var version: Int
-    var createdAt: Date
-    var updatedAt: Date
+    var path: URL
+    var mode: StorageModeChoice
+    var addedAt: Date
+    var lastScanAt: Date?
 }
 
 struct WaveformPeaks: Equatable {
@@ -109,23 +82,6 @@ struct WaveformPeaks: Equatable {
     var encoding: String
     var data: Data
     var generatedFromSHA256: String
-}
-
-struct EditEvent: Equatable {
-    var seq: Int64?
-    var entityType: String
-    var entityID: UUID
-    var op: String
-    var beforeJSON: String?
-    var afterJSON: String?
-    var at: Date
-}
-
-struct ImportSource: Identifiable, Equatable {
-    let id: UUID
-    var kind: String
-    var reference: String
-    var importedAt: Date
 }
 
 struct LibrarySetting: Equatable {

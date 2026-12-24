@@ -603,10 +603,14 @@ struct ExportBundle {
                 func count(_ table: String) -> Int {
                     (try? Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)")) ?? 0
                 }
+                let hardCutCount = (try? Int.fetchOne(
+                    db,
+                    sql: "SELECT COUNT(*) FROM playlist_edit WHERE kind = 'hardCut'"
+                )) ?? 0
                 return DatabaseSummary(
                     tracks: count("track"),
                     playlists: count("playlist"),
-                    cuts: count("cut"),
+                    cuts: hardCutCount,
                     analyses: count("audio_analysis"),
                     beats: count("beat")
                 )
@@ -637,16 +641,19 @@ struct ExportBundle {
         try store.dbWriter.read { db in
             let playlists = try Row.fetchAll(
                 db,
-                sql: "SELECT id, name, notes FROM playlist ORDER BY created_at, id"
+                sql: "SELECT id, name FROM playlist ORDER BY created_at, id"
             ).compactMap { row -> ManifestPlaylist? in
                 guard let id = UUID(uuidString: row["id"]) else { return nil }
-                return ManifestPlaylist(id: id, name: row["name"], notes: row["notes"])
+                return ManifestPlaylist(id: id, name: row["name"], notes: "")
             }
             let itemCount = try Int.fetchOne(
                 db,
-                sql: "SELECT COUNT(*) FROM playlist_item"
+                sql: "SELECT COUNT(*) FROM playlist_entry"
             ) ?? 0
-            let cutIDs = try String.fetchAll(db, sql: "SELECT id FROM cut ORDER BY id")
+            let cutIDs = try String.fetchAll(
+                db,
+                sql: "SELECT id FROM playlist_edit WHERE kind = 'hardCut' ORDER BY id"
+            )
             let analysisKeys = try Row.fetchAll(
                 db,
                 sql: """
@@ -660,14 +667,10 @@ struct ExportBundle {
                 )
             }
             let beatCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM beat") ?? 0
-            let songDetailCount = try Int.fetchOne(
-                db,
-                sql: "SELECT COUNT(*) FROM song_detail"
-            ) ?? 0
-            let songSectionCount = try Int.fetchOne(
-                db,
-                sql: "SELECT COUNT(*) FROM song_section"
-            ) ?? 0
+            // Legacy inventory keys stay in the manifest shape until Task 15
+            // reshapes it for the v5 schema; the tables they named are gone.
+            let songDetailCount = 0
+            let songSectionCount = 0
             return Inventory(
                 playlists: playlists,
                 itemCount: itemCount,

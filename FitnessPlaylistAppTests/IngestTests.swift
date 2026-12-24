@@ -286,51 +286,42 @@ final class IngestTests: XCTestCase {
         XCTAssertNil(Importer.parseBPMTag("-120"))
     }
 
-    // MARK: - App import surface
+    // MARK: - Batch import and reconciliation surfaces
 
-    @MainActor
-    func testLibraryViewModelImportSurfaceRefreshesRowsAndNamesFailures() async throws {
+    func testImportBatchReportsImportedAndNamesFailures() throws {
         let (importer, store, root) = try makeImporter()
         let sources = root.appendingPathComponent("ui-import", isDirectory: true)
         let wav = try copyFixture("tone.wav", into: sources)
         let garbage = sources.appendingPathComponent("garbage.mp3")
         try Data([0x00, 0x01, 0x02, 0x03, 0x04]).write(to: garbage)
 
-        let repository = BuildRepository(store: store, libraryRoot: root)
-        let viewModel = try LibraryViewModel(repository: repository, artworkRoot: root)
-        XCTAssertTrue(viewModel.allRows.isEmpty)
+        let report = importer.importBatch(at: [wav, garbage], mode: .copyDefault)
+        XCTAssertEqual(report.importedTrackIDs.count, 1)
+        XCTAssertEqual(report.undecodable.count, 1)
+        XCTAssertEqual(report.undecodable.first?.0.lastPathComponent, "garbage.mp3")
 
-        let summary = await viewModel.importFiles(
-            [wav, garbage],
-            mode: .copyDefault,
-            importer: importer,
-            analysisQueue: nil
+        let summary = ImportSummary(
+            importedTrackIDs: report.importedTrackIDs,
+            duplicateTrackIDs: report.duplicatesByHash,
+            undecodable: report.undecodable.map { (url: $0.0, reason: $0.1) }
         )
-
-        XCTAssertEqual(summary.importedTrackIDs.count, 1)
-        XCTAssertEqual(summary.undecodable.count, 1)
-        XCTAssertEqual(summary.undecodable.first?.url.lastPathComponent, "garbage.mp3")
         XCTAssertFalse(summary.failureLines.isEmpty)
         XCTAssertTrue(summary.failureLines[0].hasPrefix("garbage.mp3:"))
-        XCTAssertEqual(viewModel.allRows.count, 1, "library rows refresh after import")
-        XCTAssertEqual(viewModel.allRows.first?.track.id, summary.importedTrackIDs.first)
+
+        let count: Int = try store.dbWriter.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? -1
+        }
+        XCTAssertEqual(count, 1)
     }
 
-    // MARK: - Launch reconciliation seam
-
-    @MainActor
-    func testReconcileRefreshFlagsMissingTrackByName() throws {
+    func testReconcileFlagsMissingTrackAndPersistsStatus() throws {
         let (importer, store, root) = try makeImporter()
         let directory = root.appendingPathComponent("reconcile", isDirectory: true)
         let file = try copyFixture("tone.aiff", into: directory)
         let track = try importer.importFile(at: file, mode: .reference)
 
-        let repository = BuildRepository(store: store, libraryRoot: root)
-        let viewModel = try LibraryViewModel(repository: repository, artworkRoot: root)
-        XCTAssertEqual(viewModel.allRows.first?.track.status, .present)
-
         try FileManager.default.removeItem(at: file)
-        let report = try viewModel.reconcileLibrary(using: importer)
+        let report = try importer.reconcile()
 
         XCTAssertEqual(report.missing.count, 1)
         guard case let .missing(trackID, name)? = report.missing.first else {
@@ -338,6 +329,13 @@ final class IngestTests: XCTestCase {
         }
         XCTAssertEqual(trackID, track.id)
         XCTAssertFalse(name.isEmpty)
-        XCTAssertEqual(viewModel.allRows.first?.track.status, .missing, "UI rows follow persisted status")
+        let status: String? = try store.dbWriter.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT status FROM track WHERE id = ?",
+                arguments: [track.id.uuidString]
+            )
+        }
+        XCTAssertEqual(status, "missing", "UI rows follow persisted status")
     }
 }

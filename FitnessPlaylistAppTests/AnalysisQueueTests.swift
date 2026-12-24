@@ -350,11 +350,39 @@ final class AnalysisQueueTests: XCTestCase {
         v1.enqueue(trackIDs: [track.id], priority: .playlistAdd)
         v1.waitUntilIdle()
 
-        let repository = BuildRepository(store: environment.store, libraryRoot: environment.root)
-        var analysis = try XCTUnwrap(try repository.loadLatestAnalyses()[track.contentSHA256])
+        var analysis = AudioAnalysis(
+            contentSHA256: track.contentSHA256,
+            analyzerVersion: "v1",
+            bpmTag: nil,
+            bpmDetected: 128,
+            bpmEffective: 128,
+            bpmState: .measured(confidence: .high),
+            bpmLocked: false,
+            octaveAmbiguous: false,
+            integratedLUFS: nil,
+            truePeakDBTP: nil,
+            appliedGainDB: 0,
+            peakLimited: false,
+            loudnessShortfallLU: nil
+        )
         BeatGrid.lockEffectiveBPM(&analysis, 140)
         XCTAssertTrue(analysis.bpmLocked)
-        try ManualBPMEditStore(store: environment.store).persist(analysis)
+        try environment.store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                UPDATE audio_analysis
+                SET bpm_effective = ?, bpm_state = ?, bpm_locked = ?, octave_ambiguous = ?
+                WHERE content_sha256 = ?
+                """,
+                arguments: [
+                    analysis.bpmEffective,
+                    "measured_high",
+                    analysis.bpmLocked ? 1 : 0,
+                    analysis.octaveAmbiguous ? 1 : 0,
+                    analysis.contentSHA256
+                ]
+            )
+        }
 
         let v2 = makeQueue(environment, recorder: CallRecorder(), analyzerVersion: "v2")
         v2.enqueue(trackIDs: [track.id], priority: .playlistAdd)
@@ -504,57 +532,25 @@ final class AnalysisQueueTests: XCTestCase {
         XCTAssertEqual(v1Count, 1)
         XCTAssertEqual(v2Count, 2)
 
-        // Latest analyzer version wins on read.
-        let repository = BuildRepository(store: environment.store, libraryRoot: environment.root)
-        let latest = try repository.loadLatestBeats(contentSHA256: track.contentSHA256)
-        XCTAssertEqual(latest.map(\.timeSeconds), [0.5, 0.75])
-        XCTAssertEqual(latest.map(\.isDownbeat), [false, true])
-    }
-
-    @MainActor
-    func testCutEditorLoadsBeatsFromStoreAfterQueueRun() throws {
-        let environment = try makeEnvironment()
-        let track = try importTrack("tone.wav", into: environment)
-        let queue = makeQueue(
-            environment,
-            recorder: CallRecorder(),
-            bpmBeats: [Beat(timeSeconds: 0.25, isDownbeat: true)]
-        )
-        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
-        queue.waitUntilIdle()
-
-        let repository = BuildRepository(store: environment.store, libraryRoot: environment.root)
-        let cut = Cut(
-            id: UUID(),
-            inFrame: 0,
-            outFrame: track.durationFrames,
-            fadeInSeconds: 2,
-            fadeOutSeconds: 2
-        )
-        let playlistID = UUID()
-        let item = PlaylistItem(
-            id: UUID(),
-            playlistID: playlistID,
-            position: 0,
-            kind: .track(trackID: track.id, cutID: nil, transitionOutSeconds: nil)
-        )
-        let viewModel = CutEditorViewModel(
-            playlistID: playlistID,
-            item: item,
-            track: track,
-            cut: cut,
-            repository: repository
-        )
-        XCTAssertTrue(viewModel.beats.isEmpty, "no injected beats before load")
-
-        viewModel.loadBeats()
-        XCTAssertFalse(viewModel.beats.isEmpty, "beats load from the persisted grid")
-
-        let frame = viewModel.secondsToFrame(0.24)
-        XCTAssertNotNil(
-            viewModel.suggestTrimSnap(atFrame: frame, edge: .trimIn),
-            "a persisted beat makes a confirmable snap suggestion available"
-        )
+        // The newest analyzer version's beat rows are the ones a latest-version
+        // reader selects; old-version rows remain untouched.
+        let latest = try environment.store.dbWriter.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                SELECT time_seconds, is_downbeat FROM beat
+                WHERE content_sha256 = ? AND analyzer_version = 'v2'
+                ORDER BY time_seconds
+                """,
+                arguments: [track.contentSHA256]
+            ).map { row -> (Double, Bool) in
+                let time: Double = row["time_seconds"]
+                let downbeat: Int64 = row["is_downbeat"]
+                return (time, downbeat != 0)
+            }
+        }
+        XCTAssertEqual(latest.map(\.0), [0.5, 0.75])
+        XCTAssertEqual(latest.map(\.1), [false, true])
     }
 
     func testCappedResolutionIsBounded() {

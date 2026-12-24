@@ -6,7 +6,7 @@ enum LibraryStoreError: Error {
 }
 
 final class LibraryStore {
-    static let schemaVersion = 4
+    static let schemaVersion = 5
 
     let dbWriter: any DatabaseWriter
 
@@ -67,24 +67,16 @@ final class LibraryStore {
         return configuration
     }
 
+    /// Local data is disposable: v5 is a destructive cutover. Any pre-v5
+    /// database has its legacy tables dropped (child-first so FK cascades
+    /// cannot block the drop) and is rebuilt with the fresh workspace schema.
     private static func migrate(_ writer: any DatabaseWriter) throws {
         var migrator = DatabaseMigrator()
-        migrator.registerMigration("v1_initial") { db in
-            for statement in schemaStatements {
-                try db.execute(sql: statement)
+        migrator.registerMigration("v5_fresh_workspace") { db in
+            for table in legacyTablesToDrop {
+                try db.execute(sql: "DROP TABLE IF EXISTS \(table)")
             }
-        }
-        migrator.registerMigration("v2_beats") { db in
-            try db.execute(sql: beatTableStatement)
-        }
-        migrator.registerMigration("v3_bpm_lock_and_tag") { db in
-            try db.execute(
-                sql: "ALTER TABLE audio_analysis ADD COLUMN bpm_locked INTEGER NOT NULL DEFAULT 0"
-            )
-            try db.execute(sql: "ALTER TABLE track ADD COLUMN bpm_tag REAL")
-        }
-        migrator.registerMigration("v4_song_cue_sheets") { db in
-            for statement in songCueSchemaStatements {
+            for statement in schemaStatements {
                 try db.execute(sql: statement)
             }
         }
@@ -103,49 +95,25 @@ final class LibraryStore {
         }
     }
 
-    /// v2: persisted beat/downbeat grid, keyed by content hash + analyzer
-    /// version so a model bump writes a new grid while the old one can remain
-    /// (readers pick the latest analyzer version present).
-    private static let beatTableStatement = """
-        CREATE TABLE beat (
-            content_sha256 TEXT NOT NULL,
-            analyzer_version TEXT NOT NULL,
-            time_seconds REAL NOT NULL,
-            is_downbeat INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (content_sha256, analyzer_version, time_seconds)
-        )
-        """
-
-    /// v4: per-song detail and cue sections, owned by the playlist item so
-    /// removing an item (or its playlist) cascades the sheet.
-    private static let songCueSchemaStatements: [String] = [
-        """
-        CREATE TABLE song_detail (
-            playlist_item_id TEXT PRIMARY KEY NOT NULL REFERENCES playlist_item(id) ON DELETE CASCADE,
-            playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
-            title_override TEXT,
-            subtitle TEXT NOT NULL DEFAULT '',
-            brief TEXT NOT NULL DEFAULT '',
-            updated_at INTEGER NOT NULL
-        )
-        """,
-        """
-        CREATE TABLE song_section (
-            id TEXT PRIMARY KEY NOT NULL,
-            playlist_item_id TEXT NOT NULL REFERENCES playlist_item(id) ON DELETE CASCADE,
-            playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
-            start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
-            end_seconds REAL CHECK (end_seconds IS NULL OR end_seconds > start_seconds),
-            tag TEXT NOT NULL DEFAULT 'none',
-            note TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )
-        """,
-        """
-        CREATE INDEX idx_song_section_playlist_item_start
-            ON song_section (playlist_item_id, start_seconds)
-        """
+    private static let legacyTablesToDrop: [String] = [
+        "playlist_cue",
+        "playlist_edit",
+        "song_section",
+        "song_detail",
+        "playlist_item",
+        "playlist_entry",
+        "track_segment",
+        "cut",
+        "edit_event",
+        "import_source",
+        "playlist",
+        "track",
+        "audio_analysis",
+        "waveform_peaks",
+        "beat",
+        "playback_state",
+        "source_folder",
+        "library_setting"
     ]
 
     private static let schemaStatements: [String] = [
@@ -172,7 +140,19 @@ final class LibraryStore {
             file_rel_path TEXT,
             status TEXT NOT NULL DEFAULT 'present',
             missing_since INTEGER,
-            imported_at INTEGER NOT NULL
+            imported_at INTEGER NOT NULL,
+            bpm_tag REAL,
+            deleted_at INTEGER
+        )
+        """,
+        """
+        CREATE TABLE track_segment (
+            id TEXT PRIMARY KEY NOT NULL,
+            track_id TEXT NOT NULL REFERENCES track(id) ON DELETE CASCADE,
+            start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
+            end_seconds REAL NOT NULL CHECK (end_seconds > start_seconds),
+            name TEXT NOT NULL,
+            tag TEXT NOT NULL
         )
         """,
         """
@@ -183,6 +163,7 @@ final class LibraryStore {
             bpm_detected REAL,
             bpm_effective REAL,
             bpm_state TEXT NOT NULL,
+            bpm_locked INTEGER NOT NULL DEFAULT 0,
             octave_ambiguous INTEGER NOT NULL DEFAULT 0,
             integrated_lufs REAL,
             true_peak_dbtp REAL,
@@ -205,65 +186,68 @@ final class LibraryStore {
         )
         """,
         """
+        CREATE TABLE beat (
+            content_sha256 TEXT NOT NULL,
+            analyzer_version TEXT NOT NULL,
+            time_seconds REAL NOT NULL,
+            is_downbeat INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (content_sha256, analyzer_version, time_seconds)
+        )
+        """,
+        """
         CREATE TABLE playlist (
             id TEXT PRIMARY KEY NOT NULL,
-            kind TEXT NOT NULL,
             name TEXT NOT NULL,
-            notes TEXT NOT NULL DEFAULT '',
-            template_id TEXT REFERENCES playlist(id),
-            version INTEGER NOT NULL DEFAULT 1,
+            auto_normalize INTEGER NOT NULL DEFAULT 1,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         )
         """,
         """
-        CREATE TABLE cut (
-            id TEXT PRIMARY KEY NOT NULL,
-            track_id TEXT NOT NULL REFERENCES track(id) ON DELETE CASCADE,
-            in_frame INTEGER NOT NULL,
-            out_frame INTEGER NOT NULL,
-            fade_in_seconds REAL NOT NULL DEFAULT 2.0,
-            fade_out_seconds REAL NOT NULL DEFAULT 2.0,
-            derived_from_cut_id TEXT REFERENCES cut(id),
-            version INTEGER NOT NULL DEFAULT 1,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            CHECK (in_frame >= 0 AND in_frame < out_frame)
-        )
-        """,
-        """
-        CREATE TABLE playlist_item (
+        CREATE TABLE playlist_entry (
             id TEXT PRIMARY KEY NOT NULL,
             playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
+            track_id TEXT NOT NULL REFERENCES track(id) ON DELETE RESTRICT,
+            role TEXT NOT NULL,
             position INTEGER NOT NULL,
-            kind TEXT NOT NULL,
-            track_id TEXT REFERENCES track(id),
-            cut_id TEXT REFERENCES cut(id),
-            transition_out_seconds REAL,
-            segment_name TEXT,
-            segment_duration_seconds REAL,
-            segment_child_ids TEXT,
-            created_at INTEGER NOT NULL,
-            UNIQUE (playlist_id, position)
+            title_override TEXT,
+            subtitle TEXT NOT NULL DEFAULT '',
+            brief TEXT NOT NULL DEFAULT '',
+            join_mode TEXT NOT NULL DEFAULT 'crossfade',
+            join_out_seconds REAL NOT NULL DEFAULT 1,
+            join_in_seconds REAL NOT NULL DEFAULT 1,
+            join_beat_snap INTEGER NOT NULL DEFAULT 0
         )
         """,
         """
-        CREATE TABLE edit_event (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            entity_type TEXT NOT NULL,
-            entity_id TEXT NOT NULL,
-            op TEXT NOT NULL,
-            before_json TEXT,
-            after_json TEXT,
-            at INTEGER NOT NULL
-        )
-        """,
-        """
-        CREATE TABLE import_source (
+        CREATE TABLE playlist_cue (
             id TEXT PRIMARY KEY NOT NULL,
+            playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
+            entry_id TEXT NOT NULL REFERENCES playlist_entry(id) ON DELETE CASCADE,
+            start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
+            end_seconds REAL CHECK (end_seconds IS NULL OR end_seconds > start_seconds),
+            text TEXT NOT NULL DEFAULT '',
+            tag TEXT
+        )
+        """,
+        """
+        CREATE TABLE playlist_edit (
+            id TEXT PRIMARY KEY NOT NULL,
+            playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
+            entry_id TEXT NOT NULL REFERENCES playlist_entry(id) ON DELETE CASCADE,
             kind TEXT NOT NULL,
-            "ref" TEXT NOT NULL,
-            imported_at INTEGER NOT NULL
+            start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
+            end_seconds REAL CHECK (end_seconds IS NULL OR end_seconds > start_seconds),
+            gain_db REAL NOT NULL DEFAULT 0
+        )
+        """,
+        """
+        CREATE TABLE source_folder (
+            id TEXT PRIMARY KEY NOT NULL,
+            path TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            added_at INTEGER NOT NULL,
+            last_scan_at INTEGER
         )
         """,
         """
@@ -275,6 +259,22 @@ final class LibraryStore {
             in_crossfade INTEGER NOT NULL,
             saved_at REAL NOT NULL
         )
+        """,
+        """
+        CREATE INDEX idx_track_segment_track_start
+            ON track_segment (track_id, start_seconds)
+        """,
+        """
+        CREATE INDEX idx_playlist_entry_playlist_position
+            ON playlist_entry (playlist_id, position)
+        """,
+        """
+        CREATE INDEX idx_playlist_cue_entry_start
+            ON playlist_cue (entry_id, start_seconds)
+        """,
+        """
+        CREATE INDEX idx_playlist_edit_entry_start
+            ON playlist_edit (entry_id, start_seconds)
         """
     ]
 }

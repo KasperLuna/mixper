@@ -17,7 +17,6 @@ final class ExportTests: XCTestCase {
     private struct Environment {
         let store: LibraryStore
         let importer: Importer
-        let repository: BuildRepository
         let root: URL
     }
 
@@ -30,7 +29,6 @@ final class ExportTests: XCTestCase {
         return Environment(
             store: store,
             importer: Importer(store: store, libraryRoot: root),
-            repository: BuildRepository(store: store, libraryRoot: root),
             root: root
         )
     }
@@ -209,12 +207,45 @@ final class ExportTests: XCTestCase {
         }
     }
 
+    private func beatRows(in store: LibraryStore, contentSHA256: String) throws -> [String] {
+        try store.dbWriter.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                SELECT analyzer_version, time_seconds, is_downbeat FROM beat
+                WHERE content_sha256 = ? ORDER BY analyzer_version, time_seconds
+                """,
+                arguments: [contentSHA256]
+            ).map { row in
+                let version: String = row["analyzer_version"]
+                let time: Double = row["time_seconds"]
+                let downbeat: Int64 = row["is_downbeat"]
+                return "\(version)|\(time)|\(downbeat)"
+            }
+        }
+    }
+
+    private func trackRow(
+        in store: LibraryStore,
+        id: UUID
+    ) throws -> (storageMode: String, sourcePath: String, fileRelPath: String?)? {
+        try store.dbWriter.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT storage_mode, source_path, file_rel_path FROM track WHERE id = ?",
+                arguments: [id.uuidString]
+            ) else { return nil }
+            let storageMode: String = row["storage_mode"]
+            let sourcePath: String = row["source_path"]
+            let fileRelPath: String? = row["file_rel_path"]
+            return (storageMode, sourcePath, fileRelPath)
+        }
+    }
+
     private func makeExportedFixture() throws -> (
         environment: Environment,
         managed: Track,
         reference: Track,
-        playlist: Playlist,
-        cut: Cut,
         bundleURL: URL,
         summary: ExportSummary
     ) {
@@ -234,64 +265,10 @@ final class ExportTests: XCTestCase {
         queue.enqueue(trackIDs: [managed.id, reference.id], priority: .playlistAdd)
         queue.waitUntilIdle()
 
-        let playlist = Playlist(
-            id: UUID(),
-            kind: .class,
-            name: "Export Round Trip",
-            notes: "keep every row",
-            templateID: nil,
-            version: 1,
-            createdAt: Date(timeIntervalSince1970: 1_000),
-            updatedAt: Date(timeIntervalSince1970: 2_000)
-        )
-        try environment.repository.insertPlaylist(playlist)
-
-        let cut = Cut(
-            id: UUID(),
-            inFrame: 100,
-            outFrame: 1_000,
-            fadeInSeconds: 2,
-            fadeOutSeconds: 3
-        )
-        try environment.repository.insertCut(cut, trackID: managed.id)
-        try environment.repository.addTrack(
-            playlistID: playlist.id,
-            trackID: managed.id,
-            cutID: cut.id,
-            transitionOutSeconds: 4,
-            at: nil
-        )
-        let item = try XCTUnwrap(
-            try environment.repository.loadItems(playlistID: playlist.id).first
-        )
-        try environment.repository.updateSongDetail(
-            playlistID: playlist.id,
-            itemID: item.id,
-            titleOverride: "Managed Override",
-            subtitle: "Managed Subtitle",
-            brief: "Managed Brief"
-        )
-        try environment.repository.addSongSection(
-            playlistID: playlist.id,
-            itemID: item.id,
-            startSeconds: 0.02,
-            endSeconds: 0.08,
-            tag: .build,
-            note: "build"
-        )
-        try environment.repository.addSongSection(
-            playlistID: playlist.id,
-            itemID: item.id,
-            startSeconds: 0.18,
-            endSeconds: nil,
-            tag: .drop,
-            note: "hit"
-        )
-
         let bundleURL = makeBundleURL()
         let summary = try ExportBundle(store: environment.store, libraryRoot: environment.root)
             .export(to: bundleURL)
-        return (environment, managed, reference, playlist, cut, bundleURL, summary)
+        return (environment, managed, reference, bundleURL, summary)
     }
 
     // MARK: - Tests
@@ -300,7 +277,8 @@ final class ExportTests: XCTestCase {
         let fixture = try makeExportedFixture()
         let source = fixture.environment
         let sourceAnalyses = try analysisSnapshot(in: source.store)
-        let sourceBeats = try source.repository.loadLatestBeats(
+        let sourceBeats = try beatRows(
+            in: source.store,
             contentSHA256: fixture.managed.contentSHA256
         )
         XCTAssertEqual(fixture.summary.exportedTrackCount, 2)
@@ -309,24 +287,17 @@ final class ExportTests: XCTestCase {
         let manifest = try ExportManifest.load(
             from: fixture.bundleURL.appendingPathComponent("manifest.json")
         )
-        XCTAssertEqual(
-            manifest.playlists,
-            [ManifestPlaylist(
-                id: fixture.playlist.id,
-                name: fixture.playlist.name,
-                notes: fixture.playlist.notes
-            )]
-        )
-        XCTAssertEqual(manifest.itemCount, 1)
-        XCTAssertEqual(manifest.cutIDs, [fixture.cut.id.uuidString])
+        XCTAssertEqual(manifest.playlists, [])
+        XCTAssertEqual(manifest.itemCount, 0)
+        XCTAssertEqual(manifest.cutIDs, [])
         XCTAssertEqual(
             Set(manifest.analysisKeys.map(\.contentSHA256)),
             Set([fixture.managed.contentSHA256, fixture.reference.contentSHA256])
         )
         XCTAssertEqual(manifest.analysisKeys.count, 2)
         XCTAssertEqual(manifest.beatCount, 2)
-        XCTAssertEqual(manifest.songDetailCount, 1)
-        XCTAssertEqual(manifest.songSectionCount, 2)
+        XCTAssertEqual(manifest.songDetailCount, 0)
+        XCTAssertEqual(manifest.songSectionCount, 0)
 
         let audioRoot = fixture.bundleURL.appendingPathComponent("Audio", isDirectory: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: audioRoot.path))
@@ -357,21 +328,19 @@ final class ExportTests: XCTestCase {
         XCTAssertTrue(summary.databaseInstalled)
         XCTAssertTrue(summary.managedAudioFailures.isEmpty)
         XCTAssertEqual(summary.restoredTrackCount, 2)
-        XCTAssertEqual(summary.restoredPlaylistCount, 1)
-        XCTAssertEqual(summary.restoredCutCount, 1)
+        XCTAssertEqual(summary.restoredPlaylistCount, 0)
+        XCTAssertEqual(summary.restoredCutCount, 0)
         XCTAssertEqual(summary.restoredAnalysisCount, 2)
         XCTAssertEqual(summary.restoredBeatCount, 2)
 
         let databaseURL = try XCTUnwrap(summary.databaseURL)
         let targetStore = try LibraryStore(path: databaseURL)
-        let targetRepository = BuildRepository(store: targetStore, libraryRoot: targetRoot)
 
-        let targetTracks = try targetRepository.loadTracks()
-        XCTAssertEqual(targetTracks.count, 2)
-        let restoredManaged = try XCTUnwrap(targetRepository.loadTrack(id: fixture.managed.id))
-        guard case let .managedCopy(copiedURL) = restoredManaged.storageMode else {
-            return XCTFail("managed track must stay a managed copy")
-        }
+        XCTAssertEqual(try rowCount("track", in: targetStore), 2)
+        let restoredManaged = try XCTUnwrap(try trackRow(in: targetStore, id: fixture.managed.id))
+        XCTAssertEqual(restoredManaged.storageMode, "copy")
+        let copiedRelPath = try XCTUnwrap(restoredManaged.fileRelPath)
+        let copiedURL = targetRoot.appendingPathComponent(copiedRelPath)
         XCTAssertTrue(copiedURL.path.hasPrefix(targetRoot.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: copiedURL.path))
         XCTAssertEqual(
@@ -379,43 +348,28 @@ final class ExportTests: XCTestCase {
             fixture.managed.contentSHA256
         )
 
-        let restoredReference = try XCTUnwrap(targetRepository.loadTrack(id: fixture.reference.id))
-        guard case let .reference(referenceURL) = restoredReference.storageMode else {
-            return XCTFail("reference track must stay a reference")
-        }
-        XCTAssertEqual(referenceURL.standardizedFileURL, fixture.reference.sourcePath.standardizedFileURL)
+        let restoredReference = try XCTUnwrap(try trackRow(in: targetStore, id: fixture.reference.id))
+        XCTAssertEqual(restoredReference.storageMode, "reference")
+        XCTAssertEqual(
+            URL(fileURLWithPath: restoredReference.sourcePath).standardizedFileURL,
+            fixture.reference.sourcePath.standardizedFileURL
+        )
 
         XCTAssertEqual(try analysisSnapshot(in: targetStore), sourceAnalyses)
         XCTAssertEqual(
-            try targetRepository.loadLatestBeats(contentSHA256: fixture.managed.contentSHA256),
+            try beatRows(in: targetStore, contentSHA256: fixture.managed.contentSHA256),
             sourceBeats
-        )
-        XCTAssertEqual(
-            try targetRepository.loadPlaylist(id: fixture.playlist.id),
-            try source.repository.loadPlaylist(id: fixture.playlist.id)
-        )
-        XCTAssertEqual(
-            try targetRepository.loadItems(playlistID: fixture.playlist.id),
-            try source.repository.loadItems(playlistID: fixture.playlist.id)
-        )
-        XCTAssertEqual(try targetRepository.loadCut(id: fixture.cut.id), fixture.cut)
-        XCTAssertEqual(
-            try targetRepository.loadSongDetails(playlistID: fixture.playlist.id),
-            try source.repository.loadSongDetails(playlistID: fixture.playlist.id)
-        )
-        XCTAssertEqual(
-            try targetRepository.loadSongSections(playlistID: fixture.playlist.id),
-            try source.repository.loadSongSections(playlistID: fixture.playlist.id)
         )
 
         // The manifest inventory matches what the restored database holds.
         XCTAssertEqual(try rowCount("playlist", in: targetStore), manifest.playlists.count)
-        XCTAssertEqual(try rowCount("playlist_item", in: targetStore), manifest.itemCount)
-        XCTAssertEqual(try rowCount("cut", in: targetStore), manifest.cutIDs.count)
+        XCTAssertEqual(try rowCount("playlist_entry", in: targetStore), manifest.itemCount)
+        XCTAssertEqual(
+            try rowCount("playlist_edit", in: targetStore),
+            manifest.cutIDs.count
+        )
         XCTAssertEqual(try rowCount("audio_analysis", in: targetStore), manifest.analysisKeys.count)
         XCTAssertEqual(try rowCount("beat", in: targetStore), manifest.beatCount)
-        XCTAssertEqual(try rowCount("song_detail", in: targetStore), manifest.songDetailCount)
-        XCTAssertEqual(try rowCount("song_section", in: targetStore), manifest.songSectionCount)
 
         // Zero re-analysis: a stale scan sees the restored rows as fresh.
         let recorder = CallRecorder()
@@ -466,13 +420,12 @@ final class ExportTests: XCTestCase {
         XCTAssertTrue(importSummary.managedAudioFailures.isEmpty)
 
         let targetStore = try LibraryStore(path: try XCTUnwrap(importSummary.databaseURL))
-        let restored = try XCTUnwrap(
-            BuildRepository(store: targetStore, libraryRoot: targetRoot).loadTrack(id: reference.id)
+        let restored = try XCTUnwrap(try trackRow(in: targetStore, id: reference.id))
+        XCTAssertEqual(restored.storageMode, "reference")
+        XCTAssertEqual(
+            URL(fileURLWithPath: restored.sourcePath).standardizedFileURL,
+            reference.sourcePath.standardizedFileURL
         )
-        guard case let .reference(restoredURL) = restored.storageMode else {
-            return XCTFail("reference track must restore as reference")
-        }
-        XCTAssertEqual(restoredURL.standardizedFileURL, reference.sourcePath.standardizedFileURL)
     }
 
     func testFutureSchemaVersionRejectedByName() throws {

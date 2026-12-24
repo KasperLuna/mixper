@@ -179,7 +179,7 @@ final class AnalysisQueue {
                 db,
                 sql: """
                 SELECT t.id FROM track t
-                WHERE t.status != 'missing'
+                WHERE t.status NOT IN ('missing', 'deleted')
                   AND NOT EXISTS (
                       SELECT 1 FROM audio_analysis a
                       WHERE a.content_sha256 = t.content_sha256

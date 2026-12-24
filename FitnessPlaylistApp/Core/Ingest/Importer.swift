@@ -553,6 +553,7 @@ final class Importer {
         let statusRaw: String = row["status"]
         let importedAtRaw: Int64 = row["imported_at"]
         let missingSinceRaw: Int64? = row["missing_since"]
+        let deletedAtRaw: Int64? = row["deleted_at"]
 
         return Track(
             id: id,
@@ -570,7 +571,8 @@ final class Importer {
             status: Track.Status(rawValue: statusRaw) ?? .present,
             missingSince: missingSinceRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) },
             importedAt: Date(timeIntervalSince1970: TimeInterval(importedAtRaw)),
-            bpmTag: row["bpm_tag"]
+            bpmTag: row["bpm_tag"],
+            deletedAt: deletedAtRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) }
         )
     }
 
@@ -587,8 +589,8 @@ final class Importer {
                     id, content_sha256, title, artist, album, year, genre,
                     duration_frames, sample_rate, channel_count, storage_mode,
                     source_path, file_rel_path, status, missing_since, imported_at,
-                    bpm_tag
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bpm_tag, deleted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 arguments: [
                     track.id.uuidString,
@@ -607,7 +609,8 @@ final class Importer {
                     track.status.rawValue,
                     track.missingSince.map { Int64($0.timeIntervalSince1970) },
                     Int64(track.importedAt.timeIntervalSince1970),
-                    track.bpmTag
+                    track.bpmTag,
+                    track.deletedAt.map { Int64($0.timeIntervalSince1970) }
                 ]
             )
         }

@@ -471,15 +471,12 @@ final class UpdaterTests: XCTestCase {
             )
             try db.execute(
                 sql: """
-                INSERT INTO playlist (id, kind, name, notes, version, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO playlist (id, name, auto_normalize, created_at, updated_at)
+                VALUES (?, ?, 1, ?, ?)
                 """,
                 arguments: [
                     UUID().uuidString,
-                    "class",
-                    "/Users/fixture/Secret-Class",
-                    "fixture-secret-TOKEN-9f3a",
-                    1,
+                    "/Users/fixture/Secret-Class fixture-secret-TOKEN-9f3a",
                     0,
                     0
                 ]
