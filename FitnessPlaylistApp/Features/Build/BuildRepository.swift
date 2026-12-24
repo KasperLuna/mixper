@@ -105,6 +105,85 @@ struct BuildRepository {
         }
     }
 
+    // MARK: - Read: song cue sheets
+
+    func loadSongDetails(playlistID: UUID) throws -> [UUID: SongDetail] {
+        try store.dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM song_detail WHERE playlist_id = ?",
+                arguments: [playlistID.uuidString]
+            )
+            var result: [UUID: SongDetail] = [:]
+            for row in rows {
+                let idString: String = row["playlist_item_id"]
+                guard let itemID = UUID(uuidString: idString) else { continue }
+                let titleOverride: String? = row["title_override"]
+                let subtitle: String = row["subtitle"]
+                let brief: String = row["brief"]
+                result[itemID] = SongDetail(
+                    playlistItemID: itemID,
+                    titleOverride: titleOverride,
+                    subtitle: subtitle,
+                    brief: brief
+                )
+            }
+            return result
+        }
+    }
+
+    func loadSongSections(playlistID: UUID) throws -> [UUID: [SongSection]] {
+        try store.dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT s.*, t.duration_frames AS track_duration_frames,
+                       t.sample_rate AS track_sample_rate
+                FROM song_section s
+                JOIN playlist_item pi ON pi.id = s.playlist_item_id
+                JOIN track t ON t.id = pi.track_id
+                WHERE s.playlist_id = ?
+                """,
+                arguments: [playlistID.uuidString]
+            )
+            var grouped: [UUID: [SongSection]] = [:]
+            var durations: [UUID: Double] = [:]
+            for row in rows {
+                let itemIDString: String = row["playlist_item_id"]
+                let sectionIDString: String = row["id"]
+                guard let itemID = UUID(uuidString: itemIDString),
+                      let sectionID = UUID(uuidString: sectionIDString) else { continue }
+                let start: Double = row["start_seconds"]
+                let end: Double? = row["end_seconds"]
+                let tagRaw: String = row["tag"]
+                let note: String = row["note"]
+                grouped[itemID, default: []].append(
+                    SongSection(
+                        id: sectionID,
+                        playlistItemID: itemID,
+                        startSeconds: start,
+                        endSeconds: end,
+                        tag: CueTag(rawValue: tagRaw) ?? .none,
+                        note: note
+                    )
+                )
+                if durations[itemID] == nil {
+                    let frames: Int64 = row["track_duration_frames"]
+                    let sampleRate: Double = row["track_sample_rate"]
+                    durations[itemID] = sampleRate > 0 ? Double(frames) / sampleRate : 0
+                }
+            }
+            var result: [UUID: [SongSection]] = [:]
+            for (itemID, rawSections) in grouped {
+                let duration = durations[itemID] ?? 0
+                guard duration > 0 else { continue }
+                let normalized = SongCueSheet.normalized(rawSections, trackDuration: duration)
+                if !normalized.isEmpty { result[itemID] = normalized }
+            }
+            return result
+        }
+    }
+
     /// Beat grid for the latest analyzer version that produced beats for this
     /// content hash. `audio_analysis.analyzed_at` (then insert order) picks the
     /// version, so a reanalysis under a new analyzer version wins while the old
@@ -371,6 +450,136 @@ struct BuildRepository {
         }
     }
 
+    func updateSongDetail(
+        playlistID: UUID,
+        itemID: UUID,
+        titleOverride: String?,
+        subtitle: String,
+        brief: String
+    ) throws {
+        let now = Int64(Date().timeIntervalSince1970)
+        let trimmedTitle = titleOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalTitle = trimmedTitle.flatMap { $0.isEmpty ? nil : $0 }
+        try mutate(playlistID: playlistID, op: "update_song_detail") { db in
+            _ = try trackItemDuration(db, playlistID: playlistID, itemID: itemID)
+            try db.execute(
+                sql: """
+                INSERT INTO song_detail (
+                    playlist_item_id, playlist_id, title_override, subtitle,
+                    brief, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(playlist_item_id) DO UPDATE SET
+                    playlist_id = excluded.playlist_id,
+                    title_override = excluded.title_override,
+                    subtitle = excluded.subtitle,
+                    brief = excluded.brief,
+                    updated_at = excluded.updated_at
+                """,
+                arguments: [
+                    itemID.uuidString, playlistID.uuidString, canonicalTitle,
+                    subtitle, brief, now
+                ]
+            )
+        }
+    }
+
+    @discardableResult
+    func addSongSection(
+        playlistID: UUID,
+        itemID: UUID,
+        startSeconds: Double,
+        endSeconds: Double?,
+        tag: CueTag,
+        note: String
+    ) throws -> SongSection {
+        var created: SongSection?
+        try mutate(playlistID: playlistID, op: "add_song_section") { db in
+            let duration = try trackItemDuration(db, playlistID: playlistID, itemID: itemID)
+            let existingRecords = try songSectionRecords(
+                db, playlistID: playlistID, itemID: itemID
+            )
+            let existing = existingRecords.compactMap { songSection(from: $0) }
+            let candidate = SongSection(
+                id: UUID(),
+                playlistItemID: itemID,
+                startSeconds: startSeconds,
+                endSeconds: endSeconds,
+                tag: tag,
+                note: note
+            )
+            let normalized = try SongCueSheet.inserting(
+                candidate, into: existing, trackDuration: duration
+            )
+            guard let newSection = normalized.first(where: { $0.id == candidate.id }) else {
+                throw SongCueError.invalidRange
+            }
+            try replaceSongSections(
+                db, playlistID: playlistID, itemID: itemID,
+                sections: normalized, existingRecords: existingRecords
+            )
+            created = newSection
+        }
+        guard let created else { throw SongCueError.invalidRange }
+        return created
+    }
+
+    func updateSongSection(
+        playlistID: UUID,
+        itemID: UUID,
+        sectionID: UUID,
+        startSeconds: Double,
+        endSeconds: Double?,
+        tag: CueTag,
+        note: String
+    ) throws {
+        try mutate(playlistID: playlistID, op: "update_song_section") { db in
+            let duration = try trackItemDuration(db, playlistID: playlistID, itemID: itemID)
+            let existingRecords = try songSectionRecords(
+                db, playlistID: playlistID, itemID: itemID
+            )
+            let existing = existingRecords.compactMap { songSection(from: $0) }
+            guard existing.contains(where: { $0.id == sectionID }) else {
+                throw BuildRepositoryError.playlistItemNotFound(sectionID)
+            }
+            let remaining = existing.filter { $0.id != sectionID }
+            let candidate = SongSection(
+                id: sectionID,
+                playlistItemID: itemID,
+                startSeconds: startSeconds,
+                endSeconds: endSeconds,
+                tag: tag,
+                note: note
+            )
+            let normalized = try SongCueSheet.inserting(
+                candidate, into: remaining, trackDuration: duration
+            )
+            try replaceSongSections(
+                db, playlistID: playlistID, itemID: itemID,
+                sections: normalized, existingRecords: existingRecords
+            )
+        }
+    }
+
+    func deleteSongSection(
+        playlistID: UUID,
+        itemID: UUID,
+        sectionID: UUID
+    ) throws {
+        try mutate(playlistID: playlistID, op: "delete_song_section") { db in
+            let duration = try trackItemDuration(db, playlistID: playlistID, itemID: itemID)
+            let existingRecords = try songSectionRecords(
+                db, playlistID: playlistID, itemID: itemID
+            )
+            let existing = existingRecords.compactMap { songSection(from: $0) }
+            let remaining = existing.filter { $0.id != sectionID }
+            let normalized = SongCueSheet.normalized(remaining, trackDuration: duration)
+            try replaceSongSections(
+                db, playlistID: playlistID, itemID: itemID,
+                sections: normalized, existingRecords: existingRecords
+            )
+        }
+    }
+
     /// Fork-on-edit: `edited` is a geometry payload (its identity is ignored);
     /// a fresh cut row is written with `derived_from_cut_id = original.id` and
     /// only this playlist item is repointed. Other playlists sharing `original`
@@ -528,7 +737,13 @@ struct BuildRepository {
                 cuts.append(cutRecord(from: row))
             }
         }
-        return PlaylistStateSnapshot(notes: notes, items: records, cuts: cuts)
+        return PlaylistStateSnapshot(
+            notes: notes,
+            items: records,
+            cuts: cuts,
+            songDetails: try songDetailRecords(db, playlistID: playlistID),
+            songSections: try songSectionRecords(db, playlistID: playlistID)
+        )
     }
 
     private func restore(
@@ -541,10 +756,24 @@ struct BuildRepository {
             sql: "DELETE FROM playlist_item WHERE playlist_id = ?",
             arguments: [playlistID.uuidString]
         )
+        try db.execute(
+            sql: "DELETE FROM song_detail WHERE playlist_id = ?",
+            arguments: [playlistID.uuidString]
+        )
+        try db.execute(
+            sql: "DELETE FROM song_section WHERE playlist_id = ?",
+            arguments: [playlistID.uuidString]
+        )
         for cut in target.cuts {
             try insertCutRecord(cut, db: db, orIgnore: true)
         }
         try writeItems(db: db, playlistID: playlistID, records: target.items)
+        for detail in target.songDetails {
+            try insertSongDetailRecord(detail, db: db)
+        }
+        for section in target.songSections {
+            try insertSongSectionRecord(section, db: db)
+        }
         try db.execute(
             sql: "UPDATE playlist SET notes = ?, updated_at = ? WHERE id = ?",
             arguments: [target.notes, Int64(Date().timeIntervalSince1970), playlistID.uuidString]
@@ -580,15 +809,55 @@ struct BuildRepository {
         playlistID: UUID,
         records: [PlaylistItemRecord]
     ) throws {
-        try db.execute(
-            sql: "DELETE FROM playlist_item WHERE playlist_id = ?",
-            arguments: [playlistID.uuidString]
+        let existingIDs = Set(
+            try String.fetchAll(
+                db,
+                sql: "SELECT id FROM playlist_item WHERE playlist_id = ?",
+                arguments: [playlistID.uuidString]
+            )
         )
+        let targetIDs = Set(records.map(\.id))
+        for removedID in existingIDs.subtracting(targetIDs) {
+            try db.execute(
+                sql: "DELETE FROM playlist_item WHERE playlist_id = ? AND id = ?",
+                arguments: [playlistID.uuidString, removedID]
+            )
+        }
+        let remainingIDs = existingIDs.intersection(targetIDs)
+        if !remainingIDs.isEmpty {
+            try db.execute(
+                sql: "UPDATE playlist_item SET position = -position - 1 WHERE playlist_id = ?",
+                arguments: [playlistID.uuidString]
+            )
+        }
         for (index, record) in records.enumerated() {
             var positioned = record
             positioned.position = index
-            try insertItemRecord(positioned, db: db)
+            if remainingIDs.contains(record.id) {
+                try updateItemRecord(positioned, db: db)
+            } else {
+                try insertItemRecord(positioned, db: db)
+            }
         }
+    }
+
+    private func updateItemRecord(_ record: PlaylistItemRecord, db: Database) throws {
+        try db.execute(
+            sql: """
+            UPDATE playlist_item SET
+                position = ?, kind = ?, track_id = ?, cut_id = ?,
+                transition_out_seconds = ?, segment_name = ?,
+                segment_duration_seconds = ?, segment_child_ids = ?,
+                created_at = ?
+            WHERE id = ? AND playlist_id = ?
+            """,
+            arguments: [
+                record.position, record.kind, record.trackID, record.cutID,
+                record.transitionOutSeconds, record.segmentName,
+                record.segmentDurationSeconds, record.segmentChildIDs,
+                record.createdAt, record.id, record.playlistID
+            ]
+        )
     }
 
     private func insertItemRecord(_ record: PlaylistItemRecord, db: Database) throws {
@@ -622,6 +891,146 @@ struct BuildRepository {
                 record.id, record.trackID, record.inFrame, record.outFrame,
                 record.fadeInSeconds, record.fadeOutSeconds, record.derivedFromCutID,
                 record.version, record.createdAt, record.updatedAt
+            ]
+        )
+    }
+
+    // MARK: - Song cue persistence helpers
+
+    private func trackItemDuration(
+        _ db: Database,
+        playlistID: UUID,
+        itemID: UUID
+    ) throws -> Double {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: """
+            SELECT t.duration_frames AS duration_frames, t.sample_rate AS sample_rate
+            FROM playlist_item pi
+            JOIN track t ON t.id = pi.track_id
+            WHERE pi.id = ? AND pi.playlist_id = ? AND pi.kind = 'track'
+            """,
+            arguments: [itemID.uuidString, playlistID.uuidString]
+        ) else {
+            throw BuildRepositoryError.playlistItemNotFound(itemID)
+        }
+        let frames: Int64 = row["duration_frames"]
+        let sampleRate: Double = row["sample_rate"]
+        return sampleRate > 0 ? Double(frames) / sampleRate : 0
+    }
+
+    private func songDetailRecords(
+        _ db: Database,
+        playlistID: UUID
+    ) throws -> [SongDetailRecord] {
+        try Row.fetchAll(
+            db,
+            sql: "SELECT * FROM song_detail WHERE playlist_id = ?",
+            arguments: [playlistID.uuidString]
+        ).map { songDetailRecord(from: $0) }
+    }
+
+    private func songSectionRecords(
+        _ db: Database,
+        playlistID: UUID
+    ) throws -> [SongSectionRecord] {
+        try Row.fetchAll(
+            db,
+            sql: "SELECT * FROM song_section WHERE playlist_id = ? ORDER BY start_seconds, id",
+            arguments: [playlistID.uuidString]
+        ).map { songSectionRecord(from: $0) }
+    }
+
+    private func songSectionRecords(
+        _ db: Database,
+        playlistID: UUID,
+        itemID: UUID
+    ) throws -> [SongSectionRecord] {
+        try Row.fetchAll(
+            db,
+            sql: """
+            SELECT * FROM song_section
+            WHERE playlist_id = ? AND playlist_item_id = ?
+            ORDER BY start_seconds, id
+            """,
+            arguments: [playlistID.uuidString, itemID.uuidString]
+        ).map { songSectionRecord(from: $0) }
+    }
+
+    private func songSection(from record: SongSectionRecord) -> SongSection? {
+        guard let id = UUID(uuidString: record.id),
+              let itemID = UUID(uuidString: record.playlistItemID) else { return nil }
+        return SongSection(
+            id: id,
+            playlistItemID: itemID,
+            startSeconds: record.startSeconds,
+            endSeconds: record.endSeconds,
+            tag: CueTag(rawValue: record.tag) ?? .none,
+            note: record.note
+        )
+    }
+
+    private func replaceSongSections(
+        _ db: Database,
+        playlistID: UUID,
+        itemID: UUID,
+        sections: [SongSection],
+        existingRecords: [SongSectionRecord]
+    ) throws {
+        let now = Int64(Date().timeIntervalSince1970)
+        var createdAtByID: [String: Int64] = [:]
+        for record in existingRecords {
+            createdAtByID[record.id] = record.createdAt
+        }
+        try db.execute(
+            sql: "DELETE FROM song_section WHERE playlist_item_id = ?",
+            arguments: [itemID.uuidString]
+        )
+        for section in sections {
+            let idString = section.id.uuidString
+            let createdAt = createdAtByID[idString] ?? now
+            let record = SongSectionRecord(
+                id: idString,
+                playlistItemID: itemID.uuidString,
+                playlistID: playlistID.uuidString,
+                startSeconds: section.startSeconds,
+                endSeconds: section.endSeconds,
+                tag: section.tag.rawValue,
+                note: section.note,
+                createdAt: createdAt,
+                updatedAt: now
+            )
+            try insertSongSectionRecord(record, db: db)
+        }
+    }
+
+    private func insertSongDetailRecord(_ record: SongDetailRecord, db: Database) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO song_detail (
+                playlist_item_id, playlist_id, title_override, subtitle, brief,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            arguments: [
+                record.playlistItemID, record.playlistID, record.titleOverride,
+                record.subtitle, record.brief, record.updatedAt
+            ]
+        )
+    }
+
+    private func insertSongSectionRecord(_ record: SongSectionRecord, db: Database) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO song_section (
+                id, playlist_item_id, playlist_id, start_seconds, end_seconds,
+                tag, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            arguments: [
+                record.id, record.playlistItemID, record.playlistID,
+                record.startSeconds, record.endSeconds, record.tag, record.note,
+                record.createdAt, record.updatedAt
             ]
         )
     }
@@ -785,6 +1194,39 @@ struct BuildRepository {
         )
     }
 
+    private func songDetailRecord(from row: Row) -> SongDetailRecord {
+        let titleOverride: String? = row["title_override"]
+        let subtitle: String = row["subtitle"]
+        let brief: String = row["brief"]
+        let updatedAt: Int64 = row["updated_at"]
+        return SongDetailRecord(
+            playlistItemID: row["playlist_item_id"],
+            playlistID: row["playlist_id"],
+            titleOverride: titleOverride,
+            subtitle: subtitle,
+            brief: brief,
+            updatedAt: updatedAt
+        )
+    }
+
+    private func songSectionRecord(from row: Row) -> SongSectionRecord {
+        let endSeconds: Double? = row["end_seconds"]
+        let note: String = row["note"]
+        let createdAt: Int64 = row["created_at"]
+        let updatedAt: Int64 = row["updated_at"]
+        return SongSectionRecord(
+            id: row["id"],
+            playlistItemID: row["playlist_item_id"],
+            playlistID: row["playlist_id"],
+            startSeconds: row["start_seconds"],
+            endSeconds: endSeconds,
+            tag: row["tag"],
+            note: note,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
+
     private func relativePath(for url: URL) -> String? {
         let root = libraryRoot.standardizedFileURL.path
         let path = url.standardizedFileURL.path
@@ -819,6 +1261,39 @@ private struct PlaylistStateSnapshot: Codable, Equatable {
     var notes: String
     var items: [PlaylistItemRecord]
     var cuts: [CutRecord]
+    var songDetails: [SongDetailRecord]
+    var songSections: [SongSectionRecord]
+
+    init(
+        notes: String,
+        items: [PlaylistItemRecord],
+        cuts: [CutRecord],
+        songDetails: [SongDetailRecord] = [],
+        songSections: [SongSectionRecord] = []
+    ) {
+        self.notes = notes
+        self.items = items
+        self.cuts = cuts
+        self.songDetails = songDetails
+        self.songSections = songSections
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case notes, items, cuts, songDetails, songSections
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        notes = try container.decode(String.self, forKey: .notes)
+        items = try container.decode([PlaylistItemRecord].self, forKey: .items)
+        cuts = try container.decode([CutRecord].self, forKey: .cuts)
+        songDetails = try container.decodeIfPresent(
+            [SongDetailRecord].self, forKey: .songDetails
+        ) ?? []
+        songSections = try container.decodeIfPresent(
+            [SongSectionRecord].self, forKey: .songSections
+        ) ?? []
+    }
 }
 
 private struct PlaylistItemRecord: Codable, Equatable {
@@ -844,6 +1319,27 @@ private struct CutRecord: Codable, Equatable {
     var fadeOutSeconds: Double
     var derivedFromCutID: String?
     var version: Int
+    var createdAt: Int64
+    var updatedAt: Int64
+}
+
+private struct SongDetailRecord: Codable, Equatable {
+    var playlistItemID: String
+    var playlistID: String
+    var titleOverride: String?
+    var subtitle: String
+    var brief: String
+    var updatedAt: Int64
+}
+
+private struct SongSectionRecord: Codable, Equatable {
+    var id: String
+    var playlistItemID: String
+    var playlistID: String
+    var startSeconds: Double
+    var endSeconds: Double?
+    var tag: String
+    var note: String
     var createdAt: Int64
     var updatedAt: Int64
 }
