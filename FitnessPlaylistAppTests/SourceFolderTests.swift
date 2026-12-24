@@ -26,6 +26,20 @@ final class SourceFolderTests: XCTestCase {
         var latest: ImportSummary? { summaries.last }
     }
 
+    private final class StepGate {
+        private var calls = 0
+        var liveAfterCall: Int
+
+        init(liveAfterCall: Int) {
+            self.liveAfterCall = liveAfterCall
+        }
+
+        func check() -> Bool {
+            defer { calls += 1 }
+            return calls >= liveAfterCall
+        }
+    }
+
     private func makeEnvironment() throws -> Environment {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
@@ -302,6 +316,85 @@ final class SourceFolderTests: XCTestCase {
         let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
         await coordinator.scanNow(id: folderID)
         XCTAssertEqual(try environment.repository.loadTracks().count, 1)
+        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 1)
+    }
+
+    func testLiveActivationMidScanStopsRemainingImportsCleanly() async throws {
+        let environment = try makeEnvironment()
+        let folder = try makeFolder(environment, name: "MidScanLive")
+        try copyFixture("tone.wav", to: folder.appendingPathComponent("a.wav"))
+        try copyFixture("tone.aiff", to: folder.appendingPathComponent("b.aiff"))
+        try copyFixture("tone.mp3", to: folder.appendingPathComponent("c.mp3"))
+        // Checks: 0 = scan entry, 1 = before first file, 2 = before second file.
+        let gate = StepGate(liveAfterCall: 2)
+        let collector = SummaryCollector()
+
+        let coordinator = SourceFolderCoordinator(
+            store: environment.store,
+            libraryRoot: environment.libraryRoot,
+            importer: environment.importer,
+            isLiveActive: { gate.check() }
+        )
+        coordinator.onImportSummary = { collector.summaries.append($0) }
+        try await coordinator.addFolder(url: folder, mode: .reference)
+
+        XCTAssertEqual(try environment.repository.loadTracks().count, 1)
+        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 1)
+        let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
+        XCTAssertNil(
+            try environment.repository.loadSourceFolder(id: folderID)?.lastScanAt,
+            "aborted scan must not record a completed scan time"
+        )
+
+        gate.liveAfterCall = Int.max
+        await coordinator.scanNow(id: folderID)
+
+        XCTAssertEqual(try environment.repository.loadTracks().count, 3)
+        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 2)
+        XCTAssertNotNil(try environment.repository.loadSourceFolder(id: folderID)?.lastScanAt)
+    }
+
+    func testPeriodicTickRemembersFailuresAndOnlyRetriesWhenFileChanges() async throws {
+        let environment = try makeEnvironment()
+        let folder = try makeFolder(environment, name: "FailedCache")
+        try copyFixture("tone.wav", to: folder.appendingPathComponent("good.wav"))
+        let bad = folder.appendingPathComponent("bad.mp3")
+        try Data([0x00, 0x01, 0x02, 0x03]).write(to: bad)
+
+        let coordinator = SourceFolderCoordinator(
+            store: environment.store,
+            libraryRoot: environment.libraryRoot,
+            importer: environment.importer
+        )
+        let collector = SummaryCollector()
+        coordinator.onImportSummary = { collector.summaries.append($0) }
+        try await coordinator.addFolder(url: folder, mode: .reference)
+
+        XCTAssertEqual(try environment.repository.loadTracks().count, 1)
+        XCTAssertEqual(collector.latest?.undecodable.count, 1)
+        let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
+        let summariesAfterAdd = collector.summaries.count
+
+        // Periodic tick skips unchanged processed and failed files.
+        await coordinator.scanAllFolders()
+        XCTAssertEqual(collector.summaries.count, summariesAfterAdd + 1)
+        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 0)
+        XCTAssertTrue(
+            collector.latest?.undecodable.isEmpty ?? false,
+            "unchanged failed file must not re-report on every tick"
+        )
+        XCTAssertEqual(try environment.repository.loadTracks().count, 1)
+
+        // Manual rescan explicitly retries remembered failures.
+        await coordinator.scanNow(id: folderID)
+        XCTAssertEqual(collector.latest?.undecodable.count, 1)
+
+        // Replacing the failed file changes its stamp, so the next periodic tick retries it.
+        try FileManager.default.removeItem(at: bad)
+        try copyFixture("tone.mp3", to: bad)
+        await coordinator.scanAllFolders()
+        XCTAssertEqual(try environment.repository.loadTracks().count, 2)
+        XCTAssertTrue(collector.latest?.undecodable.isEmpty ?? false)
         XCTAssertEqual(collector.latest?.importedTrackIDs.count, 1)
     }
 
