@@ -9,7 +9,7 @@ struct TimeMapping: Equatable {
     let effectiveDuration: Double
 
     init(trackDuration: Double, hardCuts: [Range<Double>]) {
-        let duration = max(trackDuration, 0)
+        let duration = trackDuration.isFinite ? max(trackDuration, 0) : 0
         sourceDuration = duration
 
         var ranges: [Range<Double>] = []
@@ -102,7 +102,7 @@ struct CueTimestampLabel: Equatable {
 
 enum PlaylistTiming {
     static func mapping(trackDuration: Double, edits: [PlaylistEdit]) -> TimeMapping {
-        let duration = max(trackDuration, 0)
+        let duration = trackDuration.isFinite ? max(trackDuration, 0) : 0
         let cuts = AnnotationRules.normalizedEdits(edits, entryDuration: duration)
             .compactMap { edit -> Range<Double>? in
                 guard edit.kind == .hardCut, let end = edit.endSeconds else { return nil }
