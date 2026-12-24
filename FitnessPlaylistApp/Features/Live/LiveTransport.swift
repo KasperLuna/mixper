@@ -259,6 +259,7 @@ struct LiveProgramInfo {
     var notes: String = ""
     var trackTitle: (UUID) -> String? = { _ in nil }
     var segmentName: (UUID) -> String? = { _ in nil }
+    var traversal: LiveTraversal = .empty
 }
 
 /// Live kiosk state machine. Mirrors the Task 4 recovery contract and adds the
@@ -279,6 +280,7 @@ final class LiveViewModel: ObservableObject {
     }
 
     static let unlockHoldSeconds: TimeInterval = 1.2
+    static let followPauseSeconds: TimeInterval = 8
     private static let pollInterval: TimeInterval = 0.2
     private static let endEpsilon: Double = 0.05
 
@@ -294,6 +296,14 @@ final class LiveViewModel: ObservableObject {
     @Published private(set) var volumeDB: Double = 0
     @Published private(set) var unlockProgress: Double = 0
     @Published private(set) var isUnlocking: Bool = false
+    @Published private(set) var currentEntryIndex: Int = 0
+    @Published private(set) var currentSourceSeconds: Double = 0
+    @Published private(set) var activeCueID: UUID?
+    @Published private(set) var nextCue: LiveCue?
+    @Published private(set) var nextSongTitle: String?
+    @Published private(set) var autoFollowActive: Bool = true
+
+    var entries: [LiveEntry] { info.traversal.entries }
 
     /// Fired when the hold-to-confirm unlock reaches its threshold. The shell
     /// uses it to leave Live; the Live view has no other edit affordances.
@@ -313,6 +323,7 @@ final class LiveViewModel: ObservableObject {
     private var activated = false
     private var timer: DispatchSourceTimer?
     private var unlockStartedAt: Date?
+    private var followResumeAt: Date?
     /// Position at the final item's end, sampled once. `AVAudioPlayerNode`
     /// reports `isPlaying` until it is stopped even after its queue drains, so
     /// an unchanged clamped position across one poll also means "done".
@@ -365,6 +376,8 @@ final class LiveViewModel: ObservableObject {
     /// Ends the Live session: timer, sleep assertion, output refresh stopped.
     /// Idempotent so a complete banner dismissed twice cannot double-release.
     func deactivate() {
+        autoFollowActive = true
+        followResumeAt = nil
         guard activated else { return }
         activated = false
         timer?.cancel()
@@ -446,6 +459,12 @@ final class LiveViewModel: ObservableObject {
         engine.duck(held)
     }
 
+    func noteManualScroll() {
+        guard !entries.isEmpty else { return }
+        autoFollowActive = false
+        followResumeAt = now().addingTimeInterval(Self.followPauseSeconds)
+    }
+
     // MARK: - Unlock (hold-to-confirm)
 
     func beginUnlockHold() {
@@ -519,6 +538,10 @@ final class LiveViewModel: ObservableObject {
     /// Internal so tests can advance the clock deterministically; production
     /// runs it from a <=250 ms timer.
     func tick() {
+        if !autoFollowActive, let followResumeAt, now() >= followResumeAt {
+            autoFollowActive = true
+            self.followResumeAt = nil
+        }
         // `.complete` is VM-only; syncing it from the still-`.playing` controller
         // would erase the end banner.
         if state == .complete { return }
@@ -608,6 +631,11 @@ final class LiveViewModel: ObservableObject {
             segmentRemaining = nil
             classRemaining = 0
             elapsedSeconds = 0
+            currentEntryIndex = 0
+            currentSourceSeconds = 0
+            activeCueID = nil
+            nextCue = nil
+            nextSongTitle = nil
             return
         }
         // A launch-held session has no engine timeline yet; use the journaled
@@ -636,6 +664,21 @@ final class LiveViewModel: ObservableObject {
         currentRemaining = max(program[index].durationSeconds - min(max(local, 0), program[index].durationSeconds), 0)
         currentTitle = title(for: index)
         nextTitle = index + 1 < program.count ? title(for: index + 1) : nil
+        currentEntryIndex = index
+        let sourceSeconds = info.traversal.sourceSeconds(
+            entryIndex: index,
+            localPositionSeconds: local
+        )
+        currentSourceSeconds = sourceSeconds
+        activeCueID = info.traversal.activeCue(
+            entryIndex: index,
+            sourceSeconds: sourceSeconds
+        )?.id
+        nextCue = info.traversal.nextCue(
+            entryIndex: index,
+            sourceSeconds: sourceSeconds
+        )
+        nextSongTitle = info.traversal.nextPlayableEntry(after: index)?.title ?? nextTitle
 
         if let window = LiveTime.segmentWindow(resolved: program, currentIndex: index) {
             segmentRemaining = max(window.startSeconds + window.durationSeconds - elapsed, 0)

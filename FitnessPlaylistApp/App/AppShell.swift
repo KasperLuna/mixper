@@ -385,16 +385,28 @@ final class AppShell: ObservableObject {
     private func liveInfo(from builder: PlaylistBuilderViewModel?) -> LiveProgramInfo {
         guard let builder else { return LiveProgramInfo(playlistName: "Class") }
         var titles: [UUID: String] = [:]
+        var tracks: [UUID: Track] = [:]
         var segments: [UUID: String] = [:]
         for entry in builder.entries {
-            if let track = entry.track { titles[track.id] = track.title }
+            if let track = entry.track {
+                titles[track.id] = track.title
+                tracks[track.id] = track
+            }
             if case let .segment(id, name, _, _) = entry.item.kind { segments[id] = name }
         }
+        let traversal = LiveTraversal.make(
+            program: builder.program,
+            tracks: tracks,
+            details: builder.songDetails,
+            sections: builder.songSections,
+            segmentNames: segments
+        )
         return LiveProgramInfo(
             playlistName: builder.playlist.name,
             notes: builder.notes,
             trackTitle: { titles[$0] },
-            segmentName: { segments[$0] }
+            segmentName: { segments[$0] },
+            traversal: traversal
         )
     }
 
