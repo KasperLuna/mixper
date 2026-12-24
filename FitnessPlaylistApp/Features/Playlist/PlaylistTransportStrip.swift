@@ -112,11 +112,8 @@ struct PlaylistTransportStrip: View {
             classRemainingView
 
             ModeSwitch(mode: viewModel.mode) { newMode in
-                if let onModeChange {
-                    onModeChange(newMode)
-                } else {
-                    viewModel.mode = newMode
-                }
+                viewModel.requestMode(newMode)
+                onModeChange?(viewModel.mode)
             }
         }
         .padding(.horizontal, 10)

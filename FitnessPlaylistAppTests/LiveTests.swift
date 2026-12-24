@@ -569,6 +569,77 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(viewModel.currentProgramEntryID, mainC.id)
     }
 
+    func testLiveViewStateShowsCautionForSkippedTombstones() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let trackA = makeTrack(title: "Main A", durationSeconds: 20)
+        let missingTrack = makeTrack(title: "Main B", durationSeconds: 20, status: .deleted)
+        let trackC = makeTrack(title: "Main C", durationSeconds: 20)
+        let mainA = makeEntry(playlistID: playlistID, trackID: trackA.id, position: 0)
+        let mainB = makeEntry(playlistID: playlistID, trackID: missingTrack.id, position: 1)
+        let mainC = makeEntry(playlistID: playlistID, trackID: trackC.id, position: 2)
+        let allEntries = [mainA, mainB, mainC]
+        let tracks = [trackA, missingTrack, trackC]
+        let program = buildProgram(entries: allEntries, tracks: tracks, skipUnavailable: true)
+        let traversal = LiveTraversal.make(
+            program: program,
+            playlistEntries: allEntries,
+            tracks: Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) }),
+            skipUnavailable: true
+        )
+        let viewModel = makeViewModel(
+            program: program,
+            engine: engine,
+            journal: journal,
+            traversal: traversal
+        )
+
+        viewModel.beginLive()
+        let state = viewModel.viewState
+
+        XCTAssertEqual(state.skippedUnavailableCount, 1)
+        XCTAssertEqual(
+            state.cautionText,
+            "1 unavailable track skipped — shown in the tracklist."
+        )
+        XCTAssertEqual(state.banner.kind, .readyPaused)
+        XCTAssertFalse(state.banner.isAlarm, "initial paused state is ready, not an alarm")
+        XCTAssertEqual(state.entries.map(\.id), allEntries.map(\.id))
+        let skippedRow = try XCTUnwrap(state.entries.first { $0.id == mainB.id })
+        XCTAssertTrue(skippedRow.isUnavailable)
+        XCTAssertTrue(skippedRow.isSkipped)
+        XCTAssertEqual(skippedRow.cautionText, "Unavailable")
+        XCTAssertFalse(skippedRow.isCurrent)
+        XCTAssertTrue(
+            try XCTUnwrap(state.entries.first { $0.id == mainA.id }).isCurrent
+        )
+        XCTAssertEqual(state.currentEntryID, mainA.id)
+
+        let skippedSheet = try XCTUnwrap(state.cueSheet.first { $0.id == mainB.id })
+        XCTAssertTrue(skippedSheet.isUnavailable)
+        XCTAssertTrue(skippedSheet.isSkipped)
+        XCTAssertEqual(skippedSheet.cautionText, "Unavailable")
+        XCTAssertFalse(skippedSheet.isCurrent)
+
+        viewModel.resume()
+        viewModel.next()
+        let nextState = viewModel.viewState
+        XCTAssertEqual(nextState.currentEntryID, mainC.id)
+        XCTAssertEqual(
+            nextState.cautionText,
+            state.cautionText,
+            "caution banner stays persistent across entries"
+        )
+        XCTAssertEqual(nextState.banner.kind, .none)
+
+        engine.fire(.deviceChanged)
+        viewModel.tick()
+        let heldState = viewModel.viewState
+        XCTAssertEqual(heldState.banner.kind, .interruption)
+        XCTAssertTrue(heldState.banner.isAlarm)
+        XCTAssertTrue(heldState.banner.message?.contains("device") ?? false)
+    }
+
     func testPresentRestoredHoldUsesLogicalEntryPaused() throws {
         let engine = FakeEngine()
         let journal = try makeJournal()

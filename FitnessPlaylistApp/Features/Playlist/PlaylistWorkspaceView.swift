@@ -18,6 +18,38 @@ struct PlaylistWorkspaceView: View {
     var classRemainingSeconds: Double? = nil
 
     var body: some View {
+        Group {
+            if viewModel.mode == .live, let liveViewModel = viewModel.liveViewModel {
+                LiveView(
+                    viewModel: liveViewModel,
+                    loadPeaks: { [weak viewModel] track in
+                        viewModel?.liveWaveformPeaks(for: track)
+                    }
+                )
+            } else {
+                editWorkspace
+            }
+        }
+        .frame(minWidth: 1040, minHeight: 620)
+        .sheet(
+            isPresented: Binding(
+                get: { viewModel.preflightDialog != nil },
+                set: { presented in
+                    if !presented { viewModel.dismissPreflightDialog() }
+                }
+            )
+        ) {
+            if let dialog = viewModel.preflightDialog {
+                PlaylistPreflightDialogView(
+                    dialog: dialog,
+                    onBackToEdit: { viewModel.dismissPreflightDialog() },
+                    onContinue: { viewModel.continueWithoutUnavailable() }
+                )
+            }
+        }
+    }
+
+    private var editWorkspace: some View {
         VStack(spacing: 0) {
             PlaylistTransportStrip(
                 viewModel: viewModel,
@@ -47,7 +79,6 @@ struct PlaylistWorkspaceView: View {
                 mainArea
             }
         }
-        .frame(minWidth: 1040, minHeight: 620)
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -734,5 +765,91 @@ struct WorkspaceWaveformPopoverView: View {
             return PlaylistTiming.timeText(range.start)
         }
         return "\(PlaylistTiming.timeText(range.start))–\(PlaylistTiming.timeText(range.end))"
+    }
+}
+
+
+// MARK: - Preflight dialog
+
+struct PlaylistPreflightDialogView: View {
+    let dialog: PlaylistPreflightDialog
+    let onBackToEdit: () -> Void
+    let onContinue: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(dialog.title)
+                    .font(.title2.weight(.bold))
+            }
+            Text(dialog.message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !dialog.unavailableEntries.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(dialog.unavailableEntries) { row in
+                            unavailableRow(row)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+
+            HStack(spacing: 10) {
+                Button(dialog.backButtonTitle) {
+                    onBackToEdit()
+                }
+                .keyboardShortcut(.cancelAction)
+                .frame(minHeight: 44)
+                .help("Return to Edit Mode without going Live")
+                .accessibilityLabel(dialog.backButtonTitle)
+
+                Spacer(minLength: 8)
+
+                if let continueTitle = dialog.continueButtonTitle {
+                    Button(continueTitle) {
+                        onContinue()
+                    }
+                    .frame(minHeight: 44)
+                    .help("Go Live skipping unavailable entries; they stay in the Live tracklist marked Unavailable")
+                    .accessibilityLabel(continueTitle)
+                }
+            }
+        }
+        .padding(22)
+        .frame(minWidth: 440, maxWidth: 540)
+    }
+
+    private func unavailableRow(_ row: PlaylistPreflightUnavailableEntry) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(2)
+                Text(row.roleLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Text(row.cautionText)
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.orange.opacity(0.18), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.orange.opacity(0.55)))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(row.title), \(row.roleLabel), \(row.cautionText)")
     }
 }

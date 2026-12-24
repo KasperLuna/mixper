@@ -1,0 +1,1079 @@
+import SwiftUI
+import AppKit
+import Combine
+
+// MARK: - Read-only waveform model
+
+/// Drives Live's read-only full-source waveform for the current logical entry.
+/// Peaks are supplied by an injected loader (Task 15 wires the real store); a
+/// tombstone or deleted/missing Track never receives peaks or Track data, and
+/// switching entries clears the previous peaks before loading so stale audio
+/// never renders under the wrong entry.
+@MainActor
+final class LiveWaveformModel: ObservableObject {
+    let editor: WaveformEditorViewModel
+    private let loadPeaks: (Track) -> WaveformPeaks?
+    private var loadedEntryID: UUID?
+
+    @Published private(set) var unavailableMessage: String?
+
+    init(loadPeaks: @escaping (Track) -> WaveformPeaks?) {
+        self.loadPeaks = loadPeaks
+        self.editor = WaveformEditorViewModel(interactionMode: .playlist, isReadOnly: true)
+    }
+
+    func update(entry: LiveEntry?, sourceSeconds: Double) {
+        guard let entry else {
+            loadedEntryID = nil
+            unavailableMessage = nil
+            clearEditor()
+            return
+        }
+        if loadedEntryID != entry.id || editor.track?.id != entry.track?.id {
+            load(entry)
+            loadedEntryID = entry.id
+        }
+        if let track = entry.track, track.status == .present, !entry.isTombstone {
+            let duration = editor.sourceDuration
+            let clamped: Double
+            if duration > 0 {
+                clamped = min(max(sourceSeconds, 0), duration)
+            } else {
+                clamped = 0
+            }
+            if abs(editor.playheadSourceSeconds - clamped) > 0.0001 {
+                editor.playheadSourceSeconds = clamped
+            }
+        } else {
+            editor.playheadSourceSeconds = 0
+        }
+    }
+
+    private func load(_ entry: LiveEntry) {
+        editor.isReadOnly = true
+        editor.clearSelection()
+        guard !entry.isTombstone,
+              let track = entry.track,
+              track.status == .present else {
+            clearEditor()
+            unavailableMessage = "Unavailable"
+            return
+        }
+        unavailableMessage = nil
+        editor.track = track
+        editor.peaks = loadPeaks(track)
+        editor.segments = entry.segments
+        editor.cues = entry.sourceCues
+        editor.edits = entry.edits
+    }
+
+    private func clearEditor() {
+        editor.track = nil
+        editor.peaks = nil
+        editor.segments = []
+        editor.cues = []
+        editor.edits = []
+        editor.isReadOnly = true
+        editor.playheadSourceSeconds = 0
+        editor.clearSelection()
+    }
+}
+
+// MARK: - User scroll monitor
+
+/// Watches the enclosing `NSScrollView` for user-initiated live scrolling and
+/// reports it so Live can pause auto-follow. Programmatic `scrollTo` does not
+/// start a live scroll, so auto-follow never pauses itself.
+struct UserScrollMonitor: NSViewRepresentable {
+    let onUserScroll: () -> Void
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        view.onUserScroll = onUserScroll
+        return view
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        nsView.onUserScroll = onUserScroll
+    }
+
+    final class MonitorView: NSView {
+        var onUserScroll: (() -> Void)?
+        private var observers: [NSObjectProtocol] = []
+        private weak var observedScrollView: NSScrollView?
+        private var attachAttempts = 0
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            scheduleAttach()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            scheduleAttach()
+        }
+
+        private func scheduleAttach() {
+            attemptsResetIfDetached()
+            DispatchQueue.main.async { [weak self] in self?.attachIfNeeded() }
+        }
+
+        private func attemptsResetIfDetached() {
+            if window == nil { attachAttempts = 0 }
+        }
+
+        private func attachIfNeeded() {
+            if let scrollView = enclosingScrollView {
+                attach(to: scrollView)
+                return
+            }
+            guard attachAttempts < 20 else { return }
+            attachAttempts += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.attachIfNeeded()
+            }
+        }
+
+        private func attach(to scrollView: NSScrollView) {
+            guard observedScrollView !== scrollView else { return }
+            detach()
+            observedScrollView = scrollView
+            let center = NotificationCenter.default
+            let names: [Notification.Name] = [
+                NSScrollView.willStartLiveScrollNotification,
+                NSScrollView.didLiveScrollNotification
+            ]
+            for name in names {
+                observers.append(
+                    center.addObserver(
+                        forName: name,
+                        object: scrollView,
+                        queue: .main
+                    ) { [weak self] _ in
+                        self?.onUserScroll?()
+                    }
+                )
+            }
+        }
+
+        private func detach() {
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers.removeAll()
+        }
+
+        deinit {
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+        }
+    }
+}
+
+// MARK: - Live view
+
+struct LiveView: View {
+    @ObservedObject var viewModel: LiveViewModel
+    let loadPeaks: (Track) -> WaveformPeaks?
+
+    @StateObject private var waveform: LiveWaveformModel
+
+    init(viewModel: LiveViewModel, loadPeaks: @escaping (Track) -> WaveformPeaks?) {
+        self.viewModel = viewModel
+        self.loadPeaks = loadPeaks
+        _waveform = StateObject(wrappedValue: LiveWaveformModel(loadPeaks: loadPeaks))
+    }
+
+    var body: some View {
+        let state = viewModel.viewState
+        VStack(spacing: 0) {
+            topStrip(state: state)
+            bannerRegion(state: state)
+            waveformStrip(state: state)
+            Rectangle()
+                .fill(LivePalette.divider)
+                .frame(height: 1)
+            HStack(spacing: 0) {
+                tracklist(state: state)
+                    .frame(width: 288)
+                Rectangle()
+                    .fill(LivePalette.divider)
+                    .frame(width: 1)
+                cueSheet(state: state)
+            }
+        }
+        .background(LivePalette.background)
+        .foregroundStyle(LivePalette.text)
+        .preferredColorScheme(.dark)
+        .onAppear { syncWaveform() }
+        .onChange(of: viewModel.currentProgramEntryID) { _, _ in syncWaveform() }
+        .onChange(of: viewModel.currentSourceSeconds) { _, _ in syncWaveform() }
+        .onChange(of: viewModel.info.traversal) { _, _ in syncWaveform() }
+    }
+
+    // MARK: Top strip
+
+    private func topStrip(state: LiveViewState) -> some View {
+        HStack(spacing: 8) {
+            LiveGlyphButton(
+                systemName: state.isPlaying ? "pause.fill" : "play.fill",
+                label: state.isPlaying ? "Pause" : "Play",
+                helpText: state.isPlaying
+                    ? "Pause playback"
+                    : "Play from the current position",
+                isDisabled: !state.canToggleTransport,
+                action: { viewModel.togglePlayPause() }
+            )
+
+            LiveDuckButton(viewModel: viewModel, isEnabled: state.canDuck)
+
+            LiveHoldGlyphButton(
+                systemName: "arrow.counterclockwise",
+                label: "Restart Track",
+                helpText: "Hold to restart the current Track",
+                isDisabled: !state.canRestart,
+                holdSeconds: 0.6,
+                action: { viewModel.restartCurrent() }
+            )
+
+            LiveHoldGlyphButton(
+                systemName: "forward.end.fill",
+                label: "Next Track",
+                helpText: "Hold to jump to the next Track",
+                isDisabled: !state.canNext,
+                holdSeconds: 0.6,
+                action: { viewModel.next() }
+            )
+
+            Spacer(minLength: 8)
+
+            classRemainingView(state: state)
+            outputBadge(state: state)
+            LiveUnlockButton(viewModel: viewModel)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(LivePalette.chrome)
+    }
+
+    private func classRemainingView(state: LiveViewState) -> some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            Text("\(state.classRemainingText) left")
+                .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
+            Text("class remaining")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(LivePalette.muted)
+        }
+        .frame(minWidth: 94, alignment: .trailing)
+        .help("Class time remaining excludes Walk-in, Walk-out, and cut audio")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Class time remaining \(state.classRemainingText)")
+    }
+
+    @ViewBuilder
+    private func outputBadge(state: LiveViewState) -> some View {
+        if state.isWireless {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(LivePalette.caution)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Wireless warning")
+                        .font(.system(size: 12, weight: .bold))
+                    Text("\(state.outputName) · \(state.outputLatencyClass)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LivePalette.muted)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(LivePalette.caution.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(LivePalette.caution.opacity(0.55))
+            )
+            .frame(minHeight: 44)
+            .help("Wireless output \(state.outputName): \(state.outputLatencyClass). Cueing over wireless is not promised.")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Wireless output warning, \(state.outputName), \(state.outputLatencyClass)")
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "cable.connector")
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(state.outputName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                    Text(state.outputLatencyClass)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(LivePalette.muted)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(minHeight: 44)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            .help("Output: \(state.outputName) · \(state.outputLatencyClass)")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Output \(state.outputName), \(state.outputLatencyClass)")
+        }
+    }
+
+    // MARK: Banners
+
+    @ViewBuilder
+    private func bannerRegion(state: LiveViewState) -> some View {
+        if state.cautionText != nil || state.banner.kind != .none {
+            VStack(spacing: 0) {
+                if let caution = state.cautionText {
+                    cautionBanner(caution)
+                }
+                if state.banner.kind != .none {
+                    statusBanner(state.banner)
+                }
+            }
+        }
+    }
+
+    private func cautionBanner(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(LivePalette.caution)
+                .accessibilityHidden(true)
+            Text("Unavailable tracks skipped: \(text)")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(LivePalette.text)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+        .background(LivePalette.caution.opacity(0.16))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(LivePalette.caution.opacity(0.4)).frame(height: 1)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Caution, unavailable tracks skipped. \(text)")
+    }
+
+    private func statusBanner(_ banner: LiveBannerState) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: statusIcon(for: banner.kind))
+                .font(.system(size: 18, weight: .bold))
+                .accessibilityHidden(true)
+            Text(banner.message ?? statusTitle(for: banner.kind))
+                .font(.system(size: banner.isAlarm ? 17 : 15, weight: banner.isAlarm ? .bold : .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if banner.canResume {
+                Button {
+                    viewModel.resume()
+                } label: {
+                    Label("Resume", systemImage: "play.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                .help("Resume playback from the held position")
+                .accessibilityLabel("Resume playback")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+        .background(
+            banner.isAlarm ? LivePalette.alarm.opacity(0.26) : Color.white.opacity(0.07)
+        )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(banner.isAlarm ? LivePalette.alarm : LivePalette.muted.opacity(0.5))
+                .frame(width: 4)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(bannerAccessibilityText(banner))
+    }
+
+    private func statusIcon(for kind: LiveBannerKind) -> String {
+        switch kind {
+        case .none: return "play.circle"
+        case .readyPaused, .paused: return "pause.circle.fill"
+        case .interruption, .restoredHold: return "exclamationmark.triangle.fill"
+        case .complete: return "checkmark.circle.fill"
+        }
+    }
+
+    private func statusTitle(for kind: LiveBannerKind) -> String {
+        switch kind {
+        case .none: return ""
+        case .readyPaused: return "Paused — press Play to start."
+        case .paused: return "Paused"
+        case .interruption: return "Playback paused"
+        case .restoredHold: return "Session restored — paused"
+        case .complete: return "Class complete."
+        }
+    }
+
+    private func bannerAccessibilityText(_ banner: LiveBannerState) -> String {
+        let title = banner.isAlarm ? "Paused" : statusTitle(for: banner.kind)
+        return "\(title). \(banner.message ?? "")"
+    }
+
+    // MARK: Waveform
+
+    private func waveformStrip(state: LiveViewState) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("Waveform")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(LivePalette.muted)
+                if let current = currentEntry {
+                    Text(current.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LivePalette.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Text("Source \(state.currentSourceText)")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
+                    .accessibilityLabel("Source time \(state.currentSourceText)")
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(LivePalette.panel)
+                if let message = waveform.unavailableMessage, currentEntry?.isTombstone == true {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(LivePalette.caution)
+                            .accessibilityHidden(true)
+                        Text("\(message) — waveform not shown")
+                            .font(.system(size: 15, weight: .bold))
+                    }
+                } else {
+                    WaveformEditorView(viewModel: waveform.editor)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .padding(5)
+                }
+            }
+            .frame(height: 128)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.white.opacity(0.12))
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(
+                "Read-only full-source waveform with Hard Cut zebra stripes, Segments, Cues, and Levels"
+            )
+            .accessibilityValue("Source \(state.currentSourceText)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(LivePalette.background)
+    }
+
+    private var currentEntry: LiveEntry? {
+        guard let id = viewModel.currentProgramEntryID else { return nil }
+        return viewModel.entries.first { $0.id == id }
+    }
+
+    private func syncWaveform() {
+        waveform.update(
+            entry: currentEntry,
+            sourceSeconds: viewModel.currentSourceSeconds
+        )
+    }
+
+    // MARK: Tracklist
+
+    private func tracklist(state: LiveViewState) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Tracks")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(LivePalette.muted)
+                Spacer(minLength: 0)
+                Text("\(state.entries.count)")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(state.entries) { row in
+                        tracklistRow(row)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 12)
+            }
+        }
+        .background(LivePalette.sidebar)
+    }
+
+    private func tracklistRow(_ row: LiveTracklistRow) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if row.isCurrent {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .accessibilityHidden(true)
+                }
+                Text(row.title)
+                    .font(.system(size: 16, weight: row.isCurrent ? .bold : .semibold))
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if row.isUnavailable {
+                    Text("Unavailable")
+                        .font(.system(size: 10, weight: .heavy))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(LivePalette.caution.opacity(0.28), in: Capsule())
+                        .overlay(Capsule().strokeBorder(LivePalette.caution.opacity(0.7)))
+                }
+            }
+            if !row.subtitle.isEmpty {
+                Text(row.subtitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(2)
+                    .opacity(0.74)
+            }
+            HStack(spacing: 6) {
+                Text(row.roleLabel)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(LivePalette.muted)
+                Text(row.effectiveDurationText)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
+                if row.isCurrent {
+                    Text("Now playing")
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.white.opacity(0.2), in: Capsule())
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .foregroundStyle(row.isCurrent ? Color.white : LivePalette.text)
+        .background(
+            row.isCurrent
+                ? LivePalette.accent.opacity(0.9)
+                : (row.isUnavailable ? LivePalette.caution.opacity(0.14) : Color.clear),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .overlay {
+            if row.isCurrent || row.isUnavailable {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(
+                        row.isCurrent ? Color.white.opacity(0.4) : LivePalette.caution.opacity(0.55),
+                        lineWidth: 1
+                    )
+            }
+        }
+        .opacity(row.isUnavailable && !row.isCurrent ? 0.92 : 1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tracklistAccessibilityLabel(row))
+    }
+
+    private func tracklistAccessibilityLabel(_ row: LiveTracklistRow) -> String {
+        var parts: [String] = [row.title, row.roleLabel, row.effectiveDurationText]
+        if row.isUnavailable { parts.append("Unavailable") }
+        if row.isCurrent { parts.append("Now playing") }
+        if !row.subtitle.isEmpty { parts.append(row.subtitle) }
+        return parts.joined(separator: ", ")
+    }
+
+    // MARK: Cue sheet
+
+    private func cueSheet(state: LiveViewState) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    UserScrollMonitor(onUserScroll: {
+                        viewModel.noteManualScroll()
+                    })
+                    .frame(width: 0, height: 0)
+
+                    ForEach(state.cueSheet) { entry in
+                        cueSheetSection(entry)
+                            .id(entry.id)
+                        Rectangle()
+                            .fill(LivePalette.divider)
+                            .frame(height: 1)
+                    }
+                    Color.clear.frame(height: 220)
+                }
+                .padding(.horizontal, 24)
+            }
+            .onAppear {
+                follow(proxy, entryID: state.currentEntryID, animated: false)
+            }
+            .onChange(of: viewModel.currentProgramEntryID) { _, newID in
+                guard viewModel.autoFollowActive else { return }
+                follow(proxy, entryID: newID, animated: true)
+            }
+            .onChange(of: viewModel.autoFollowActive) { _, active in
+                guard active else { return }
+                follow(proxy, entryID: viewModel.currentProgramEntryID, animated: true)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LivePalette.background)
+    }
+
+    private func follow(_ proxy: ScrollViewProxy, entryID: UUID?, animated: Bool) {
+        guard let entryID else { return }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.3)) {
+                proxy.scrollTo(entryID, anchor: .top)
+            }
+        } else {
+            proxy.scrollTo(entryID, anchor: .top)
+        }
+    }
+
+    @ViewBuilder
+    private func cueSheetSection(_ entry: LiveCueSheetEntry) -> some View {
+        if entry.isCurrent {
+            currentCueSheetSection(entry)
+        } else {
+            otherCueSheetSection(entry)
+        }
+    }
+
+    private func currentCueSheetSection(_ entry: LiveCueSheetEntry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("NOW PLAYING")
+                    .font(.system(size: 12, weight: .heavy))
+                    .tracking(1.3)
+                    .foregroundStyle(LivePalette.muted)
+                Text(entry.roleLabel)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(LivePalette.muted)
+                Spacer(minLength: 8)
+                Text("\(timeText(entry.remainingSeconds)) left")
+                    .font(.system(size: 14, weight: .bold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
+                    .accessibilityLabel("Track time remaining \(timeText(entry.remainingSeconds))")
+            }
+            Text(entry.title)
+                .font(.system(size: 30, weight: .bold))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            if !entry.subtitle.isEmpty {
+                Text(entry.subtitle)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(LivePalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let caution = entry.cautionText {
+                Label(caution, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(LivePalette.caution)
+            }
+            heroRow(entry)
+            if let next = nextLineText(for: entry) {
+                Text(next)
+                    .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(LivePalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if entry.cues.isEmpty {
+                Text("No Cues for this entry.")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(LivePalette.muted)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(entry.cues) { cue in
+                        cueRow(cue, isCurrentEntry: true)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 18)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Now playing \(entry.title)")
+    }
+
+    private func heroRow(_ entry: LiveCueSheetEntry) -> some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                if let tag = entry.activeCueTag {
+                    TagChip(tag: tag)
+                }
+                Text(entry.heroText)
+                    .font(.system(size: 66, weight: .bold))
+                    .minimumScaleFactor(0.42)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Current cue \(entry.heroText)")
+            }
+            Spacer(minLength: 8)
+            if let remaining = entry.activeCueRemainingSeconds {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(timeText(remaining))
+                        .font(.system(size: 54, weight: .bold).monospacedDigit())
+                    Text("cue left")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(LivePalette.muted)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Cue time remaining \(timeText(remaining))")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
+    }
+
+    private func otherCueSheetSection(_ entry: LiveCueSheetEntry) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(entry.title)
+                    .font(.system(size: 19, weight: .semibold))
+                Spacer(minLength: 8)
+                Text(entry.roleLabel)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(LivePalette.muted)
+            }
+            if !entry.subtitle.isEmpty {
+                Text(entry.subtitle)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(LivePalette.muted)
+                    .lineLimit(2)
+            }
+            if !entry.brief.isEmpty && entry.brief != entry.subtitle {
+                Text(entry.brief)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(LivePalette.muted)
+                    .lineLimit(2)
+            }
+            if let caution = entry.cautionText {
+                Label(caution, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(LivePalette.caution)
+            }
+            ForEach(entry.cues) { cue in
+                cueRow(cue, isCurrentEntry: false)
+            }
+        }
+        .padding(.vertical, 14)
+        .opacity(entry.isUnavailable ? 0.74 : 0.55)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(
+            entry.isUnavailable
+                ? "\(entry.title), Unavailable"
+                : entry.title
+        )
+    }
+
+    private func cueRow(_ cue: LiveCueRow, isCurrentEntry: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(cue.timeText)
+                .font(.system(size: isCurrentEntry ? 17 : 15, weight: .medium).monospacedDigit())
+                .foregroundStyle(LivePalette.muted)
+                .frame(width: 58, alignment: .leading)
+            if cue.isActive {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .accessibilityLabel("Active cue")
+            }
+            Text(cue.displayText)
+                .font(.system(
+                    size: isCurrentEntry ? (cue.isActive ? 25 : 22) : 18,
+                    weight: cue.isActive ? .bold : .medium
+                ))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            if let tag = cue.tag {
+                TagChip(tag: tag)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44, alignment: .leading)
+        .background(
+            cue.isActive ? Color.white.opacity(0.12) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay {
+            if cue.isActive {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(LivePalette.accent.opacity(0.75), lineWidth: 1.5)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            "\(cue.isActive ? "Active cue" : "Cue") at \(cue.timeText), \(cue.displayText)\(cue.tag.map { ", \($0.label)" } ?? "")"
+        )
+    }
+
+    private func nextLineText(for entry: LiveCueSheetEntry) -> String? {
+        if let nextCueText = entry.nextCueText {
+            return "Next: \(nextCueText) in \(timeText(entry.nextCueInSeconds ?? 0))"
+        }
+        if let nextSong = entry.nextSongTitle {
+            return "Next song in \(timeText(entry.nextSongInSeconds ?? 0)): \(nextSong)"
+        }
+        if entry.isCurrent {
+            return "Class ends in \(timeText(entry.remainingSeconds))"
+        }
+        return nil
+    }
+
+    private func timeText(_ seconds: Double) -> String {
+        let value = seconds.isFinite ? max(seconds, 0) : 0
+        let total = Int(value.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+// MARK: - Palette
+
+private enum LivePalette {
+    static let background = Color(red: 0.04, green: 0.04, blue: 0.055)
+    static let chrome = Color(red: 0.075, green: 0.075, blue: 0.095)
+    static let sidebar = Color(red: 0.085, green: 0.085, blue: 0.108)
+    static let panel = Color(red: 0.09, green: 0.09, blue: 0.115)
+    static let text = Color.white
+    static let muted = Color.white.opacity(0.62)
+    static let accent = Color(red: 0.04, green: 0.48, blue: 1.0)
+    static let caution = Color(red: 1.0, green: 0.62, blue: 0.04)
+    static let alarm = Color(red: 1.0, green: 0.3, blue: 0.24)
+    static let divider = Color.white.opacity(0.12)
+}
+
+// MARK: - Glyph controls
+
+struct LiveGlyphButton: View {
+    let systemName: String
+    let label: String
+    let helpText: String
+    var isDisabled: Bool = false
+    var isActive: Bool = false
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                .background(
+                    (isHovered || isActive) && !isDisabled
+                        ? Color.white.opacity(0.16)
+                        : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.35 : 1)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct LiveDuckButton: View {
+    @ObservedObject var viewModel: LiveViewModel
+    let isEnabled: Bool
+
+    @State private var isHeld = false
+
+    var body: some View {
+        Image(systemName: isHeld ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            .font(.system(size: 18, weight: .semibold))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .background(
+                isHeld ? Color.white.opacity(0.24) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .opacity(isEnabled ? 1 : 0.35)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard isEnabled, !isHeld else { return }
+                        isHeld = true
+                        viewModel.duckHeld(true)
+                    }
+                    .onEnded { _ in
+                        guard isHeld else { return }
+                        isHeld = false
+                        viewModel.duckHeld(false)
+                    }
+            )
+            .onDisappear {
+                if isHeld {
+                    isHeld = false
+                    viewModel.duckHeld(false)
+                }
+            }
+            .help("Hold to duck — release to restore volume")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(isHeld ? "Ducking" : "Hold to Duck")
+            .accessibilityHint("Press and hold to lower the volume; release to restore")
+            .accessibilityAddTraits(.isButton)
+    }
+}
+
+private struct LiveHoldGlyphButton: View {
+    let systemName: String
+    let label: String
+    let helpText: String
+    let isDisabled: Bool
+    let holdSeconds: Double
+    let action: () -> Void
+
+    @State private var progress: Double = 0
+    @State private var startedAt: Date?
+    @State private var timer: Timer?
+    @State private var fired = false
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.white.opacity(isDisabled ? 0.03 : 0.06))
+            GeometryReader { proxy in
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.white.opacity(0.24))
+                    .frame(width: proxy.size.width * CGFloat(min(max(progress, 0), 1)))
+            }
+            Image(systemName: systemName)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .frame(width: 44, height: 44)
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .opacity(isDisabled ? 0.35 : 1)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in beginHold() }
+                .onEnded { _ in endHold() }
+        )
+        .onDisappear { stopTimer() }
+        .help(helpText)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityHint(helpText)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func beginHold() {
+        guard !isDisabled, startedAt == nil else { return }
+        fired = false
+        progress = 0
+        startedAt = Date()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
+            Task { @MainActor in tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func tick() {
+        guard let start = startedAt, !fired else { return }
+        let elapsed = Date().timeIntervalSince(start)
+        progress = min(max(elapsed / max(holdSeconds, 0.05), 0), 1)
+        if elapsed >= holdSeconds {
+            fired = true
+            stopTimer()
+            self.startedAt = nil
+            action()
+            progress = 0
+            fired = false
+        }
+    }
+
+    private func endHold() {
+        stopTimer()
+        startedAt = nil
+        progress = 0
+        fired = false
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+private struct LiveUnlockButton: View {
+    @ObservedObject var viewModel: LiveViewModel
+
+    @State private var timer: Timer?
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.white.opacity(0.08))
+            GeometryReader { proxy in
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(LivePalette.accent.opacity(0.6))
+                    .frame(
+                        width: proxy.size.width * CGFloat(min(max(viewModel.unlockProgress, 0), 1))
+                    )
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                Text("Hold to edit")
+                    .font(.system(size: 13, weight: .bold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+        }
+        .frame(minWidth: 136, minHeight: 44)
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(LivePalette.accent.opacity(0.6))
+        )
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in beginHold() }
+                .onEnded { _ in endHold() }
+        )
+        .onDisappear { stopTimer() }
+        .help("Hold to edit — press and hold for 1.2 seconds to return to Edit")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Hold to edit")
+        .accessibilityValue("\(Int((viewModel.unlockProgress * 100).rounded()))% held")
+        .accessibilityHint("Press and hold for 1.2 seconds to return to Edit")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func beginHold() {
+        guard !viewModel.isUnlocking else { return }
+        viewModel.beginUnlockHold()
+        stopTimer()
+        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            Task { @MainActor in
+                if viewModel.continueUnlockHold() {
+                    stopTimer()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func endHold() {
+        stopTimer()
+        if viewModel.isUnlocking {
+            viewModel.cancelUnlockHold()
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+}

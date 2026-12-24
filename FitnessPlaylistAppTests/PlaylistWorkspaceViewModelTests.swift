@@ -3,6 +3,37 @@ import XCTest
 
 @MainActor
 final class PlaylistWorkspaceViewModelTests: XCTestCase {
+    private final class WorkspaceFakeEngine: PlaybackControlling {
+        var onInterruption: ((Interruption) -> Void)?
+        var currentPositionSeconds: Double = 0
+        var currentItemIndex: Int = 0
+        var programDurationSeconds: Double = 0
+        var playCount = 0
+        var pauseCount = 0
+        var loadCalls: [(program: [ResolvedItem], startAt: Int)] = []
+        var startAtCalls: [(itemIndex: Int, positionSeconds: Double)] = []
+
+        func load(program: [ResolvedItem], startAt index: Int) {
+            loadCalls.append((program, index))
+            currentItemIndex = index
+            currentPositionSeconds = 0
+        }
+
+        func play() { playCount += 1 }
+        func pause() { pauseCount += 1 }
+        func duck(_ on: Bool) {}
+        func jumpToItem(_ index: Int) {
+            currentItemIndex = index
+            currentPositionSeconds = 0
+        }
+        func restartCurrentItem() { currentPositionSeconds = 0 }
+        func startAt(itemIndex: Int, positionSeconds: Double) {
+            startAtCalls.append((itemIndex, positionSeconds))
+            currentItemIndex = itemIndex
+            currentPositionSeconds = positionSeconds
+        }
+    }
+
     private struct Environment {
         let store: LibraryStore
         let importer: Importer
@@ -116,13 +147,15 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
 
     private func makeViewModel(
         playlistID: UUID,
-        environment: Environment
+        environment: Environment,
+        engine: PlaybackControlling? = nil
     ) -> PlaylistWorkspaceViewModel {
         PlaylistWorkspaceViewModel(
             playlistID: playlistID,
             store: environment.store,
             repository: environment.libraryRepository,
-            playlistRepository: environment.playlistRepository
+            playlistRepository: environment.playlistRepository,
+            playbackEngine: engine ?? PlaybackEngine()
         )
     }
 
@@ -792,6 +825,211 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(preflight.playableEntryCount, 0)
         XCTAssertFalse(preflight.canContinueSkippingUnavailable)
         XCTAssertTrue(preflight.blocksLive)
+    }
+
+    func testWorkspacePreflightDialogAllUnavailableBlocks() throws {
+        let env = try makeEnvironment()
+        let trackA = try importTrack(seconds: 4, frequency: 220, into: env)
+        let trackB = try importTrack(seconds: 4, frequency: 330, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let walkIn = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackA.id,
+            role: .walkIn,
+            position: 0
+        )
+        let main = makeEntry(
+            playlistID: playlist.id,
+            trackID: trackB.id,
+            role: .main,
+            position: 1
+        )
+        try save(playlist: playlist, entries: [walkIn, main], into: env)
+        try env.libraryRepository.markTrackDeleted(id: trackA.id)
+        try env.libraryRepository.markTrackDeleted(id: trackB.id)
+
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        vm.requestLiveMode()
+
+        XCTAssertEqual(vm.mode, .edit, "all-unavailable preflight must block Live")
+        XCTAssertNil(vm.liveViewModel, "blocked preflight must never build a Live session")
+        let dialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertTrue(dialog.blocksLive)
+        XCTAssertFalse(dialog.canContinueWithoutUnavailable)
+        XCTAssertEqual(dialog.unavailableEntries.map(\.entryID), [walkIn.id, main.id])
+        XCTAssertEqual(
+            dialog.unavailableEntries.map(\.title),
+            [trackA.title, trackB.title]
+        )
+        XCTAssertTrue(
+            dialog.unavailableEntries.allSatisfy { $0.cautionText == "Unavailable" }
+        )
+        XCTAssertEqual(dialog.backButtonTitle, "Back to Edit")
+        XCTAssertNil(dialog.continueButtonTitle)
+        XCTAssertEqual(engine.playCount, 0)
+
+        vm.continueWithoutUnavailable()
+        XCTAssertEqual(vm.mode, .edit, "continue is unavailable when nothing is playable")
+        XCTAssertNil(vm.liveViewModel)
+        XCTAssertNotNil(vm.preflightDialog)
+
+        vm.dismissPreflightDialog()
+        XCTAssertNil(vm.preflightDialog)
+        XCTAssertEqual(vm.mode, .edit)
+        XCTAssertNil(vm.liveViewModel)
+    }
+
+    func testContinueWithoutUnavailableBuildsProgramSkippingTombstones() throws {
+        let env = try makeEnvironment()
+        let walkTrack = try importTrack(seconds: 4, frequency: 220, into: env)
+        let missingTrack = try importTrack(seconds: 4, frequency: 330, into: env)
+        let mainTrack = try importTrack(seconds: 4, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let walkIn = makeEntry(
+            playlistID: playlist.id,
+            trackID: walkTrack.id,
+            role: .walkIn,
+            position: 0
+        )
+        let missingMain = makeEntry(
+            playlistID: playlist.id,
+            trackID: missingTrack.id,
+            role: .main,
+            position: 1
+        )
+        let playableMain = makeEntry(
+            playlistID: playlist.id,
+            trackID: mainTrack.id,
+            role: .main,
+            position: 2
+        )
+        try save(playlist: playlist, entries: [walkIn, missingMain, playableMain], into: env)
+        try env.libraryRepository.markTrackDeleted(id: missingTrack.id)
+
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        vm.requestLiveMode()
+
+        XCTAssertEqual(vm.mode, .edit, "partial preflight waits for explicit continue")
+        XCTAssertNil(vm.liveViewModel)
+        let dialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertFalse(dialog.blocksLive)
+        XCTAssertTrue(dialog.canContinueWithoutUnavailable)
+        XCTAssertEqual(dialog.unavailableEntries.map(\.entryID), [missingMain.id])
+        XCTAssertEqual(
+            dialog.continueButtonTitle,
+            "Continue Without Unavailable Tracks"
+        )
+        XCTAssertEqual(dialog.backButtonTitle, "Back to Edit")
+
+        let plan = vm.liveLaunchPlan(skipUnavailable: true)
+        XCTAssertEqual(plan.program.entries.map(\.id), [walkIn.id, playableMain.id])
+        XCTAssertEqual(
+            plan.traversal.entries.map(\.id),
+            [walkIn.id, missingMain.id, playableMain.id]
+        )
+        let skipped = try XCTUnwrap(plan.traversal.entry(forEntryID: missingMain.id))
+        XCTAssertTrue(skipped.isTombstone)
+        XCTAssertTrue(skipped.isSkipped)
+        XCTAssertEqual(plan.skippedUnavailableCount, 1)
+        XCTAssertEqual(plan.info.traversal, plan.traversal)
+
+        vm.continueWithoutUnavailable()
+
+        XCTAssertNil(vm.preflightDialog)
+        XCTAssertEqual(vm.mode, .live)
+        let live = try XCTUnwrap(vm.liveViewModel)
+        XCTAssertEqual(engine.playCount, 0, "Continue never autoplays")
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertEqual(live.currentProgramEntryID, walkIn.id)
+        XCTAssertEqual(
+            live.entries.map(\.id),
+            [walkIn.id, missingMain.id, playableMain.id]
+        )
+        let skippedLive = try XCTUnwrap(live.entries.first { $0.id == missingMain.id })
+        XCTAssertTrue(skippedLive.isTombstone)
+        XCTAssertTrue(skippedLive.isSkipped)
+        XCTAssertEqual(live.cautionUnavailableCount, 1)
+    }
+
+    func testEditLiveRoundTripPreservesPosition() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 20, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(
+            playlistID: playlist.id,
+            trackID: track.id,
+            position: 0,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        try save(playlist: playlist, entries: [entry], into: env)
+
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        vm.selectEntry(id: entry.id)
+        vm.editPreview.seek(effectiveTime: 5)
+        XCTAssertEqual(vm.editPreview.effectivePosition, 5, accuracy: 0.01)
+        XCTAssertEqual(vm.editPreview.sourcePosition, 5, accuracy: 0.01)
+
+        vm.requestLiveMode()
+
+        XCTAssertEqual(vm.mode, .live)
+        let live = try XCTUnwrap(vm.liveViewModel)
+        XCTAssertEqual(engine.playCount, 0, "entering Live never autoplays")
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertEqual(live.currentProgramEntryID, entry.id)
+        XCTAssertEqual(live.currentEffectivePosition, 5, accuracy: 0.01)
+        XCTAssertEqual(live.currentSourceSeconds, 5, accuracy: 0.01)
+
+        live.resume()
+        XCTAssertEqual(engine.playCount, 1)
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 12
+        live.tick()
+        XCTAssertEqual(live.currentEffectivePosition, 12, accuracy: 0.01)
+        XCTAssertEqual(live.currentSourceSeconds, 12, accuracy: 0.01)
+        XCTAssertEqual(
+            live.currentLogicalPosition,
+            LivePosition(entryID: entry.id, effectivePosition: 12)
+        )
+
+        // Hold-to-edit unlock returns to Edit at the preserved live position.
+        live.onUnlock?()
+
+        XCTAssertEqual(vm.mode, .edit)
+        XCTAssertEqual(vm.selectedEntryID, entry.id)
+        XCTAssertFalse(vm.editPreview.isPlaying)
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertGreaterThanOrEqual(engine.pauseCount, 1)
+        XCTAssertEqual(vm.editPreview.effectivePosition, 12, accuracy: 0.01)
+        XCTAssertEqual(vm.editPreview.sourcePosition, 12, accuracy: 0.01)
+        XCTAssertEqual(vm.waveformEditor.playheadSourceSeconds, 12, accuracy: 0.01)
+
+        // Re-entering Live resumes the preserved logical/effective position paused.
+        vm.requestLiveMode()
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertTrue(vm.liveViewModel === live)
+        XCTAssertEqual(engine.playCount, 1, "re-entry never autoplays")
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertEqual(live.currentProgramEntryID, entry.id)
+        XCTAssertEqual(live.currentEffectivePosition, 12, accuracy: 0.01)
+        XCTAssertEqual(live.currentSourceSeconds, 12, accuracy: 0.01)
+
+        // Leave, edit a Hard Cut in Edit, and re-enter: replaceProgram keeps
+        // logical Effective 12 paused and shifts Source to 20 (cut 2–10).
+        live.onUnlock?()
+        XCTAssertEqual(vm.mode, .edit)
+        XCTAssertTrue(vm.insertHardCut(entryID: entry.id, startSeconds: 2, endSeconds: 10))
+        XCTAssertEqual(vm.editPreview.sourcePosition, 12, accuracy: 0.1)
+
+        vm.requestLiveMode()
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(engine.playCount, 1, "rebuild after edits never autoplays")
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertEqual(live.currentProgramEntryID, entry.id)
+        XCTAssertEqual(live.currentEffectivePosition, 12, accuracy: 0.01)
+        XCTAssertEqual(live.currentSourceSeconds, 20, accuracy: 0.01)
     }
 
     func testCueTimestampLabelsShowInCutAndEffectiveShift() throws {

@@ -22,7 +22,9 @@ struct LiveEntry: Identifiable, Equatable {
     let role: PlaylistEntryRole
     let effectiveDuration: Double
     let cues: [LiveCue]
+    let sourceCues: [PlaylistCue]
     let segments: [TrackSegment]
+    let edits: [PlaylistEdit]
     let sourceMapping: TimeMapping
     let programItemIndices: [Int]
     let isTombstone: Bool
@@ -104,6 +106,25 @@ struct LiveTraversal: Equatable {
             let entrySegments = programEntry?.segments
                 ?? segmentsByTrack[entry.trackID]
                 ?? []
+            let providedCues = cues.filter { $0.entryID == entry.id }
+            let entrySourceCues: [PlaylistCue]
+            if !providedCues.isEmpty {
+                entrySourceCues = providedCues
+            } else if let programEntry {
+                entrySourceCues = programEntry.cues.map { cue in
+                    PlaylistCue(
+                        id: cue.id,
+                        playlistID: entry.playlistID,
+                        entryID: entry.id,
+                        startSeconds: cue.sourceStart,
+                        endSeconds: cue.sourceEnd,
+                        text: cue.text,
+                        tag: cue.tag
+                    )
+                }
+            } else {
+                entrySourceCues = []
+            }
             return LiveEntry(
                 id: entry.id,
                 entry: entry,
@@ -114,7 +135,9 @@ struct LiveTraversal: Equatable {
                 role: entry.role,
                 effectiveDuration: max(effectiveDuration, 0),
                 cues: entryCues,
+                sourceCues: entrySourceCues,
                 segments: entrySegments,
+                edits: entryEdits,
                 sourceMapping: mapping,
                 programItemIndices: programEntry?.programItemIndices ?? [],
                 isTombstone: isTombstone,

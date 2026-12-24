@@ -14,6 +14,57 @@ struct PlaylistPreflight: Equatable {
     }
 }
 
+struct PlaylistPreflightUnavailableEntry: Identifiable, Equatable {
+    let entryID: UUID
+    let title: String
+    let role: PlaylistEntryRole
+    let roleLabel: String
+
+    var id: UUID { entryID }
+    var cautionText: String { "Unavailable" }
+}
+
+struct PlaylistPreflightDialog: Identifiable, Equatable {
+    let playlistID: UUID
+    let preflight: PlaylistPreflight
+    let unavailableEntries: [PlaylistPreflightUnavailableEntry]
+    let playableEntryCount: Int
+
+    var id: UUID { playlistID }
+    var title: String { "Unavailable Tracks" }
+    var blocksLive: Bool { preflight.blocksLive }
+    var canContinueWithoutUnavailable: Bool { preflight.canContinueSkippingUnavailable }
+    var backButtonTitle: String { "Back to Edit" }
+    var continueButtonTitle: String? {
+        canContinueWithoutUnavailable ? "Continue Without Unavailable Tracks" : nil
+    }
+
+    var message: String {
+        if blocksLive {
+            return unavailableEntries.isEmpty
+                ? "This Playlist has no playable Tracks. Add or relink Tracks before going Live."
+                : "No playable Tracks remain. Go Back to Edit to relink or remove the unavailable entries."
+        }
+        let count = unavailableEntries.count
+        let noun = count == 1 ? "entry is" : "entries are"
+        return "\(count) unavailable \(noun) skipped if you continue. They stay in the Live tracklist marked Unavailable."
+    }
+}
+
+struct LiveLaunchPlan: Equatable {
+    let playlistID: UUID
+    let playlistName: String
+    let notes: String
+    let program: PlaybackProgram
+    let traversal: LiveTraversal
+    let seed: LivePosition?
+    let skippedUnavailableCount: Int
+
+    var info: LiveProgramInfo {
+        LiveProgramInfo(playlistName: playlistName, notes: notes, traversal: traversal)
+    }
+}
+
 enum WorkspaceMode: Equatable {
     case edit
     case live
@@ -180,6 +231,8 @@ extension PlaylistEntryRole {
     }
 }
 
+typealias LiveSessionFactory = @MainActor (LiveLaunchPlan) -> LiveViewModel
+
 /// Live workspace state for one Playlist: auto-saving mutations through
 /// `AnnotationRules`/`PlaylistTiming`, shared track Segments, preflight, and
 /// session-only undo/redo. No explicit Save step and no draft coordinator.
@@ -203,6 +256,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published var waveformPopover: WorkspaceWaveformPopover?
     @Published private(set) var selectedAnnotation: WorkspaceAnnotationSelection?
+    @Published private(set) var preflightDialog: PlaylistPreflightDialog?
+    @Published private(set) var liveViewModel: LiveViewModel?
 
     let waveformEditor: WaveformEditorViewModel
     let editPreview: EditPreviewController
@@ -220,6 +275,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private let repository: LibraryRepository
     private let playlistRepository: PlaylistRepository
     private let analysisStore: LibraryAnalysisStore
+    private let playbackEngine: PlaybackControlling
+    private let liveSessionFactory: LiveSessionFactory?
     private var analysesByTrack: [UUID: AudioAnalysis] = [:]
     private var peaksByContentSHA: [String: WaveformPeaks] = [:]
     private var history = PlaylistHistory<PlaylistSnapshot>()
@@ -229,6 +286,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private var waveformPlayheadCancellable: AnyCancellable?
     private var previewSourceCancellable: AnyCancellable?
     private var isSyncingPlayhead = false
+    private var livePlanSnapshot: PlaylistSnapshot?
+    private var livePlanSkipUnavailable: Bool?
+    private var editReturnBaseline: (entryID: UUID, sourceSeconds: Double)?
 
     init(
         playlistID: UUID,
@@ -237,13 +297,16 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         playlistRepository: PlaylistRepository,
         analysisMonitor: AnalysisMonitor? = nil,
         waveformAvailabilityPublisher: AnyPublisher<Void, Never>? = nil,
-        playbackEngine: PlaybackControlling = PlaybackEngine()
+        playbackEngine: PlaybackControlling = PlaybackEngine(),
+        liveSessionFactory: LiveSessionFactory? = nil
     ) {
         self.playlistID = playlistID
         self.store = store
         self.repository = repository
         self.playlistRepository = playlistRepository
         self.analysisStore = LibraryAnalysisStore(store: store)
+        self.playbackEngine = playbackEngine
+        self.liveSessionFactory = liveSessionFactory
         self.waveformEditor = WaveformEditorViewModel(interactionMode: .playlist)
         self.editPreview = EditPreviewController(engine: playbackEngine)
 
@@ -1865,6 +1928,224 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             analyses: analysesByTrack,
             skipUnavailable: skipUnavailable
         )
+    }
+
+    // MARK: - Edit / Live mode switch
+
+    /// Single UI entry point for switching modes. Entering Live always runs
+    /// preflight; partial unavailable lists wait for explicit continue, and
+    /// all-unavailable blocks Live without silently skipping tombstones.
+    func requestMode(_ newMode: WorkspaceMode) {
+        switch newMode {
+        case .edit:
+            requestEditMode()
+        case .live:
+            requestLiveMode()
+        }
+    }
+
+    func requestLiveMode() {
+        guard mode == .edit else { return }
+        editPreview.pause()
+        let result = preflight()
+        if result.unavailableEntryIDs.isEmpty && !result.blocksLive {
+            preflightDialog = nil
+            enterLive(skipUnavailable: false)
+            return
+        }
+        preflightDialog = makePreflightDialog(from: result)
+    }
+
+    func continueWithoutUnavailable() {
+        guard let dialog = preflightDialog, dialog.canContinueWithoutUnavailable else { return }
+        preflightDialog = nil
+        enterLive(skipUnavailable: true)
+    }
+
+    func dismissPreflightDialog() {
+        preflightDialog = nil
+    }
+
+    func requestEditMode() {
+        preflightDialog = nil
+        guard mode == .live else { return }
+        returnToEditFromLive()
+    }
+
+    /// Hold-to-edit completion path. Pauses/deactivates Live, then returns to
+    /// Edit with the current logical entry selected and the Edit preview and
+    /// waveform playhead at the current Source Time, paused.
+    func returnToEditFromLive() {
+        preflightDialog = nil
+        guard let live = liveViewModel else {
+            mode = .edit
+            return
+        }
+        if case .playing = live.state {
+            live.togglePlayPause()
+        }
+        let logical = live.currentLogicalPosition
+        let source = live.currentSourceSeconds
+        live.deactivate()
+        mode = .edit
+
+        guard let entryID = logical?.entryID ?? live.currentProgramEntryID else {
+            editReturnBaseline = nil
+            return
+        }
+        if selectedEntryID != entryID {
+            resetWaveformInteraction()
+            selectedEntryID = entryID
+            syncWaveformEditor()
+        } else {
+            resetWaveformInteraction()
+            syncWaveformEditor()
+        }
+        loadPreviewForSelection(preservingSourcePosition: false)
+        placeEditPlayhead(sourceSeconds: source)
+        editReturnBaseline = (entryID, editPreview.sourcePosition)
+    }
+
+    private func makePreflightDialog(
+        from result: PlaylistPreflight
+    ) -> PlaylistPreflightDialog {
+        let ordered = normalizeEntries(snapshot.entries)
+        let unavailableSet = Set(result.unavailableEntryIDs)
+        let rows = ordered.compactMap { entry -> PlaylistPreflightUnavailableEntry? in
+            guard unavailableSet.contains(entry.id) else { return nil }
+            let title = presentation(for: entry.id)?.title ?? "Unavailable Track"
+            return PlaylistPreflightUnavailableEntry(
+                entryID: entry.id,
+                title: title,
+                role: entry.role,
+                roleLabel: entry.role.displayName
+            )
+        }
+        return PlaylistPreflightDialog(
+            playlistID: playlistID,
+            preflight: result,
+            unavailableEntries: rows,
+            playableEntryCount: result.playableEntryCount
+        )
+    }
+
+    private func enterLive(skipUnavailable: Bool) {
+        editPreview.pause()
+        let plan = liveLaunchPlan(skipUnavailable: skipUnavailable)
+        guard !plan.program.items.isEmpty,
+              !plan.traversal.playableEntries.isEmpty else {
+            preflightDialog = makePreflightDialog(from: preflight())
+            return
+        }
+        let hadLiveSession = liveViewModel != nil
+        let planChanged = livePlanSnapshot != snapshot
+            || livePlanSkipUnavailable != skipUnavailable
+        let live: LiveViewModel
+        if let existing = liveViewModel {
+            live = existing
+            if planChanged {
+                live.replaceProgram(plan.program, info: plan.info)
+            }
+        } else {
+            live = makeLiveSession(for: plan)
+            live.onUnlock = { [weak self] in
+                self?.returnToEditFromLive()
+            }
+            liveViewModel = live
+        }
+        livePlanSnapshot = snapshot
+        livePlanSkipUnavailable = skipUnavailable
+
+        let baselineUnchanged: Bool = {
+            guard let baseline = editReturnBaseline,
+                  let selected = selectedEntryID else { return false }
+            return baseline.entryID == selected
+                && abs(baseline.sourceSeconds - editPreview.sourcePosition) < 0.01
+        }()
+        let seed: LivePosition?
+        if hadLiveSession && baselineUnchanged {
+            seed = nil
+        } else {
+            seed = editSeed(for: plan)
+        }
+        live.beginLive(seed: seed)
+        mode = .live
+    }
+
+    private func editSeed(for plan: LiveLaunchPlan) -> LivePosition? {
+        guard let selectedEntryID,
+              let entry = plan.traversal.entry(forEntryID: selectedEntryID),
+              !entry.isTombstone,
+              !entry.programItemIndices.isEmpty else { return nil }
+        let raw = editPreview.effectivePosition
+        guard raw.isFinite else { return nil }
+        return LivePosition(
+            entryID: selectedEntryID,
+            effectivePosition: max(raw, 0)
+        )
+    }
+
+    private func makeLiveSession(for plan: LiveLaunchPlan) -> LiveViewModel {
+        if let liveSessionFactory {
+            return liveSessionFactory(plan)
+        }
+        let journal = PlaybackJournal(store: store)
+        let controller = RecoveryController(
+            engine: playbackEngine,
+            journal: journal,
+            clock: DispatchRecoveryClock()
+        )
+        return LiveViewModel(
+            controller: controller,
+            engine: playbackEngine,
+            playlistID: playlistID,
+            program: plan.program,
+            info: plan.info
+        )
+    }
+
+    private func placeEditPlayhead(sourceSeconds: Double) {
+        let wasSyncing = isSyncingPlayhead
+        isSyncingPlayhead = true
+        defer { isSyncingPlayhead = wasSyncing }
+        _ = editPreview.seek(toSourceTime: sourceSeconds)
+        waveformEditor.seek(toSourceTime: editPreview.sourcePosition)
+    }
+
+    /// Builds the Live launch plan from the current Playlist snapshot. The
+    /// traversal always carries the full ordered entry list (tombstones
+    /// included) even when the playback program skips unavailable entries.
+    func liveLaunchPlan(
+        skipUnavailable: Bool,
+        seed: LivePosition? = nil
+    ) -> LiveLaunchPlan {
+        let program = playbackProgram(skipUnavailable: skipUnavailable)
+        let ordered = normalizeEntries(snapshot.entries)
+        let traversal = LiveTraversal.make(
+            program: program,
+            playlistEntries: ordered,
+            tracks: tracksByID,
+            cues: snapshot.cues,
+            segmentsByTrack: snapshot.segmentsByTrack,
+            edits: snapshot.edits,
+            skipUnavailable: skipUnavailable
+        )
+        return LiveLaunchPlan(
+            playlistID: playlistID,
+            playlistName: snapshot.playlist.name,
+            notes: "",
+            program: program,
+            traversal: traversal,
+            seed: seed,
+            skippedUnavailableCount: traversal.unavailableCount
+        )
+    }
+
+    /// Peak provider seam for Live's read-only waveform. Never serves deleted
+    /// or missing Tracks; pending peaks return nil so the waveform waits.
+    func liveWaveformPeaks(for track: Track) -> WaveformPeaks? {
+        guard track.status == .present else { return nil }
+        return loadPeaks(for: track)
     }
 
     func track(for entryID: UUID) -> Track? {

@@ -161,6 +161,114 @@ struct LiveProgramInfo: Equatable {
     var traversal: LiveTraversal = .empty
 }
 
+// MARK: - View-state presentation
+
+enum LiveHoldKind: Equatable {
+    case ready
+    case userPaused
+    case interruption
+    case relaunchRestored
+}
+
+enum LiveBannerKind: Equatable {
+    case none
+    case readyPaused
+    case paused
+    case interruption
+    case restoredHold
+    case complete
+}
+
+struct LiveBannerState: Equatable {
+    let kind: LiveBannerKind
+    let message: String?
+    let isAlarm: Bool
+    let canResume: Bool
+}
+
+struct LiveCueRow: Identifiable, Equatable {
+    let id: UUID
+    let timeText: String
+    let text: String
+    let tag: AnnotationTag?
+    let isActive: Bool
+    let isPoint: Bool
+
+    var displayText: String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return tag?.label ?? "Cue"
+    }
+}
+
+struct LiveTracklistRow: Identifiable, Equatable {
+    let id: UUID
+    let title: String
+    let subtitle: String
+    let role: PlaylistEntryRole
+    let roleLabel: String
+    let effectiveDuration: Double
+    let effectiveDurationText: String
+    let isCurrent: Bool
+    let isUnavailable: Bool
+    let isSkipped: Bool
+    let cautionText: String?
+}
+
+struct LiveCueSheetEntry: Identifiable, Equatable {
+    let id: UUID
+    let title: String
+    let subtitle: String
+    let brief: String
+    let roleLabel: String
+    let isCurrent: Bool
+    let isUnavailable: Bool
+    let isSkipped: Bool
+    let cautionText: String?
+    let cues: [LiveCueRow]
+    let heroText: String
+    let activeCueText: String?
+    let activeCueRemainingSeconds: Double?
+    let activeCueTag: AnnotationTag?
+    let nextCueText: String?
+    let nextCueInSeconds: Double?
+    let nextSongTitle: String?
+    let nextSongInSeconds: Double?
+    let remainingSeconds: Double
+}
+
+struct LiveViewState: Equatable {
+    let playlistName: String
+    let entries: [LiveTracklistRow]
+    let cueSheet: [LiveCueSheetEntry]
+    let currentEntryID: UUID?
+    let currentTitle: String
+    let activeCueText: String?
+    let activeCueRemainingSeconds: Double?
+    let activeCueTag: AnnotationTag?
+    let heroText: String
+    let nextLineText: String?
+    let cautionText: String?
+    let skippedUnavailableCount: Int
+    let classRemaining: Double
+    let classRemainingText: String
+    let currentSourceSeconds: Double
+    let currentEffectivePosition: Double
+    let currentSourceText: String
+    let autoFollowActive: Bool
+    let banner: LiveBannerState
+    let isWireless: Bool
+    let outputName: String
+    let outputLatencyClass: String
+    let isPlaying: Bool
+    let canToggleTransport: Bool
+    let canNext: Bool
+    let canRestart: Bool
+    let canDuck: Bool
+    let canChangeVolume: Bool
+    let heldReason: String?
+}
+
 // MARK: - View model
 
 /// Live kiosk state machine over the logical-entry program model. Audio never
@@ -203,8 +311,10 @@ final class LiveViewModel: ObservableObject {
     @Published private(set) var nextSongTitle: String?
     @Published private(set) var autoFollowActive: Bool = true
     @Published private(set) var cautionUnavailableCount: Int = 0
+    @Published private(set) var holdKind: LiveHoldKind = .ready
 
     var entries: [LiveEntry] { info.traversal.entries }
+    var viewState: LiveViewState { LiveViewState.make(from: self) }
     var isWireless: Bool { output.isWireless }
 
     /// Current logical entry + Effective Time, suitable as the seed for a
@@ -265,6 +375,7 @@ final class LiveViewModel: ObservableObject {
         self.sleep = sleep
         self.now = now
         self.state = Self.map(controller.state)
+        self.holdKind = .ready
         self.cautionUnavailableCount = resolvedInfo.traversal.unavailableCount
         refreshOutput()
         refresh()
@@ -357,6 +468,7 @@ final class LiveViewModel: ObservableObject {
         )
         lastPosition = (target.entryID, target.effectivePosition)
         state = Self.map(controller.state)
+        holdKind = .ready
         refresh()
         return true
     }
@@ -414,6 +526,7 @@ final class LiveViewModel: ObservableObject {
         sessionStarted = true
         activate()
         syncFromController()
+        holdKind = .relaunchRestored
         refresh()
         capturePositionFromHeldSnapshot()
     }
@@ -449,6 +562,7 @@ final class LiveViewModel: ObservableObject {
         case .playing:
             controller.pause()
             syncFromController()
+            holdKind = .userPaused
             refresh()
         case .heldPaused:
             resume()
@@ -469,6 +583,7 @@ final class LiveViewModel: ObservableObject {
             let restored = controller.restore(snapshot: snapshot, program: program.items)
             syncFromController()
             guard restored, case .heldPaused = state else {
+                if !restored { holdKind = .interruption }
                 refresh()
                 return
             }
@@ -476,6 +591,9 @@ final class LiveViewModel: ObservableObject {
         }
         controller.resumeFromHold()
         syncFromController()
+        if case .heldPaused = state {
+            holdKind = .interruption
+        }
         refresh()
         refreshOutput()
     }
@@ -670,7 +788,12 @@ final class LiveViewModel: ObservableObject {
 
     private func syncFromController() {
         if state == .complete { return }
-        state = Self.map(controller.state)
+        let previous = state
+        let mapped = Self.map(controller.state)
+        state = mapped
+        if case .heldPaused = mapped, case .playing = previous {
+            holdKind = .interruption
+        }
     }
 
     private static func map(_ state: RecoveryState) -> State {
@@ -827,5 +950,216 @@ final class LiveViewModel: ObservableObject {
 
     private func refreshOutput() {
         output = outputProvider.currentOutput()
+    }
+}
+
+
+extension LiveViewState {
+    @MainActor
+    static func make(from viewModel: LiveViewModel) -> LiveViewState {
+        let entries = viewModel.entries
+        let traversal = viewModel.info.traversal
+        let currentID = viewModel.currentProgramEntryID
+        let effective = viewModel.currentEffectivePosition
+        let activeCueID = viewModel.activeCueID
+        let currentEntry = currentID.flatMap { traversal.entry(forEntryID: $0) }
+        let activeCue = activeCueID.flatMap { id in
+            currentEntry?.cues.first { $0.id == id }
+        }
+        let activeCueRemaining = activeCue.flatMap { cue -> Double? in
+            guard !cue.isPoint else { return nil }
+            return cue.effectiveRanges
+                .filter { $0.contains(effective) }
+                .map { max($0.upperBound - effective, 0) }
+                .max()
+        }
+        let nextCue = viewModel.nextCue
+        let nextCueText = nextCue.map { cueText($0) }
+        let nextCueInSeconds = nextCue.map {
+            max($0.startEffectiveSeconds - effective, 0)
+        }
+        let remaining = max(viewModel.currentRemaining, 0)
+        let nextLineText: String?
+        if let nextCue, let nextCueText {
+            nextLineText = "Next: \(nextCueText) in \(timeText(nextCueInSeconds ?? 0))"
+        } else if let nextSong = viewModel.nextSongTitle {
+            nextLineText = "Next song in \(timeText(remaining)): \(nextSong)"
+        } else if currentID != nil {
+            nextLineText = "Class ends in \(timeText(remaining))"
+        } else {
+            nextLineText = nil
+        }
+        let heroText: String
+        if let activeCue {
+            heroText = cueText(activeCue)
+        } else if let entry = currentEntry {
+            let trimmedBrief = entry.brief.trimmingCharacters(in: .whitespacesAndNewlines)
+            heroText = trimmedBrief.isEmpty ? entry.title : trimmedBrief
+        } else {
+            heroText = ""
+        }
+        let skippedCount = viewModel.cautionUnavailableCount
+        let cautionText: String?
+        if skippedCount > 0 {
+            let noun = skippedCount == 1 ? "track" : "tracks"
+            cautionText = "\(skippedCount) unavailable \(noun) skipped — shown in the tracklist."
+        } else {
+            cautionText = nil
+        }
+
+        let tracklist = entries.map { entry in
+            LiveTracklistRow(
+                id: entry.id,
+                title: entry.title,
+                subtitle: entry.subtitle,
+                role: entry.role,
+                roleLabel: entry.role.displayName,
+                effectiveDuration: entry.effectiveDuration,
+                effectiveDurationText: timeText(entry.effectiveDuration),
+                isCurrent: entry.id == currentID,
+                isUnavailable: entry.isTombstone,
+                isSkipped: entry.isSkipped,
+                cautionText: entry.isTombstone ? "Unavailable" : nil
+            )
+        }
+
+        let cueSheet = entries.map { entry -> LiveCueSheetEntry in
+            let isCurrent = entry.id == currentID
+            let rows = entry.cues.map { cue in
+                LiveCueRow(
+                    id: cue.id,
+                    timeText: timeText(cue.startEffectiveSeconds),
+                    text: cue.text,
+                    tag: cue.tag,
+                    isActive: isCurrent && cue.id == activeCueID,
+                    isPoint: cue.isPoint
+                )
+            }
+            let rowHero: String
+            if isCurrent {
+                rowHero = heroText
+            } else {
+                let trimmedBrief = entry.brief.trimmingCharacters(in: .whitespacesAndNewlines)
+                rowHero = trimmedBrief.isEmpty ? entry.title : trimmedBrief
+            }
+            return LiveCueSheetEntry(
+                id: entry.id,
+                title: entry.title,
+                subtitle: entry.subtitle,
+                brief: entry.brief,
+                roleLabel: entry.role.displayName,
+                isCurrent: isCurrent,
+                isUnavailable: entry.isTombstone,
+                isSkipped: entry.isSkipped,
+                cautionText: entry.isTombstone ? "Unavailable" : nil,
+                cues: rows,
+                heroText: rowHero,
+                activeCueText: isCurrent ? activeCue.map(cueText) : nil,
+                activeCueRemainingSeconds: isCurrent ? activeCueRemaining : nil,
+                activeCueTag: isCurrent ? activeCue?.tag : nil,
+                nextCueText: isCurrent ? nextCueText : nil,
+                nextCueInSeconds: isCurrent ? nextCueInSeconds : nil,
+                nextSongTitle: isCurrent ? viewModel.nextSongTitle : nil,
+                nextSongInSeconds: isCurrent ? remaining : nil,
+                remainingSeconds: isCurrent ? remaining : entry.effectiveDuration
+            )
+        }
+
+        let banner: LiveBannerState
+        switch viewModel.state {
+        case .playing:
+            banner = LiveBannerState(
+                kind: .none,
+                message: nil,
+                isAlarm: false,
+                canResume: false
+            )
+        case .complete:
+            banner = LiveBannerState(
+                kind: .complete,
+                message: "Class complete. Hold the lock to edit.",
+                isAlarm: false,
+                canResume: false
+            )
+        case .heldPaused:
+            let reason = viewModel.heldReason ?? "Playback paused."
+            switch viewModel.holdKind {
+            case .ready:
+                banner = LiveBannerState(
+                    kind: .readyPaused,
+                    message: "Paused — press Play to start.",
+                    isAlarm: false,
+                    canResume: true
+                )
+            case .userPaused:
+                banner = LiveBannerState(
+                    kind: .paused,
+                    message: reason,
+                    isAlarm: false,
+                    canResume: true
+                )
+            case .interruption:
+                banner = LiveBannerState(
+                    kind: .interruption,
+                    message: reason,
+                    isAlarm: true,
+                    canResume: true
+                )
+            case .relaunchRestored:
+                banner = LiveBannerState(
+                    kind: .restoredHold,
+                    message: reason,
+                    isAlarm: true,
+                    canResume: true
+                )
+            }
+        }
+
+        return LiveViewState(
+            playlistName: viewModel.info.playlistName,
+            entries: tracklist,
+            cueSheet: cueSheet,
+            currentEntryID: currentID,
+            currentTitle: viewModel.currentTitle,
+            activeCueText: activeCue.map(cueText),
+            activeCueRemainingSeconds: activeCueRemaining,
+            activeCueTag: activeCue?.tag,
+            heroText: heroText,
+            nextLineText: nextLineText,
+            cautionText: cautionText,
+            skippedUnavailableCount: skippedCount,
+            classRemaining: viewModel.classRemaining,
+            classRemainingText: timeText(viewModel.classRemaining),
+            currentSourceSeconds: viewModel.currentSourceSeconds,
+            currentEffectivePosition: effective,
+            currentSourceText: timeText(viewModel.currentSourceSeconds),
+            autoFollowActive: viewModel.autoFollowActive,
+            banner: banner,
+            isWireless: viewModel.isWireless,
+            outputName: viewModel.output.name,
+            outputLatencyClass: viewModel.output.latencyClass,
+            isPlaying: {
+                if case .playing = viewModel.state { return true }
+                return false
+            }(),
+            canToggleTransport: viewModel.canToggleTransport,
+            canNext: viewModel.canNext,
+            canRestart: viewModel.canRestart,
+            canDuck: viewModel.canDuck,
+            canChangeVolume: viewModel.canChangeVolume,
+            heldReason: viewModel.heldReason
+        )
+    }
+
+    private static func cueText(_ cue: LiveCue) -> String {
+        let trimmed = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return cue.tag?.label ?? "Cue"
+    }
+
+    private static func timeText(_ seconds: Double) -> String {
+        let value = seconds.isFinite ? max(seconds, 0) : 0
+        let total = Int(value.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
