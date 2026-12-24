@@ -135,6 +135,42 @@ final class RecoveryController {
         startTicking()
     }
 
+    /// Prepares a Live session paused at `itemIndex`/`positionSeconds` without
+    /// ever calling `play()`. The explicit `resumeFromHold()` press starts
+    /// audio. Journals the starting point so a relaunch restores the hold.
+    func prepareLive(
+        playlistID: UUID,
+        program: [ResolvedItem],
+        startAt itemIndex: Int = 0,
+        positionSeconds: Double = 0,
+        reason: String? = nil
+    ) {
+        stopTicking()
+        self.playlistID = playlistID
+        self.program = program
+        let index: Int
+        if program.isEmpty {
+            index = 0
+        } else {
+            index = min(max(itemIndex, 0), program.count - 1)
+        }
+        let generation = interruptionGeneration
+        engine.load(program: program, startAt: index)
+        guard interruptionGeneration == generation else { return }
+        if positionSeconds > 0 {
+            engine.startAt(itemIndex: index, positionSeconds: max(positionSeconds, 0))
+            guard interruptionGeneration == generation else { return }
+        }
+        let snapshot = liveSnapshot()
+        let heldReason = reason
+            ?? "Paused at \(formatted(displayPosition(for: snapshot))). Press play to resume."
+        if let error = persist(snapshot) {
+            state = .heldPaused(reason: journalFailureReason(error), snapshot: snapshot)
+        } else {
+            state = .heldPaused(reason: heldReason, snapshot: snapshot)
+        }
+    }
+
     /// Explicit user pause. Journals synchronously before publishing the hold.
     func pause() {
         guard case .playing = state else { return }
@@ -219,8 +255,9 @@ final class RecoveryController {
 
         playlistID = snapshot.playlistID
         let point = restorePoint(for: snapshot)
+        let display = snapshot.effectivePositionSeconds ?? point.position
         state = .heldPaused(
-            reason: "Session was interrupted — paused at \(formatted(point.position)). Press play to resume.",
+            reason: "Session was interrupted — paused at \(formatted(display)). Press play to resume.",
             snapshot: snapshot
         )
         return snapshot
@@ -235,8 +272,9 @@ final class RecoveryController {
         let generation = interruptionGeneration
         engine.startAt(itemIndex: point.index, positionSeconds: point.position)
         guard interruptionGeneration == generation else { return }
+        let display = snapshot.effectivePositionSeconds ?? point.position
         state = .heldPaused(
-            reason: "Paused at \(formatted(point.position)). Press play to resume.",
+            reason: "Paused at \(formatted(display)). Press play to resume.",
             snapshot: snapshot
         )
     }
@@ -273,13 +311,50 @@ final class RecoveryController {
     private func liveSnapshot() -> PlaybackSnapshot {
         let index = engine.currentItemIndex
         let position = engine.currentPositionSeconds
+        let coordinates = liveCoordinates(index: index, position: position)
         return PlaybackSnapshot(
             playlistID: playlistID,
             itemIndex: index,
             positionSeconds: position,
             inCrossfade: isMidCrossfade(index: index, position: position),
-            savedAt: clock.now
+            savedAt: clock.now,
+            entryID: coordinates.entryID,
+            effectivePositionSeconds: coordinates.effectivePosition,
+            sourcePositionSeconds: coordinates.sourcePosition
         )
+    }
+
+    /// Logical entry + Effective Time within it + Source Time for a chunk-local
+    /// engine position. Chunks of one Playlist Entry share `sourceItemID`.
+    private func liveCoordinates(
+        index: Int,
+        position: Double
+    ) -> (entryID: UUID?, effectivePosition: Double?, sourcePosition: Double?) {
+        guard program.indices.contains(index) else {
+            return (nil, nil, nil)
+        }
+        let item = program[index]
+        let entryID = item.sourceItemID
+        let local = min(max(position, 0), max(item.durationSeconds, 0))
+        var effective = 0.0
+        for prior in 0..<index where program[prior].sourceItemID == entryID {
+            effective += max(program[prior].durationSeconds, 0)
+        }
+        effective += local
+        var source: Double?
+        if !item.isSilence,
+           item.outFrame > item.inFrame,
+           item.durationSeconds > 0 {
+            let rate = Double(item.outFrame - item.inFrame) / item.durationSeconds
+            if rate.isFinite, rate > 0 {
+                source = Double(item.inFrame) / rate + local
+            }
+        }
+        return (entryID, effective, source)
+    }
+
+    private func displayPosition(for snapshot: PlaybackSnapshot) -> Double {
+        snapshot.effectivePositionSeconds ?? snapshot.positionSeconds
     }
 
     private func isMidCrossfade(index: Int, position: Double) -> Bool {
@@ -306,6 +381,20 @@ final class RecoveryController {
             )
             return (previousIndex, crossfadeStart)
         }
+        if let entryID = snapshot.entryID,
+           let effective = snapshot.effectivePositionSeconds {
+            let chunks = program.indices.filter { program[$0].sourceItemID == entryID }
+            if !chunks.isEmpty {
+                var remaining = max(effective, 0)
+                for (offset, index) in chunks.enumerated() {
+                    let duration = max(program[index].durationSeconds, 0)
+                    if remaining <= duration || offset == chunks.count - 1 {
+                        return (index, min(remaining, duration))
+                    }
+                    remaining -= duration
+                }
+            }
+        }
         let index = min(max(snapshot.itemIndex, 0), program.count - 1)
         return (index, max(snapshot.positionSeconds, 0))
     }
@@ -316,7 +405,10 @@ final class RecoveryController {
             itemIndex: 0,
             positionSeconds: 0,
             inCrossfade: false,
-            savedAt: clock.now
+            savedAt: clock.now,
+            entryID: nil,
+            effectivePositionSeconds: nil,
+            sourcePositionSeconds: nil
         )
     }
 

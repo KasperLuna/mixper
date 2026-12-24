@@ -51,7 +51,12 @@ final class StorageTests: XCTestCase {
             "track_segment": [
                 "id", "track_id", "start_seconds", "end_seconds", "name", "tag"
             ],
-            "source_folder": ["id", "path", "mode", "added_at", "last_scan_at"]
+            "source_folder": ["id", "path", "mode", "added_at", "last_scan_at"],
+            "playback_state": [
+                "id", "playlist_id", "item_index", "position_seconds",
+                "in_crossfade", "saved_at", "entry_id",
+                "effective_position_seconds", "source_position_seconds"
+            ]
         ]
         for (table, columns) in expected {
             XCTAssertEqual(try columnNames(in: store, table: table), columns, "columns for \(table)")
@@ -211,7 +216,17 @@ final class StorageTests: XCTestCase {
 
     func testJournalRoundTrip() throws {
         let j = PlaybackJournal(store: try LibraryStore.makeInMemoryForTesting())
-        let s = PlaybackSnapshot(playlistID: UUID(), itemIndex: 3, positionSeconds: 61.25, inCrossfade: false, savedAt: Date())
+        let entryID = UUID()
+        let s = PlaybackSnapshot(
+            playlistID: UUID(),
+            itemIndex: 3,
+            positionSeconds: 61.25,
+            inCrossfade: false,
+            savedAt: Date(),
+            entryID: entryID,
+            effectivePositionSeconds: 72.5,
+            sourcePositionSeconds: 80.125
+        )
         j.save(s)
         XCTAssertEqual(j.load(), s)
     }

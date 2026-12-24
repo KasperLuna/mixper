@@ -26,26 +26,34 @@ final class PlaybackJournal {
     func save(_ snapshot: PlaybackSnapshot) {
         saveCount += 1
         do {
+            let arguments: [any DatabaseValueConvertible?] = [
+                snapshot.playlistID.uuidString,
+                snapshot.itemIndex,
+                snapshot.positionSeconds,
+                snapshot.inCrossfade,
+                snapshot.savedAt.timeIntervalSinceReferenceDate,
+                snapshot.entryID?.uuidString,
+                snapshot.effectivePositionSeconds,
+                snapshot.sourcePositionSeconds
+            ]
             try store.dbWriter.write { db in
                 try db.execute(
                     sql: """
                     INSERT INTO playback_state
-                        (id, playlist_id, item_index, position_seconds, in_crossfade, saved_at)
-                    VALUES (1, ?, ?, ?, ?, ?)
+                        (id, playlist_id, item_index, position_seconds, in_crossfade, saved_at,
+                         entry_id, effective_position_seconds, source_position_seconds)
+                    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         playlist_id = excluded.playlist_id,
                         item_index = excluded.item_index,
                         position_seconds = excluded.position_seconds,
                         in_crossfade = excluded.in_crossfade,
-                        saved_at = excluded.saved_at
+                        saved_at = excluded.saved_at,
+                        entry_id = excluded.entry_id,
+                        effective_position_seconds = excluded.effective_position_seconds,
+                        source_position_seconds = excluded.source_position_seconds
                     """,
-                    arguments: [
-                        snapshot.playlistID.uuidString,
-                        snapshot.itemIndex,
-                        snapshot.positionSeconds,
-                        snapshot.inCrossfade,
-                        snapshot.savedAt.timeIntervalSinceReferenceDate
-                    ]
+                    arguments: StatementArguments(arguments)
                 )
             }
         } catch {
@@ -60,7 +68,8 @@ final class PlaybackJournal {
                 guard let row = try Row.fetchOne(
                     db,
                     sql: """
-                    SELECT playlist_id, item_index, position_seconds, in_crossfade, saved_at
+                    SELECT playlist_id, item_index, position_seconds, in_crossfade, saved_at,
+                           entry_id, effective_position_seconds, source_position_seconds
                     FROM playback_state WHERE id = 1
                     """
                 ) else {
@@ -73,12 +82,18 @@ final class PlaybackJournal {
                 let positionSeconds: Double = row["position_seconds"]
                 let inCrossfade: Bool = row["in_crossfade"]
                 let savedAt: Double = row["saved_at"]
+                let entryIDString: String? = row["entry_id"]
+                let effectivePosition: Double? = row["effective_position_seconds"]
+                let sourcePosition: Double? = row["source_position_seconds"]
                 return PlaybackSnapshot(
                     playlistID: playlistID,
                     itemIndex: itemIndex,
                     positionSeconds: positionSeconds,
                     inCrossfade: inCrossfade,
-                    savedAt: Date(timeIntervalSinceReferenceDate: savedAt)
+                    savedAt: Date(timeIntervalSinceReferenceDate: savedAt),
+                    entryID: entryIDString.flatMap { UUID(uuidString: $0) },
+                    effectivePositionSeconds: effectivePosition,
+                    sourcePositionSeconds: sourcePosition
                 )
             }
         } catch {

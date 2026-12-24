@@ -106,6 +106,30 @@ final class RecoveryTests: XCTestCase {
         )
     }
 
+
+    private func makeChunk(
+        sourceItemID: UUID,
+        inFrame: Int64,
+        outFrame: Int64,
+        sampleRate: Double = 100,
+        transitionOutSeconds: Double = 0
+    ) -> ResolvedItem {
+        ResolvedItem(
+            sourceItemID: sourceItemID,
+            trackID: UUID(),
+            url: URL(fileURLWithPath: "/dev/null"),
+            isSilence: false,
+            durationSeconds: Double(outFrame - inFrame) / sampleRate,
+            inFrame: inFrame,
+            outFrame: outFrame,
+            fadeInSeconds: 0,
+            fadeOutSeconds: 0,
+            transitionOutSeconds: transitionOutSeconds,
+            gainDB: 0,
+            segmentID: nil
+        )
+    }
+
     private func makeController(
         engine: FakePlaybackEngine,
         journal: PlaybackJournal,
@@ -352,5 +376,108 @@ final class RecoveryTests: XCTestCase {
         let held = try XCTUnwrap(heldState(controller.state))
         XCTAssertTrue(held.reason.lowercased().contains("journal"), held.reason)
         XCTAssertEqual(engine.playCount, 0)
+    }
+
+    // MARK: - Logical entry / effective journal
+
+    func testJournalRestoresLogicalEntryEffectivePositionPaused() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let entryA = UUID()
+        let entryB = UUID()
+        let program = [
+            makeChunk(sourceItemID: entryA, inFrame: 0, outFrame: 1_000),
+            makeChunk(sourceItemID: entryB, inFrame: 2_000, outFrame: 2_500),
+            makeChunk(sourceItemID: entryB, inFrame: 3_000, outFrame: 4_500)
+        ]
+        // entryB effective position 8 = chunk 1 (5 s) + 3 s into chunk 2.
+        let snapshot = PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: 0,
+            positionSeconds: 0,
+            inCrossfade: false,
+            savedAt: Date(),
+            entryID: entryB,
+            effectivePositionSeconds: 8,
+            sourcePositionSeconds: 38
+        )
+        journal.save(snapshot)
+
+        let controller = makeController(engine: engine, journal: journal)
+        let restored = controller.restoreHeldStateOnLaunch()
+        XCTAssertEqual(restored, snapshot)
+        controller.restore(snapshot: snapshot, program: program)
+
+        XCTAssertEqual(engine.startAtCalls.count, 1)
+        XCTAssertEqual(engine.startAtCalls.first?.itemIndex, 2)
+        XCTAssertEqual(engine.startAtCalls.first?.positionSeconds ?? -1, 3, accuracy: 1e-9)
+        XCTAssertEqual(engine.playCount, 0, "restore resumes paused")
+        _ = try XCTUnwrap(heldState(controller.state))
+    }
+
+    func testRelaunchNeverAutoPlays() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let entry = UUID()
+        let program = [makeChunk(sourceItemID: entry, inFrame: 0, outFrame: 6_000)]
+        let snapshot = PlaybackSnapshot(
+            playlistID: playlistID,
+            itemIndex: 0,
+            positionSeconds: 12,
+            inCrossfade: false,
+            savedAt: Date(),
+            entryID: entry,
+            effectivePositionSeconds: 12,
+            sourcePositionSeconds: 12
+        )
+        journal.save(snapshot)
+
+        let controller = makeController(engine: engine, journal: journal)
+        let restored = controller.restoreHeldStateOnLaunch()
+        XCTAssertEqual(restored, snapshot)
+        XCTAssertEqual(engine.playCount, 0)
+        XCTAssertTrue(engine.startAtCalls.isEmpty)
+
+        controller.restore(snapshot: snapshot, program: program)
+        XCTAssertEqual(engine.playCount, 0, "relaunch restore must never play")
+        XCTAssertEqual(engine.startAtCalls.count, 1)
+        let held = try XCTUnwrap(heldState(controller.state))
+        XCTAssertTrue(held.reason.lowercased().contains("paused"), held.reason)
+    }
+
+    func testJournalAfterCutShiftMapsToSourceCorrectly() throws {
+        let engine = FakePlaybackEngine()
+        let (journal, _) = try makeJournal()
+        let clock = FakeClock()
+        let entry = UUID()
+        let program = [
+            makeChunk(sourceItemID: entry, inFrame: 0, outFrame: 1_000),
+            makeChunk(sourceItemID: entry, inFrame: 2_000, outFrame: 6_000)
+        ]
+        let controller = makeController(engine: engine, journal: journal, clock: clock)
+        controller.beginLive(playlistID: playlistID, program: program, startAt: 0)
+
+        // 15 s into the post-cut chunk (source 20–60) = entry effective 25,
+        // source 35 s.
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 15
+        clock.advance(by: 0.25)
+
+        let saved = try XCTUnwrap(journal.load())
+        XCTAssertEqual(saved.itemIndex, 1)
+        XCTAssertEqual(saved.positionSeconds, 15, accuracy: 1e-9)
+        XCTAssertEqual(saved.entryID, entry)
+        XCTAssertEqual(saved.effectivePositionSeconds ?? -1, 25, accuracy: 1e-9)
+        XCTAssertEqual(saved.sourcePositionSeconds ?? -1, 35, accuracy: 1e-9)
+
+        let relaunchEngine = FakePlaybackEngine()
+        let relaunch = makeController(engine: relaunchEngine, journal: journal)
+        let snapshot = try XCTUnwrap(relaunch.restoreHeldStateOnLaunch())
+        relaunch.restore(snapshot: snapshot, program: program)
+
+        XCTAssertEqual(relaunchEngine.playCount, 0)
+        XCTAssertEqual(relaunchEngine.startAtCalls.count, 1)
+        XCTAssertEqual(relaunchEngine.startAtCalls.first?.itemIndex, 1)
+        XCTAssertEqual(relaunchEngine.startAtCalls.first?.positionSeconds ?? -1, 15, accuracy: 1e-9)
     }
 }

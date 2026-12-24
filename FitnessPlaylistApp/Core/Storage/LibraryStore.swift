@@ -257,7 +257,10 @@ final class LibraryStore {
             item_index INTEGER NOT NULL,
             position_seconds REAL NOT NULL,
             in_crossfade INTEGER NOT NULL,
-            saved_at REAL NOT NULL
+            saved_at REAL NOT NULL,
+            entry_id TEXT,
+            effective_position_seconds REAL,
+            source_position_seconds REAL
         )
         """,
         """

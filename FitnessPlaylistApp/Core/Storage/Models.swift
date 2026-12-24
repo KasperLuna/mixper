@@ -65,6 +65,12 @@ struct PlaybackSnapshot: Codable, Equatable {
     var positionSeconds: Double
     var inCrossfade: Bool
     var savedAt: Date
+    /// Logical Playlist Entry for the journaled chunk.
+    var entryID: UUID? = nil
+    /// Effective Time inside that logical entry (cuts compressed away).
+    var effectivePositionSeconds: Double? = nil
+    /// Source Time in the Track for the same point (cut-shifted).
+    var sourcePositionSeconds: Double? = nil
 }
 
 struct SourceFolder: Identifiable, Equatable {
