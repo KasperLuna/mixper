@@ -273,6 +273,60 @@ final class IngestTests: XCTestCase {
         XCTAssertNil(ArtworkCache(libraryRoot: root).cachedURL(contentSHA256: track.contentSHA256))
     }
 
+    // MARK: - Non-audio rejection and duplicates
+
+    func testExplicitImportReportsNonAudioAsNamedFailureLine() throws {
+        let (importer, store, root) = try makeImporter()
+        let sources = root.appendingPathComponent("mixed", isDirectory: true)
+        let wav = try copyFixture("tone.wav", into: sources)
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        let notes = sources.appendingPathComponent("notes.txt")
+        try Data("not audio".utf8).write(to: notes)
+
+        let report = importer.importBatch(at: [wav, notes], mode: .copyDefault)
+        XCTAssertEqual(report.importedTrackIDs.count, 1)
+        XCTAssertEqual(report.undecodable.count, 1)
+        XCTAssertEqual(report.undecodable.first?.0.lastPathComponent, "notes.txt")
+
+        let summary = ImportSummary(
+            importedTrackIDs: report.importedTrackIDs,
+            duplicateTrackIDs: report.duplicatesByHash,
+            undecodable: report.undecodable.map { (url: $0.0, reason: $0.1) }
+        )
+        XCTAssertTrue(summary.hasFailures)
+        XCTAssertTrue(
+            summary.failureLines.contains { $0.hasPrefix("notes.txt:") },
+            "\(summary.failureLines)"
+        )
+        let count: Int = try store.dbWriter.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? 0
+        }
+        XCTAssertEqual(count, 1)
+    }
+
+    func testDuplicateContentSkippedOnExplicitImport() throws {
+        let (importer, store, root) = try makeImporter()
+        let a = try copyFixture("tone.wav", into: root.appendingPathComponent("one", isDirectory: true))
+        let b = try copyFixture("tone.wav", into: root.appendingPathComponent("two", isDirectory: true))
+
+        let report = importer.importBatch(at: [a, b], mode: .reference)
+        XCTAssertEqual(report.importedTrackIDs.count, 1)
+        XCTAssertEqual(report.duplicatesByHash, report.importedTrackIDs)
+
+        let summary = ImportSummary(
+            importedTrackIDs: report.importedTrackIDs,
+            duplicateTrackIDs: report.duplicatesByHash,
+            undecodable: report.undecodable.map { (url: $0.0, reason: $0.1) }
+        )
+        XCTAssertEqual(summary.importedTrackIDs.count, 1)
+        XCTAssertEqual(summary.duplicateTrackIDs.count, 1)
+        XCTAssertFalse(summary.hasFailures)
+        let count: Int = try store.dbWriter.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM track") ?? 0
+        }
+        XCTAssertEqual(count, 1)
+    }
+
     // MARK: - Embedded BPM tag
 
     func testParseBPMTagAcceptsNumbersAndRejectsGarbage() {

@@ -132,6 +132,62 @@ final class AnalysisQueueTests: XCTestCase {
         }
     }
 
+    private final class FailureToggle {
+        private let lock = NSLock()
+        private var failing = false
+
+        var fails: Bool {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return failing
+            }
+            set {
+                lock.lock()
+                failing = newValue
+                lock.unlock()
+            }
+        }
+    }
+
+    private struct GatedBPMDetector: BPMDetecting {
+        let recorder: CallRecorder
+        let toggle: FailureToggle
+        var analyzerVersion: String = "fixture-bpm-v1"
+
+        func consume(pcm: AVAudioPCMBuffer, sampleRate: Double) throws {
+            recorder.recordBPM()
+            if toggle.fails { throw FixtureDetectorError.failed }
+        }
+
+        func finish() throws -> BPMResult {
+            BPMResult(
+                beats: [Beat(timeSeconds: 0.25, isDownbeat: true)],
+                bpmDetected: 128,
+                confidence: .high,
+                octaveAmbiguous: false
+            )
+        }
+    }
+
+    private func makeGatedQueue(
+        _ environment: Environment,
+        recorder: CallRecorder,
+        toggle: FailureToggle
+    ) -> AnalysisQueue {
+        AnalysisQueue(
+            store: environment.store,
+            libraryRoot: environment.root,
+            analyzerVersion: "v1",
+            bpmDetectorFactory: {
+                GatedBPMDetector(recorder: recorder, toggle: toggle)
+            },
+            loudnessMeasurerFactory: {
+                FixtureLoudnessMeasurer(recorder: recorder)
+            }
+        )
+    }
+
     private func makeQueue(
         _ environment: Environment,
         recorder: CallRecorder,
@@ -580,6 +636,199 @@ final class AnalysisQueueTests: XCTestCase {
         XCTAssertGreaterThan(callsAfterV1, 0)
         XCTAssertGreaterThan(second.bpmCalls, 0, "a new analyzer version invalidates the cache key")
         XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 2)
+    }
+
+    // MARK: - Visible queue state, retry, stages
+
+    func testSnapshotTracksQueuedRunningFailedCompleted() throws {
+        let environment = try makeEnvironment()
+        let first = try importTrack("tone.wav", into: environment)
+        let second = try importTrack("tone.aiff", into: environment)
+        let queue = makeQueue(environment, recorder: CallRecorder())
+
+        queue.setLiveActive(true)
+        queue.enqueue(trackIDs: [first.id, second.id], priority: .batch)
+        let queued = queue.snapshot()
+        XCTAssertEqual(queued.queued, 2)
+        XCTAssertEqual(queued.active, 0)
+        XCTAssertEqual(queued.failed, 0)
+        XCTAssertEqual(queued.completedCount, 0)
+
+        let lock = NSLock()
+        var startSnapshot: AnalysisQueueSnapshot?
+        queue.onProgress = { trackID, analysis in
+            guard analysis == nil, trackID == first.id else { return }
+            lock.lock()
+            startSnapshot = queue.snapshot()
+            lock.unlock()
+        }
+
+        queue.setLiveActive(false)
+        queue.waitUntilIdle()
+
+        lock.lock()
+        let running = startSnapshot
+        lock.unlock()
+        XCTAssertEqual(running?.active, 1)
+        XCTAssertEqual(running?.queued, 1)
+
+        let finished = queue.snapshot()
+        XCTAssertEqual(finished.active, 0)
+        XCTAssertEqual(finished.queued, 0)
+        XCTAssertEqual(finished.failed, 0)
+        XCTAssertEqual(finished.completedCount, 2)
+
+        let failingTrack = try importTrack("tone.mp3", into: environment)
+        let failingQueue = makeQueue(environment, recorder: CallRecorder(), failBPM: true)
+        failingQueue.enqueue(trackIDs: [failingTrack.id], priority: .batch)
+        failingQueue.waitUntilIdle()
+
+        let failed = failingQueue.snapshot()
+        XCTAssertEqual(failed.active, 0)
+        XCTAssertEqual(failed.queued, 0)
+        XCTAssertEqual(failed.failed, 1)
+        XCTAssertEqual(failed.completedCount, 0)
+    }
+
+    func testRetryFailedTrackRequeuesWithBPM() throws {
+        let environment = try makeEnvironment()
+        let failedTrack = try importTrack("tone.wav", into: environment)
+        let batchTrack = try importTrack("tone.aiff", into: environment)
+        let recorder = CallRecorder()
+        let toggle = FailureToggle()
+        toggle.fails = true
+        let queue = makeGatedQueue(environment, recorder: recorder, toggle: toggle)
+
+        var errors: [UUID] = []
+        queue.onError = { trackID, _ in errors.append(trackID) }
+        queue.enqueue(trackIDs: [failedTrack.id], priority: .batch)
+        queue.waitUntilIdle()
+
+        XCTAssertEqual(errors, [failedTrack.id])
+        XCTAssertEqual(queue.snapshot().failed, 1)
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 0)
+        let callsAfterFailure = recorder.bpmCalls
+        XCTAssertGreaterThan(callsAfterFailure, 0)
+
+        toggle.fails = false
+        queue.setLiveActive(true)
+        queue.enqueue(trackIDs: [batchTrack.id], priority: .batch)
+        queue.retry(trackID: failedTrack.id)
+        let paused = queue.snapshot()
+        XCTAssertEqual(paused.queued, 2)
+        XCTAssertEqual(paused.failed, 0)
+
+        var processed: [UUID] = []
+        queue.onProgress = { trackID, analysis in
+            if analysis != nil { processed.append(trackID) }
+        }
+        queue.setLiveActive(false)
+        queue.waitUntilIdle()
+
+        XCTAssertEqual(processed, [failedTrack.id, batchTrack.id], "retry uses playlistAdd priority")
+        XCTAssertGreaterThan(recorder.bpmCalls, callsAfterFailure)
+        XCTAssertEqual(queue.snapshot().failed, 0)
+        XCTAssertEqual(queue.snapshot().completedCount, 2)
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 2)
+    }
+
+    func testStageTransitionsAreMonotonic() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        let queue = makeQueue(environment, recorder: CallRecorder())
+
+        let lock = NSLock()
+        var stages: [AnalysisStage] = []
+        queue.onStateChange = { _ in
+            guard let job = queue.jobs().first(where: { $0.trackID == track.id }) else { return }
+            lock.lock()
+            if stages.last != job.stage { stages.append(job.stage) }
+            lock.unlock()
+        }
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+
+        lock.lock()
+        let observed = stages
+        lock.unlock()
+        XCTAssertEqual(observed, [.waveform, .bpm, .loudness, .saving])
+        for (previous, next) in zip(observed, observed.dropFirst()) {
+            XCTAssertLessThanOrEqual(previous, next)
+        }
+        let job = try XCTUnwrap(queue.jobs().first(where: { $0.trackID == track.id }))
+        XCTAssertEqual(job.state, .completed)
+        XCTAssertNil(job.queuePosition)
+    }
+
+    func testEnqueueStaleIgnoresDeletedTracks() throws {
+        let environment = try makeEnvironment()
+        let deleted = try importTrack("tone.wav", into: environment)
+        let present = try importTrack("tone.aiff", into: environment)
+        let missing = try importTrack("tone.mp3", into: environment)
+        let repository = LibraryRepository(store: environment.store, libraryRoot: environment.root)
+        try repository.markTrackDeleted(id: deleted.id)
+        try FileManager.default.removeItem(at: missing.sourcePath)
+        _ = try environment.importer.reconcile()
+
+        let queue = makeQueue(environment, recorder: CallRecorder())
+        let lock = NSLock()
+        var analyzed: [UUID] = []
+        queue.onProgress = { trackID, analysis in
+            guard analysis != nil else { return }
+            lock.lock()
+            analyzed.append(trackID)
+            lock.unlock()
+        }
+        queue.enqueueStale()
+        queue.waitUntilIdle()
+
+        lock.lock()
+        let result = analyzed
+        lock.unlock()
+        XCTAssertEqual(result, [present.id])
+        XCTAssertEqual(try rowCount("audio_analysis", in: environment.store), 1)
+        XCTAssertEqual(try repository.loadTrack(id: deleted.id)?.status, .deleted)
+    }
+
+    @MainActor
+    func testAnalysisMonitorPublishesStateOnMainAndRetriesFailures() async throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack("tone.wav", into: environment)
+        let toggle = FailureToggle()
+        toggle.fails = true
+        let queue = makeGatedQueue(environment, recorder: CallRecorder(), toggle: toggle)
+        let monitor = AnalysisMonitor(queue: queue)
+
+        queue.enqueue(trackIDs: [track.id], priority: .playlistAdd)
+        queue.waitUntilIdle()
+        try await waitUntil { monitor.snapshot.failed == 1 }
+        let failedJob = try XCTUnwrap(monitor.jobs.first(where: { $0.trackID == track.id }))
+        guard case .failed = failedJob.state else {
+            return XCTFail("expected failed job, got \(failedJob.state)")
+        }
+
+        toggle.fails = false
+        monitor.retry(trackID: track.id)
+        queue.waitUntilIdle()
+        try await waitUntil { monitor.snapshot.completedCount == 1 }
+        XCTAssertEqual(monitor.snapshot.failed, 0)
+        XCTAssertEqual(monitor.snapshot.active, 0)
+        XCTAssertEqual(monitor.jobs.first(where: { $0.trackID == track.id })?.state, .completed)
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeout: TimeInterval = 2,
+        _ condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > deadline {
+                XCTFail("timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     func testComposedAnalyzerVersionFromDetectorsKeysResults() throws {

@@ -141,6 +141,97 @@ struct LibraryRepository {
         }
     }
 
+    // MARK: - Source folders
+
+    func loadSourceFolders() throws -> [SourceFolder] {
+        try store.dbWriter.read { db in
+            try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM source_folder ORDER BY added_at, id"
+            ).compactMap { Self.sourceFolder(from: $0) }
+        }
+    }
+
+    func loadSourceFolder(id: UUID) throws -> SourceFolder? {
+        try store.dbWriter.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT * FROM source_folder WHERE id = ?",
+                arguments: [id.uuidString]
+            ) else { return nil }
+            return Self.sourceFolder(from: row)
+        }
+    }
+
+    func addSourceFolder(url: URL, mode: StorageModeChoice) throws -> SourceFolder {
+        let folder = SourceFolder(
+            id: UUID(),
+            path: url.standardizedFileURL,
+            mode: mode,
+            addedAt: Date(),
+            lastScanAt: nil
+        )
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                INSERT INTO source_folder (id, path, mode, added_at, last_scan_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    folder.id.uuidString,
+                    folder.path.path,
+                    Self.encoded(folder.mode),
+                    Int64(folder.addedAt.timeIntervalSince1970),
+                    folder.lastScanAt.map { Int64($0.timeIntervalSince1970) }
+                ]
+            )
+        }
+        return folder
+    }
+
+    func removeSourceFolder(id: UUID) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "DELETE FROM source_folder WHERE id = ?",
+                arguments: [id.uuidString]
+            )
+        }
+    }
+
+    func updateSourceFolderScan(id: UUID, lastScanAt: Date?) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE source_folder SET last_scan_at = ? WHERE id = ?",
+                arguments: [
+                    lastScanAt.map { Int64($0.timeIntervalSince1970) },
+                    id.uuidString
+                ]
+            )
+        }
+    }
+
+    private static func encoded(_ mode: StorageModeChoice) -> String {
+        switch mode {
+        case .copyDefault: return "copy"
+        case .reference: return "reference"
+        }
+    }
+
+    private static func sourceFolder(from row: Row) -> SourceFolder? {
+        guard let id = UUID(uuidString: row["id"]) else { return nil }
+        let path: String = row["path"]
+        let modeRaw: String = row["mode"]
+        let addedAtRaw: Int64 = row["added_at"]
+        let lastScanRaw: Int64? = row["last_scan_at"]
+        return SourceFolder(
+            id: id,
+            path: URL(fileURLWithPath: path),
+            mode: modeRaw == "reference" ? .reference : .copyDefault,
+            addedAt: Date(timeIntervalSince1970: TimeInterval(addedAtRaw)),
+            lastScanAt: lastScanRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        )
+    }
+
     // MARK: - Internal persistence helpers
 
     static func segments(in db: Database, trackID: UUID) throws -> [TrackSegment] {

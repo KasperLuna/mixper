@@ -128,6 +128,9 @@ final class Importer {
         mode: StorageModeChoice
     ) throws -> (track: Track, disposition: ImportDisposition) {
         let sourceURL = url.standardizedFileURL
+        guard SourceFolderScanner.isSupportedAudioFile(sourceURL) else {
+            throw ImportError.undecodable(url: sourceURL, reason: "not a supported audio file")
+        }
         let hash = try identity.sha256(of: sourceURL)
 
         if let existing = try existingTrack(contentSHA256: hash) {

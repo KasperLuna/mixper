@@ -48,6 +48,40 @@ enum AnalysisError: Error, Equatable {
     case noAudioFrames(url: URL)
 }
 
+enum AnalysisStage: Int, Equatable, Comparable {
+    case waveform = 0
+    case bpm = 1
+    case loudness = 2
+    case saving = 3
+
+    static func < (lhs: AnalysisStage, rhs: AnalysisStage) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+enum AnalysisJobState: Equatable {
+    case queued
+    case running
+    case failed(String)
+    case completed
+}
+
+struct AnalysisJob: Identifiable, Equatable {
+    let trackID: UUID
+    var stage: AnalysisStage
+    var state: AnalysisJobState
+    var queuePosition: Int?
+
+    var id: UUID { trackID }
+}
+
+struct AnalysisQueueSnapshot: Equatable {
+    var active: Int
+    var queued: Int
+    var failed: Int
+    var completedCount: Int
+}
+
 private struct PausedForLive: Error {}
 
 /// Serial background analysis queue.
@@ -99,10 +133,16 @@ final class AnalysisQueue {
 
     var onProgress: ((UUID, AudioAnalysis?) -> Void)?
     var onError: ((UUID, Error) -> Void)?
+    var onStateChange: ((AnalysisQueueSnapshot) -> Void)?
 
     private struct WorkItem {
         let trackID: UUID
         let priority: Priority
+        let order: Int
+    }
+
+    private struct JobEntry {
+        var job: AnalysisJob
         let order: Int
     }
 
@@ -125,6 +165,8 @@ final class AnalysisQueue {
     private var nextOrder = 0
     private var draining = false
     private var liveActive = false
+    private var jobEntries: [UUID: JobEntry] = [:]
+    private var nextJobOrder = 0
 
     init(
         store: LibraryStore,
@@ -165,10 +207,30 @@ final class AnalysisQueue {
             }
             pending[trackID] = WorkItem(trackID: trackID, priority: priority, order: nextOrder)
             nextOrder += 1
+            if jobEntries[trackID] == nil {
+                jobEntries[trackID] = JobEntry(
+                    job: AnalysisJob(
+                        trackID: trackID,
+                        stage: .waveform,
+                        state: .queued,
+                        queuePosition: nil
+                    ),
+                    order: nextJobOrder
+                )
+                nextJobOrder += 1
+            } else {
+                jobEntries[trackID]?.job.stage = .waveform
+                jobEntries[trackID]?.job.state = .queued
+                jobEntries[trackID]?.job.queuePosition = nil
+            }
+            refreshQueuePositionsLocked()
             lock.unlock()
             added = true
         }
-        if added { scheduleDrainIfNeeded() }
+        if added {
+            notifyStateChange()
+            scheduleDrainIfNeeded()
+        }
     }
 
     /// Launch-scan resume: enqueue every present track missing a fresh row for
@@ -197,6 +259,57 @@ final class AnalysisQueue {
         liveActive = active
         lock.unlock()
         if !active { scheduleDrainIfNeeded() }
+    }
+
+    /// Re-enqueues a failed track at high priority; a successful retry clears
+    /// the failure and completes the job.
+    func retry(trackID: UUID) {
+        lock.lock()
+        let state = jobEntries[trackID]?.job.state
+        lock.unlock()
+        guard case .failed? = state else { return }
+        enqueue(trackIDs: [trackID], priority: .playlistAdd)
+    }
+
+    func snapshot() -> AnalysisQueueSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        var active = 0
+        var queued = 0
+        var failed = 0
+        var completed = 0
+        for entry in jobEntries.values {
+            switch entry.job.state {
+            case .running: active += 1
+            case .queued: queued += 1
+            case .failed: failed += 1
+            case .completed: completed += 1
+            }
+        }
+        return AnalysisQueueSnapshot(
+            active: active,
+            queued: queued,
+            failed: failed,
+            completedCount: completed
+        )
+    }
+
+    /// Jobs ordered active, queued (by position), failed, then completed.
+    func jobs() -> [AnalysisJob] {
+        lock.lock()
+        let entries = Array(jobEntries.values)
+        lock.unlock()
+        return entries.sorted { lhs, rhs in
+            let leftRank = Self.stateRank(lhs.job.state)
+            let rightRank = Self.stateRank(rhs.job.state)
+            if leftRank != rightRank { return leftRank < rightRank }
+            if let leftPosition = lhs.job.queuePosition,
+               let rightPosition = rhs.job.queuePosition,
+               leftPosition != rightPosition {
+                return leftPosition < rightPosition
+            }
+            return lhs.order < rhs.order
+        }.map(\.job)
     }
 
     /// Blocks until currently queued analysis work finishes. Intended for tests
@@ -232,7 +345,10 @@ final class AnalysisQueue {
                 return
             }
             pending.removeValue(forKey: item.trackID)
+            markRunningLocked(item.trackID)
+            refreshQueuePositionsLocked()
             lock.unlock()
+            notifyStateChange()
 
             do {
                 try process(item)
@@ -241,12 +357,94 @@ final class AnalysisQueue {
                 if pending[item.trackID] == nil {
                     pending[item.trackID] = item
                 }
+                requeuePausedLocked(item.trackID)
+                refreshQueuePositionsLocked()
                 draining = false
                 lock.unlock()
+                notifyStateChange()
                 return
             } catch {
+                markFailed(item.trackID, error: error)
                 onError?(item.trackID, error)
             }
+        }
+    }
+
+    private func markRunningLocked(_ trackID: UUID) {
+        jobEntries[trackID]?.job.state = .running
+        jobEntries[trackID]?.job.stage = .waveform
+        jobEntries[trackID]?.job.queuePosition = nil
+    }
+
+    private func requeuePausedLocked(_ trackID: UUID) {
+        jobEntries[trackID]?.job.state = .queued
+        jobEntries[trackID]?.job.stage = .waveform
+    }
+
+    private func refreshQueuePositionsLocked() {
+        for trackID in Array(jobEntries.keys) {
+            jobEntries[trackID]?.job.queuePosition = nil
+        }
+        let ordered = pending.values.sorted { lhs, rhs in
+            if lhs.priority.rawValue != rhs.priority.rawValue {
+                return lhs.priority.rawValue > rhs.priority.rawValue
+            }
+            return lhs.order < rhs.order
+        }
+        for (index, item) in ordered.enumerated() {
+            jobEntries[item.trackID]?.job.queuePosition = index + 1
+        }
+    }
+
+    private func reportStage(_ trackID: UUID, _ stage: AnalysisStage) {
+        lock.lock()
+        guard var entry = jobEntries[trackID], stage > entry.job.stage else {
+            lock.unlock()
+            return
+        }
+        entry.job.stage = stage
+        jobEntries[trackID] = entry
+        lock.unlock()
+        notifyStateChange()
+    }
+
+    private func markCompleted(_ trackID: UUID) {
+        lock.lock()
+        jobEntries[trackID]?.job.state = .completed
+        jobEntries[trackID]?.job.queuePosition = nil
+        lock.unlock()
+        notifyStateChange()
+    }
+
+    private func markFailed(_ trackID: UUID, error: Error) {
+        lock.lock()
+        jobEntries[trackID]?.job.state = .failed(Self.failureReason(for: error))
+        jobEntries[trackID]?.job.queuePosition = nil
+        lock.unlock()
+        notifyStateChange()
+    }
+
+    private func notifyStateChange() {
+        onStateChange?(snapshot())
+    }
+
+    private static func stateRank(_ state: AnalysisJobState) -> Int {
+        switch state {
+        case .running: return 0
+        case .queued: return 1
+        case .failed: return 2
+        case .completed: return 3
+        }
+    }
+
+    private static func failureReason(for error: Error) -> String {
+        switch error {
+        case let AnalysisError.unreadableFile(url, reason):
+            return "\(url.lastPathComponent): \(reason)"
+        case let AnalysisError.noAudioFrames(url):
+            return "\(url.lastPathComponent): no audio frames"
+        default:
+            return String(describing: error)
         }
     }
 
@@ -268,10 +466,16 @@ final class AnalysisQueue {
     // MARK: - One decode pass
 
     private func process(_ item: WorkItem) throws {
-        guard let target = analyzeTarget(for: item.trackID) else { return }
+        guard let target = analyzeTarget(for: item.trackID) else {
+            markCompleted(item.trackID)
+            return
+        }
         // A fresh row may have landed while this item sat in the queue or while
         // another queue instance analyzed the same content.
-        guard !hasFreshAnalysis(for: target) else { return }
+        guard !hasFreshAnalysis(for: target) else {
+            markCompleted(item.trackID)
+            return
+        }
         onProgress?(item.trackID, nil)
 
         let audioFile: AVAudioFile
@@ -329,7 +533,9 @@ final class AnalysisQueue {
             throw AnalysisError.noAudioFrames(url: target.url)
         }
 
+        reportStage(item.trackID, .bpm)
         let bpm = try bpmDetector.finish()
+        reportStage(item.trackID, .loudness)
         let loudness = try loudnessMeasurer.finish()
 
         // Non-finite loudness (digital silence, sub-400 ms input) is stored as
@@ -357,8 +563,10 @@ final class AnalysisQueue {
             loudnessShortfallLU: measurable ? gain.shortfallLU : nil
         )
         let waveform = peaks.finish(contentSHA256: target.contentSHA256)
+        reportStage(item.trackID, .saving)
         let stored = try persist(analysis: analysis, waveform: waveform, beats: bpm.beats)
         onProgress?(item.trackID, stored)
+        markCompleted(item.trackID)
     }
 
     // MARK: - Persistence (one transaction per track)
@@ -524,7 +732,7 @@ final class AnalysisQueue {
                     db,
                     sql: """
                     SELECT content_sha256, storage_mode, source_path, file_rel_path, bpm_tag
-                    FROM track WHERE id = ? AND status != 'missing'
+                    FROM track WHERE id = ? AND status NOT IN ('missing', 'deleted')
                     """,
                     arguments: [trackID.uuidString]
                 ) else { return nil }
