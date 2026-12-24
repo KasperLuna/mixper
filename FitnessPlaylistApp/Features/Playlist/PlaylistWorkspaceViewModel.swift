@@ -140,6 +140,7 @@ enum WorkspaceWaveformPopover: Equatable {
     case cueForm(range: TimeRange, cueID: UUID?)
     case segmentForm(range: TimeRange, segmentID: UUID?)
     case levelForm(range: TimeRange?, editID: UUID?, scope: WaveformLevelScope)
+    case cutForm(range: TimeRange, editID: UUID)
 }
 
 extension WorkspaceWaveformPopover: Identifiable {
@@ -155,6 +156,8 @@ extension WorkspaceWaveformPopover: Identifiable {
             return "segment-\(segmentID?.uuidString ?? "new")-\(range.start)-\(range.end)"
         case let .levelForm(range, editID, scope):
             return "level-\(editID?.uuidString ?? "new")-\(range?.start ?? -1)-\(range?.end ?? -1)-\(scope.rawValue)"
+        case let .cutForm(range, editID):
+            return "cut-\(editID.uuidString)-\(range.start)-\(range.end)"
         }
     }
 }
@@ -216,12 +219,16 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private var analysesByTrack: [UUID: AudioAnalysis] = [:]
     private var peaksByContentSHA: [String: WaveformPeaks] = [:]
     private var history = PlaylistHistory<PlaylistSnapshot>()
+    private var analysisMonitorCancellable: AnyCancellable?
+    private var waveformAvailabilityCancellable: AnyCancellable?
 
     init(
         playlistID: UUID,
         store: LibraryStore,
         repository: LibraryRepository,
-        playlistRepository: PlaylistRepository
+        playlistRepository: PlaylistRepository,
+        analysisMonitor: AnalysisMonitor? = nil,
+        waveformAvailabilityPublisher: AnyPublisher<Void, Never>? = nil
     ) {
         self.playlistID = playlistID
         self.store = store
@@ -255,6 +262,20 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         selectedEntryID = nil
         mode = .edit
         syncWaveformEditor()
+        if let analysisMonitor {
+            analysisMonitorCancellable = analysisMonitor.objectWillChange.sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshWaveformAvailability()
+                }
+            }
+        }
+        if let waveformAvailabilityPublisher {
+            waveformAvailabilityCancellable = waveformAvailabilityPublisher.sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshWaveformAvailability()
+                }
+            }
+        }
     }
 
     // MARK: - Loading
@@ -1073,7 +1094,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         switch waveformPopover {
         case let .selection(request), let .editChoice(request):
             return request.anchorNormalizedX
-        case let .cueForm(range, _), let .segmentForm(range, _):
+        case let .cueForm(range, _), let .segmentForm(range, _), let .cutForm(range, _):
             return geometry.normalizedX(forSourceTime: (range.start + range.end) / 2)
         case let .levelForm(range, _, _):
             guard let range else { return 0.5 }
@@ -1359,7 +1380,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 end: edit.endSeconds ?? edit.startSeconds
             )
             waveformEditor.selectSourceRange(range)
-            waveformPopover = nil
+            waveformPopover = .cutForm(range: range, editID: id)
         case .level:
             if let end = edit.endSeconds {
                 let range = TimeRange(start: edit.startSeconds, end: end)
@@ -1493,6 +1514,19 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         }
         updated.gainDB = AnnotationRules.clampedLevelGain(gainDB)
         return updateEdit(updated)
+    }
+
+    /// Re-reads waveform peaks for the selected Track when analysis completes,
+    /// enabling annotation without a manual reload/reselect. Keeps the current
+    /// selection, open editor, and playhead untouched.
+    func refreshWaveformAvailability() {
+        guard let entryID = selectedEntryID,
+              let entry = snapshot.entries.first(where: { $0.id == entryID }),
+              let track = tracksByID[entry.trackID] else { return }
+        if waveformEditor.peaks != nil, waveformEditor.isWaveformReady { return }
+        let peaks = loadPeaks(for: track)
+        guard waveformEditor.peaks != peaks else { return }
+        waveformEditor.peaks = peaks
     }
 
     private func syncWaveformEditor() {

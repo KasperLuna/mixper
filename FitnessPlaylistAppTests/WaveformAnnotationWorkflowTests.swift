@@ -1,5 +1,6 @@
 import XCTest
 import GRDB
+import Combine
 @testable import FitnessPlaylistApp
 
 @MainActor
@@ -135,7 +136,8 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
         environment: Environment,
         track: Track,
         seedPeaks: Bool = true,
-        playlistName: String = "Class"
+        playlistName: String = "Class",
+        waveformAvailabilityPublisher: AnyPublisher<Void, Never>? = nil
     ) throws -> WorkspaceContext {
         let playlist = try environment.playlistRepository.createPlaylist(name: playlistName)
         let entry = PlaylistEntry(
@@ -165,7 +167,8 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
             playlistID: playlist.id,
             store: environment.store,
             repository: environment.libraryRepository,
-            playlistRepository: environment.playlistRepository
+            playlistRepository: environment.playlistRepository,
+            waveformAvailabilityPublisher: waveformAvailabilityPublisher
         )
         viewModel.selectEntry(id: entry.id)
         return WorkspaceContext(
@@ -174,6 +177,16 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
             track: track,
             viewModel: viewModel
         )
+    }
+
+    private func waitUntil(
+        timeout: TimeInterval = 1,
+        _ condition: @escaping @MainActor () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            await Task.yield()
+        }
     }
 
     func testDragSelectionPopoverOffersCueSegmentEdit() throws {
@@ -537,11 +550,28 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
         XCTAssertTrue(viewModel.selectEdit(id: cut.id))
         XCTAssertEqual(viewModel.selectedAnnotation, .edit(cut.id))
         XCTAssertEqual(viewModel.waveformEditor.selection, TimeRange(start: 8, end: 10))
+        guard case let .cutForm(initialCutRange, initialCutID) = viewModel.waveformPopover else {
+            return XCTFail("Expected cut editor from list selection")
+        }
+        XCTAssertEqual(initialCutRange, TimeRange(start: 8, end: 10))
+        XCTAssertEqual(initialCutID, cut.id)
         XCTAssertTrue(viewModel.updateHardCut(id: cut.id, range: TimeRange(start: 8, end: 11)))
         XCTAssertEqual(
             viewModel.edits(for: entryID).first { $0.id == cut.id }?.endSeconds,
             11
         )
+
+        let cutHit = try XCTUnwrap(
+            viewModel.waveformEditor.hitTest(at: CGPoint(x: 9.0 / 20.0, y: 0.5))
+        )
+        XCTAssertEqual(cutHit, .edit(cut.id))
+        XCTAssertTrue(viewModel.handleWaveformHit(cutHit))
+        XCTAssertEqual(viewModel.selectedAnnotation, .edit(cut.id))
+        guard case let .cutForm(hitCutRange, hitCutID) = viewModel.waveformPopover else {
+            return XCTFail("Expected cut editor from waveform selection")
+        }
+        XCTAssertEqual(hitCutRange, TimeRange(start: 8, end: 11))
+        XCTAssertEqual(hitCutID, cut.id)
 
         let levelHit = try XCTUnwrap(
             viewModel.waveformEditor.hitTest(at: CGPoint(x: 16.0 / 20.0, y: 0.5))
@@ -565,6 +595,120 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
         let wholeLevel = try XCTUnwrap(viewModel.edits(for: entryID).first { $0.id == level.id })
         XCTAssertNil(wholeLevel.endSeconds)
         XCTAssertEqual(wholeLevel.gainDB, 5)
+    }
+
+    func testEditExistingCutRangeValidatesOverlapBoundsAndRestores() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(into: environment)
+        let context = try makeWorkspace(environment: environment, track: track)
+        let viewModel = context.viewModel
+        let entryID = context.entry.id
+
+        XCTAssertTrue(viewModel.createHardCut(from: TimeRange(start: 2, end: 4)))
+        XCTAssertTrue(viewModel.createHardCut(from: TimeRange(start: 8, end: 10)))
+        let cuts = viewModel.edits(for: entryID).filter { $0.kind == .hardCut }
+        let first = try XCTUnwrap(cuts.first { $0.startSeconds == 2 })
+        let second = try XCTUnwrap(cuts.first { $0.startSeconds == 8 })
+
+        XCTAssertTrue(viewModel.selectEdit(id: first.id))
+        guard case let .cutForm(range, editID) = viewModel.waveformPopover else {
+            return XCTFail("Expected anchored cut editor")
+        }
+        XCTAssertEqual(range, TimeRange(start: 2, end: 4))
+        XCTAssertEqual(editID, first.id)
+
+        XCTAssertFalse(viewModel.updateHardCut(id: first.id, range: TimeRange(start: 3, end: 9)))
+        XCTAssertNotNil(viewModel.errorMessage)
+        XCTAssertEqual(
+            try XCTUnwrap(viewModel.edits(for: entryID).first { $0.id == first.id }?.endSeconds),
+            4
+        )
+
+        XCTAssertFalse(viewModel.updateHardCut(id: first.id, range: TimeRange(start: -1, end: 3)))
+        XCTAssertFalse(viewModel.updateHardCut(id: first.id, range: TimeRange(start: 2, end: 25)))
+        XCTAssertFalse(viewModel.updateHardCut(id: first.id, range: TimeRange(start: 2, end: 2)))
+        XCTAssertFalse(
+            viewModel.updateHardCut(
+                id: first.id,
+                range: TimeRange(start: .nan, end: 3)
+            )
+        )
+        XCTAssertEqual(
+            viewModel.edits(for: entryID).first { $0.id == first.id }?.startSeconds,
+            2
+        )
+
+        XCTAssertTrue(viewModel.updateHardCut(id: first.id, range: TimeRange(start: 2, end: 5)))
+        let updated = try XCTUnwrap(viewModel.edits(for: entryID).first { $0.id == first.id })
+        XCTAssertEqual(updated.startSeconds, 2, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(updated.endSeconds), 5, accuracy: 1e-9)
+        XCTAssertEqual(second.id, viewModel.edits(for: entryID).first { $0.startSeconds == 8 }?.id)
+        XCTAssertTrue(viewModel.waveformEditor.overlays.cutSpans.contains {
+            $0.id == first.id && $0.range == TimeRange(start: 2, end: 5)
+        })
+
+        XCTAssertTrue(viewModel.restoreEdit(id: first.id))
+        XCTAssertNil(viewModel.edits(for: entryID).first { $0.id == first.id })
+        XCTAssertNotNil(viewModel.edits(for: entryID).first { $0.id == second.id })
+        XCTAssertTrue(viewModel.waveformEditor.overlays.cutSpans.allSatisfy { $0.id != first.id })
+    }
+
+    func testWaveformBecomesAvailableWithoutReloadAndKeepsSelectionAndPlayhead() async throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(into: environment)
+        let availability = PassthroughSubject<Void, Never>()
+        let context = try makeWorkspace(
+            environment: environment,
+            track: track,
+            seedPeaks: false,
+            waveformAvailabilityPublisher: availability.eraseToAnyPublisher()
+        )
+        let viewModel = context.viewModel
+        let entryID = context.entry.id
+
+        XCTAssertFalse(viewModel.isWaveformReady)
+        XCTAssertFalse(viewModel.canAnnotateWaveform)
+        XCTAssertTrue(
+            viewModel.insertCue(
+                entryID: entryID,
+                startSeconds: 2,
+                endSeconds: 5,
+                text: "keep",
+                tag: .steady
+            )
+        )
+        let cue = try XCTUnwrap(viewModel.cues(for: entryID).first)
+        XCTAssertTrue(viewModel.selectCue(id: cue.id))
+        XCTAssertEqual(viewModel.waveformEditor.selection, TimeRange(start: 2, end: 5))
+        XCTAssertEqual(viewModel.selectedAnnotation, .cue(cue.id))
+        XCTAssertEqual(viewModel.setPlayhead(sourceSeconds: 7.5), 7.5, accuracy: 1e-9)
+        guard case let .cueForm(_, cueID) = viewModel.waveformPopover else {
+            return XCTFail("Expected cue editor before waveform becomes ready")
+        }
+        XCTAssertEqual(cueID, cue.id)
+
+        try insertPeaks(for: track, into: environment)
+        availability.send(())
+        await waitUntil { viewModel.canAnnotateWaveform }
+
+        XCTAssertTrue(viewModel.isWaveformReady)
+        XCTAssertTrue(viewModel.waveformEditor.isWaveformReady)
+        XCTAssertTrue(viewModel.canAnnotateWaveform)
+        XCTAssertEqual(viewModel.playheadSourceSeconds, 7.5, accuracy: 1e-9)
+        XCTAssertEqual(viewModel.waveformEditor.selection, TimeRange(start: 2, end: 5))
+        XCTAssertEqual(viewModel.selectedAnnotation, .cue(cue.id))
+        guard case let .cueForm(_, preservedCueID) = viewModel.waveformPopover else {
+            return XCTFail("Expected open cue editor to be preserved")
+        }
+        XCTAssertEqual(preservedCueID, cue.id)
+        XCTAssertTrue(
+            viewModel.createCue(
+                from: TimeRange(start: 6, end: 8),
+                text: "after analysis",
+                tag: .build
+            )
+        )
+        XCTAssertTrue(viewModel.cues(for: entryID).contains { $0.text == "after analysis" })
     }
 
     func testDeleteCutRestoresHiddenCues() throws {

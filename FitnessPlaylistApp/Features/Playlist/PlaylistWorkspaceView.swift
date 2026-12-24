@@ -335,6 +335,8 @@ struct WorkspaceWaveformPopoverView: View {
     @State private var segmentTag: AnnotationTag
     @State private var levelGainDB: Double
     @State private var levelScope: WaveformLevelScope
+    @State private var cutStartSeconds: Double
+    @State private var cutEndSeconds: Double
 
     init(viewModel: PlaylistWorkspaceViewModel, popover: WorkspaceWaveformPopover) {
         self.viewModel = viewModel
@@ -346,6 +348,8 @@ struct WorkspaceWaveformPopoverView: View {
         var segmentTag: AnnotationTag = .steady
         var levelGainDB = 0.0
         var levelScope: WaveformLevelScope = .range
+        var cutStartSeconds = 0.0
+        var cutEndSeconds = 0.0
 
         switch popover {
         case .selection, .editChoice:
@@ -365,6 +369,9 @@ struct WorkspaceWaveformPopoverView: View {
             if let editID, let edit = viewModel.edit(id: editID) {
                 levelGainDB = edit.gainDB
             }
+        case let .cutForm(range, _):
+            cutStartSeconds = range.start
+            cutEndSeconds = range.end
         }
 
         _cueText = State(initialValue: cueText)
@@ -373,6 +380,8 @@ struct WorkspaceWaveformPopoverView: View {
         _segmentTag = State(initialValue: segmentTag)
         _levelGainDB = State(initialValue: AnnotationRules.clampedLevelGain(levelGainDB))
         _levelScope = State(initialValue: levelScope)
+        _cutStartSeconds = State(initialValue: cutStartSeconds)
+        _cutEndSeconds = State(initialValue: cutEndSeconds)
     }
 
     var body: some View {
@@ -388,6 +397,8 @@ struct WorkspaceWaveformPopoverView: View {
                 segmentForm(range: range, segmentID: segmentID)
             case let .levelForm(range, editID, _):
                 levelForm(range: range, editID: editID)
+            case let .cutForm(range, editID):
+                cutForm(range: range, editID: editID)
             }
         }
         .padding(12)
@@ -594,6 +605,81 @@ struct WorkspaceWaveformPopoverView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(!viewModel.canAnnotateWaveform)
                 .accessibilityLabel(editID == nil ? "Add Level" : "Update Level")
+            }
+        }
+    }
+
+    private func cutForm(range: TimeRange, editID: UUID) -> some View {
+        let duration = viewModel.waveformEditor.sourceDuration
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Edit Hard Cut")
+                .font(.headline)
+            Text("\(rangeLabel(range)) · Source Time")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                GridRow {
+                    Text("Start")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "Start",
+                        value: $cutStartSeconds,
+                        format: .number.precision(.fractionLength(2))
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 84)
+                    .accessibilityLabel("Hard Cut start source seconds")
+                    Text("s")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                GridRow {
+                    Text("End")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "End",
+                        value: $cutEndSeconds,
+                        format: .number.precision(.fractionLength(2))
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 84)
+                    .accessibilityLabel("Hard Cut end source seconds")
+                    Text("s")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("Source start and end must stay within 0:00–\(PlaylistTiming.timeText(duration)) and cannot overlap another Hard Cut.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(role: .destructive) {
+                    if viewModel.restoreEdit(id: editID) {
+                        viewModel.dismissWaveformPopover(clearSelection: true)
+                    }
+                } label: {
+                    Label("Restore", systemImage: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .help("Restore cut audio and remove this Hard Cut")
+                .accessibilityLabel("Restore Hard Cut")
+                Spacer()
+                Button("Close") {
+                    viewModel.dismissWaveformPopover(clearSelection: true)
+                }
+                .accessibilityLabel("Close Hard Cut editor")
+                Button("Apply Cut") {
+                    let updated = TimeRange(start: cutStartSeconds, end: cutEndSeconds)
+                    if viewModel.updateHardCut(id: editID, range: updated) {
+                        viewModel.dismissWaveformPopover(clearSelection: true)
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!viewModel.canAnnotateWaveform)
+                .accessibilityLabel("Apply Hard Cut range")
             }
         }
     }
