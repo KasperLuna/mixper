@@ -541,7 +541,7 @@ final class Importer {
 
     // MARK: - Copying
 
-    private func copyIntoLibrary(
+    func copyIntoLibrary(
         sourceURL: URL,
         hash: String,
         fileExtension: String

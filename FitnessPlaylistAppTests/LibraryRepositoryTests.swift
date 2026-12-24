@@ -110,6 +110,93 @@ final class LibraryRepositoryTests: XCTestCase {
         XCTAssertEqual(try env.repository.loadSegments(trackID: track.id), [segment])
     }
 
+    func testLocateWithCopyDefaultCopiesIntoLibraryAndPreservesSegments() throws {
+        let env = try makeEnvironment()
+        let source = try copyFixture(
+            "tone.wav",
+            into: env.root.appendingPathComponent("source", isDirectory: true)
+        )
+        let track = try env.importer.importFile(at: source, mode: .reference)
+        let segment = TrackSegment(
+            id: UUID(),
+            trackID: track.id,
+            startSeconds: 0,
+            endSeconds: duration(of: track) / 2,
+            name: "Build",
+            tag: .build
+        )
+        try env.repository.saveSegments(trackID: track.id, segments: [segment])
+        try env.repository.markTrackDeleted(id: track.id)
+
+        let located = try copyFixture(
+            "tone.wav",
+            into: env.root.appendingPathComponent("located-copy", isDirectory: true)
+        )
+        try env.repository.updateTrackAfterLocate(id: track.id, url: located, mode: .copyDefault)
+
+        let revived = try XCTUnwrap(try env.repository.loadTrack(id: track.id))
+        XCTAssertEqual(revived.status, .present)
+        XCTAssertNil(revived.deletedAt)
+        XCTAssertNil(revived.missingSince)
+        XCTAssertEqual(revived.sourcePath.standardizedFileURL, located.standardizedFileURL)
+        guard case let .managedCopy(managedURL) = revived.storageMode else {
+            return XCTFail("locate with copyDefault mode must store a managed copy")
+        }
+        let audioPrefix = env.root.appendingPathComponent("Audio", isDirectory: true).path
+        XCTAssertTrue(managedURL.path.hasPrefix(audioPrefix + "/"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: managedURL.path))
+        XCTAssertEqual(try Data(contentsOf: managedURL), try Data(contentsOf: located))
+        XCTAssertNotEqual(
+            managedURL.standardizedFileURL,
+            located.standardizedFileURL,
+            "managed copy must live inside the library, not at the located source URL"
+        )
+        XCTAssertEqual(try env.repository.loadTracks(includeUnavailable: false).map(\.id), [track.id])
+        XCTAssertEqual(try env.repository.loadSegments(trackID: track.id), [segment])
+
+        let relPath: String? = try env.store.dbWriter.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT file_rel_path FROM track WHERE id = ?",
+                arguments: [track.id.uuidString]
+            )
+        }
+        XCTAssertNotNil(relPath)
+        XCTAssertEqual(
+            env.root.appendingPathComponent(try XCTUnwrap(relPath)).standardizedFileURL,
+            managedURL.standardizedFileURL
+        )
+    }
+
+    func testLocateRejectsDifferentContentHash() throws {
+        let env = try makeEnvironment()
+        let source = try copyFixture(
+            "tone.wav",
+            into: env.root.appendingPathComponent("source", isDirectory: true)
+        )
+        let track = try env.importer.importFile(at: source, mode: .reference)
+        try env.repository.markTrackDeleted(id: track.id)
+
+        let different = try copyFixture(
+            "tone.aiff",
+            into: env.root.appendingPathComponent("different", isDirectory: true)
+        )
+        XCTAssertThrowsError(
+            try env.repository.updateTrackAfterLocate(id: track.id, url: different, mode: .copyDefault)
+        ) { error in
+            guard case RelinkError.contentHashMismatch(let trackID, _, _) = error else {
+                return XCTFail("expected contentHashMismatch, got \(error)")
+            }
+            XCTAssertEqual(trackID, track.id)
+        }
+
+        let unchanged = try XCTUnwrap(try env.repository.loadTrack(id: track.id))
+        XCTAssertEqual(unchanged.status, .deleted)
+        XCTAssertEqual(unchanged.sourcePath.standardizedFileURL, source.standardizedFileURL)
+        let audioRoot = env.root.appendingPathComponent("Audio", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audioRoot.path))
+    }
+
     func testSaveSegmentsSplitsOverlappingRange() throws {
         let env = try makeEnvironment()
         let source = try copyFixture(

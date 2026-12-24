@@ -3,6 +3,7 @@ import GRDB
 
 enum LibraryRepositoryError: Error, Equatable {
     case trackNotFound(UUID)
+    case libraryRootUnavailable
 }
 
 struct LibraryRepository {
@@ -71,6 +72,18 @@ struct LibraryRepository {
 
     func updateTrackAfterLocate(id: UUID, url: URL, mode: StorageModeChoice) throws {
         let standardized = url.standardizedFileURL
+        guard let existing = try loadTrack(id: id) else {
+            throw LibraryRepositoryError.trackNotFound(id)
+        }
+        var identity = FileIdentity()
+        let hash = try identity.sha256(of: standardized)
+        guard hash == existing.contentSHA256 else {
+            throw RelinkError.contentHashMismatch(
+                trackID: id,
+                expected: existing.contentSHA256,
+                actual: hash
+            )
+        }
         let modeRaw: String
         let relPath: String?
         switch mode {
@@ -78,8 +91,14 @@ struct LibraryRepository {
             modeRaw = "reference"
             relPath = nil
         case .copyDefault:
+            guard let libraryRoot else { throw LibraryRepositoryError.libraryRootUnavailable }
+            let copied = try Importer(store: store, libraryRoot: libraryRoot).copyIntoLibrary(
+                sourceURL: standardized,
+                hash: hash,
+                fileExtension: standardized.pathExtension.lowercased()
+            )
             modeRaw = "copy"
-            relPath = relativePath(for: standardized)
+            relPath = copied.relPath
         }
         try store.dbWriter.write { db in
             try db.execute(
@@ -256,10 +275,4 @@ struct LibraryRepository {
         )
     }
 
-    private func relativePath(for url: URL) -> String? {
-        guard let root = libraryRoot?.standardizedFileURL.path else { return nil }
-        let path = url.standardizedFileURL.path
-        guard path.hasPrefix(root + "/") else { return nil }
-        return String(path.dropFirst(root.count + 1))
-    }
 }
