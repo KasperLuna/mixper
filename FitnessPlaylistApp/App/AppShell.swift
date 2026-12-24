@@ -15,6 +15,7 @@ final class AppShell: ObservableObject {
 
     let updateFlow: UpdateFlowController
     private(set) var library: LibraryViewModel?
+    private(set) var catalog: PlaylistCatalogViewModel?
     var isLiveActive: Bool { false }
 
     private let updater: AppUpdater
@@ -193,6 +194,18 @@ final class AppShell: ObservableObject {
         self.analysisMonitor = monitor
         self.sourceFolderCoordinator = coordinator
         self.library = library
+        let catalog = PlaylistCatalogViewModel(
+            store: store,
+            repository: repository,
+            playlistRepository: playlistRepository
+        )
+        self.catalog = catalog
+        library.onPlaylistsChanged = { [weak catalog] in
+            catalog?.reload()
+        }
+        catalog.onPlaylistsChanged = { [weak self] in
+            self?.library?.refresh()
+        }
         self.library?.onOpenInspector = { [weak self] trackID, focus in
             self?.openTrackInspector(trackID: trackID, focus: focus)
         }
@@ -283,8 +296,8 @@ struct AppShellView: View {
                         .multilineTextAlignment(.center)
                 }
                 .padding(40)
-            } else if let library = shell.library {
-                StartPageView(library: library)
+            } else if let library = shell.library, let catalog = shell.catalog {
+                StartPageView(library: library, catalog: catalog)
             } else {
                 Text("Loading Track Library…")
                     .foregroundStyle(.secondary)

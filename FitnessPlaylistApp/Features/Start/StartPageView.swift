@@ -5,10 +5,11 @@ enum StartTab: Hashable {
     case playlists
 }
 
-/// Start Page shell: Track Library is the default tab; the Playlists catalog
-/// replaces the placeholder in Task 8.
+/// Start Page shell: Track Library is the default tab; the Playlists tab
+/// shows the cover-card catalog.
 struct StartPageView: View {
     @ObservedObject var library: LibraryViewModel
+    @ObservedObject var catalog: PlaylistCatalogViewModel
     @State private var tab: StartTab = .library
 
     var body: some View {
@@ -33,22 +34,14 @@ struct StartPageView: View {
             case .library:
                 LibraryView(viewModel: library)
             case .playlists:
-                playlistsPlaceholder
+                PlaylistCatalogView(viewModel: catalog)
             }
         }
         .frame(minWidth: 1040, minHeight: 680)
-    }
-
-    private var playlistsPlaceholder: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "music.note.list")
-                .font(.system(size: 34))
-                .foregroundStyle(.secondary)
-            Text("Playlists")
-                .font(.title3.weight(.semibold))
-            Text("Your Playlist catalog will appear here.")
-                .foregroundStyle(.secondary)
+        .onChange(of: tab) { _, newTab in
+            if newTab == .playlists {
+                catalog.reload()
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -353,6 +353,7 @@ final class LibraryViewModel: ObservableObject {
 
     /// Task 7 attaches the Track Inspector here without restructuring Library.
     var onOpenInspector: ((UUID, TrackInspectorFocus) -> Void)?
+    var onPlaylistsChanged: (() -> Void)?
 
     let repository: LibraryRepository
     let playlistRepository: PlaylistRepository
@@ -562,39 +563,9 @@ final class LibraryViewModel: ObservableObject {
     func addToPlaylist(trackIDs: [UUID], playlistID: UUID) {
         guard !trackIDs.isEmpty else { return }
         do {
-            var snapshot = try playlistRepository.loadSnapshot(playlistID: playlistID)
-            var entries = snapshot.entries.sorted { lhs, rhs in
-                if lhs.position != rhs.position { return lhs.position < rhs.position }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }
-            let insertionIndex: Int
-            if let lastMain = entries.lastIndex(where: { $0.role == .main }) {
-                insertionIndex = lastMain + 1
-            } else if let firstWalkOut = entries.firstIndex(where: { $0.role == .walkOut }) {
-                insertionIndex = firstWalkOut
-            } else {
-                insertionIndex = entries.count
-            }
-            let newEntries = trackIDs.map { trackID in
-                PlaylistEntry(
-                    id: UUID(),
-                    playlistID: playlistID,
-                    trackID: trackID,
-                    role: .main,
-                    position: 0,
-                    titleOverride: nil,
-                    subtitle: "",
-                    brief: "",
-                    join: .crossfade1s
-                )
-            }
-            entries.insert(contentsOf: newEntries, at: insertionIndex)
-            for index in entries.indices {
-                entries[index].position = index
-            }
-            snapshot.entries = entries
-            try playlistRepository.saveSnapshot(snapshot)
+            try playlistRepository.appendMainTracks(trackIDs: trackIDs, playlistID: playlistID)
             refresh()
+            onPlaylistsChanged?()
         } catch {
             errorMessage = "Could not add Tracks to Playlist: \(error.localizedDescription)"
         }
