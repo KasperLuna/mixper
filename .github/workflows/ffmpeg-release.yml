@@ -47,16 +47,31 @@ jobs:
             echo "Tag $REF_NAME does not match version $version" >&2
             exit 1
           fi
+          case "$version" in
+            9.1)
+              source_sha256="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
+              ;;
+            *)
+              echo "No pinned SHA-256 for FFmpeg ${version}; add it to the version pin map in this workflow before building." >&2
+              exit 1
+              ;;
+          esac
           {
             echo "FFMPEG_VERSION=$version"
             echo "RELEASE_TAG=$tag"
             echo "SOURCE_TARBALL=https://ffmpeg.org/releases/ffmpeg-${version}.tar.xz"
+            echo "SOURCE_SHA256=$source_sha256"
           } >> "$GITHUB_ENV"
 
-      - name: Download FFmpeg source
+      - name: Download and verify FFmpeg source
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 --retry-delay 5 -o ffmpeg-source.tar.xz "$SOURCE_TARBALL"
+          actual_sha256="$(shasum -a 256 ffmpeg-source.tar.xz | awk '{print $1}')"
+          if [ "$actual_sha256" != "$SOURCE_SHA256" ]; then
+            echo "FFmpeg ${FFMPEG_VERSION} source tarball SHA-256 mismatch: expected ${SOURCE_SHA256}, got ${actual_sha256}" >&2
+            exit 1
+          fi
           mkdir -p build/src
           tar -xf ffmpeg-source.tar.xz -C build/src --strip-components=1
 
