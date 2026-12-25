@@ -267,7 +267,7 @@ private struct TracklistRowView: View {
                 }
             }
             Spacer(minLength: 4)
-            Text(PlaylistTransportStrip.formatDuration(row.effectiveDuration))
+            Text(EditTopBand.formatDuration(row.effectiveDuration))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
@@ -296,7 +296,7 @@ private struct TracklistRowView: View {
         } else if !row.subtitle.isEmpty {
             parts.append(row.subtitle)
         }
-        parts.append("effective \(PlaylistTransportStrip.formatDuration(row.effectiveDuration))")
+        parts.append("effective \(EditTopBand.formatDuration(row.effectiveDuration))")
         if let gain = row.autoGainDB {
             parts.append("auto gain \(String(format: "%+.1f", gain)) dB")
         }

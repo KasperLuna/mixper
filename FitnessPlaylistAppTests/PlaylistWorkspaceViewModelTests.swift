@@ -34,6 +34,11 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         }
     }
 
+    private struct FakeOutputProvider: LiveOutputProviding {
+        let info: LiveOutputInfo
+        func currentOutput() -> LiveOutputInfo { info }
+    }
+
     private struct Environment {
         let store: LibraryStore
         let importer: Importer
@@ -149,7 +154,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         playlistID: UUID,
         environment: Environment,
         engine: PlaybackControlling? = nil,
-        analysisMonitor: AnalysisMonitor? = nil
+        analysisMonitor: AnalysisMonitor? = nil,
+        outputProvider: LiveOutputProviding = SystemOutputDeviceProvider()
     ) -> PlaylistWorkspaceViewModel {
         PlaylistWorkspaceViewModel(
             playlistID: playlistID,
@@ -157,7 +163,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
             repository: environment.libraryRepository,
             playlistRepository: environment.playlistRepository,
             analysisMonitor: analysisMonitor,
-            playbackEngine: engine ?? PlaybackEngine()
+            playbackEngine: engine ?? PlaybackEngine(),
+            outputProvider: outputProvider
         )
     }
 
@@ -207,6 +214,17 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
     }
 
     // MARK: - Tests
+
+    func testWorkspacePublishesCurrentOutputDevice() throws {
+        let env = try makeEnvironment()
+        let provider = FakeOutputProvider(info: LiveOutputInfo(name: "Test Speakers", kind: .wired))
+        let vm = makeViewModel(
+            playlistID: try env.playlistRepository.createPlaylist(name: "Class").id,
+            environment: env,
+            outputProvider: provider
+        )
+        XCTAssertEqual(vm.output.name, "Test Speakers")
+    }
 
     func testLoadAndSelectEntry() throws {
         let env = try makeEnvironment()

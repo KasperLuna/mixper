@@ -4,6 +4,7 @@ import Combine
 
 struct PlaylistWorkspaceView: View {
     @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    @StateObject private var layout = WorkspaceLayoutStore()
     var onBack: (() -> Void)? = nil
     var onShowInFinder: ((Track) -> Void)? = nil
     var onLocateTrack: ((UUID) -> Void)? = nil
@@ -51,16 +52,10 @@ struct PlaylistWorkspaceView: View {
 
     private var editWorkspace: some View {
         VStack(spacing: 0) {
-            PlaylistTransportStrip(
+            EditTopBand(
                 viewModel: viewModel,
-                isPlaying: isPlaying,
-                playheadProgress: playheadProgress,
-                classRemainingSeconds: classRemainingSeconds,
+                layout: layout,
                 onBack: onBack,
-                onTogglePlayPause: onTogglePlayPause,
-                onPrevious: onPrevious,
-                onNext: onNext,
-                onScrub: onScrub,
                 onModeChange: onModeChange
             )
             Divider()
@@ -74,10 +69,19 @@ struct PlaylistWorkspaceView: View {
                     onLocateTrack: onLocateTrack,
                     onShowTrackInfo: onShowTrackInfo
                 )
-                .frame(width: 300)
-                Divider()
+                .frame(width: layout.sidebarWidth)
+                WorkspaceResizeHandle(
+                    axis: .width,
+                    value: layout.sidebarWidth,
+                    range: WorkspaceLayoutStore.sidebarWidthRange
+                ) { newValue in
+                    layout.sidebarWidth = newValue
+                }
                 mainArea
             }
+        }
+        .onAppear {
+            viewModel.refreshOutput()
         }
     }
 
@@ -104,11 +108,9 @@ struct PlaylistWorkspaceView: View {
                     if viewModel.track(for: entryID)?.status != .present {
                         tombstoneBanner
                     }
-                    WorkspaceWaveformPanel(viewModel: viewModel, entryID: entryID)
                     AnnotationListView(viewModel: viewModel, entryID: entryID)
                 } else {
                     emptySelection
-                    waveformSlot
                 }
             }
             .padding(20)
@@ -179,28 +181,6 @@ struct PlaylistWorkspaceView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var waveformSlot: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(nsColor: .controlBackgroundColor))
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.secondary.opacity(0.22))
-            VStack(spacing: 6) {
-                Image(systemName: "waveform")
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                Text("Waveform")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(minHeight: 150, idealHeight: 170)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Waveform")
-    }
-
     private func titleBinding(for entryID: UUID) -> Binding<String> {
         Binding(
             get: { viewModel.presentation(for: entryID)?.title ?? "" },
@@ -248,113 +228,6 @@ struct PlaylistWorkspaceView: View {
     }
 }
 
-
-// MARK: - Waveform annotation workflow
-
-struct WorkspaceWaveformPanel: View {
-    @ObservedObject var viewModel: PlaylistWorkspaceViewModel
-    @ObservedObject var waveformEditor: WaveformEditorViewModel
-    let entryID: UUID
-
-    init(viewModel: PlaylistWorkspaceViewModel, entryID: UUID) {
-        self.viewModel = viewModel
-        self._waveformEditor = ObservedObject(wrappedValue: viewModel.waveformEditor)
-        self.entryID = entryID
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("Waveform")
-                    .font(.headline)
-                if !waveformEditor.isWaveformReady {
-                    Label("Waveform pending", systemImage: "hourglass")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if waveformEditor.selection != nil {
-                    Button("Clear Selection") {
-                        viewModel.dismissWaveformPopover(clearSelection: true)
-                    }
-                    .buttonStyle(.link)
-                    .accessibilityLabel("Clear waveform selection")
-                }
-                Button {
-                    viewModel.presentCueAtPlayhead()
-                } label: {
-                    Label("Add cue at playhead", systemImage: "plus.circle")
-                }
-                .disabled(!viewModel.canAnnotateWaveform)
-                .help("Add a point Cue at the Source Time playhead")
-                .accessibilityLabel("Add cue at playhead")
-            }
-
-            GeometryReader { proxy in
-                ZStack(alignment: .topLeading) {
-                    WaveformEditorView(viewModel: waveformEditor) { hit in
-                        guard viewModel.canAnnotateWaveform else { return }
-                        viewModel.handleWaveformHit(hit)
-                    }
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Color.secondary.opacity(0.25))
-                    )
-
-                    if !waveformEditor.isWaveformReady {
-                        waveformPendingOverlay
-                            .frame(width: proxy.size.width, height: proxy.size.height)
-                    }
-
-                    if let popover = viewModel.waveformPopover {
-                        let width: CGFloat = 300
-                        let anchorX = CGFloat(viewModel.waveformPopoverAnchorNormalizedX) * proxy.size.width
-                        let maxX = max(proxy.size.width - width - 8, 8)
-                        let x = min(max(anchorX - width / 2, 8), maxX)
-                        WorkspaceWaveformPopoverView(viewModel: viewModel, popover: popover)
-                            .id(popover.id)
-                            .frame(width: width)
-                            .offset(x: x, y: 10)
-                            .zIndex(2)
-                    }
-                }
-            }
-            .frame(height: 190)
-            .onReceive(waveformEditor.$selectionPopover) { request in
-                viewModel.presentSelectionPopover(request)
-            }
-
-            if waveformEditor.isWaveformReady {
-                Text("Drag across the waveform to select a range for a Cue, Segment, or Edit. Click to move the playhead; click a marker or band to select it.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Waveform pending analysis. Annotation actions wait for usable waveform peaks.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var waveformPendingOverlay: some View {
-        VStack(spacing: 6) {
-            ProgressView()
-                .controlSize(.small)
-            Text("Waveform pending")
-                .font(.callout.weight(.semibold))
-            Text("Annotation actions are disabled until analysis finishes.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Waveform pending analysis. Annotation actions disabled.")
-    }
-}
 
 struct WorkspaceWaveformPopoverView: View {
     @ObservedObject var viewModel: PlaylistWorkspaceViewModel

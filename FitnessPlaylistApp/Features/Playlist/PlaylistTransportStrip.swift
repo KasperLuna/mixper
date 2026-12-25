@@ -31,28 +31,65 @@ struct WorkspaceGlyphButton: View {
     }
 }
 
-struct PlaylistTransportStrip: View {
+struct EditTopBand: View {
     @ObservedObject var viewModel: PlaylistWorkspaceViewModel
-    var isPlaying: Bool = false
-    var playheadProgress: Double = 0
-    var classRemainingSeconds: Double? = nil
+    @ObservedObject var layout: WorkspaceLayoutStore
     var onBack: (() -> Void)? = nil
-    var onTogglePlayPause: (() -> Void)? = nil
-    var onPrevious: (() -> Void)? = nil
-    var onNext: (() -> Void)? = nil
-    var onScrub: ((Double) -> Void)? = nil
     var onModeChange: ((WorkspaceMode) -> Void)? = nil
 
     var body: some View {
+        WorkspaceTopBand(
+            height: $layout.topBandHeight,
+            background: Color(nsColor: .controlBackgroundColor)
+        ) {
+            VStack(spacing: 4) {
+                headerRow
+                mainRow
+                metaRow
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 6)
+        }
+        .onReceive(Self.ticker) { _ in
+            guard viewModel.editPreview.isPlaying else { return }
+            viewModel.editPreview.tickPosition()
+        }
+    }
+
+    private static let ticker = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
+
+    // MARK: - Rows
+
+    private var headerRow: some View {
         HStack(spacing: 8) {
             backButton
             Text(playlistTitle)
                 .font(.headline)
                 .lineLimit(1)
-                .frame(maxWidth: 190, alignment: .leading)
+                .frame(maxWidth: 220, alignment: .leading)
                 .help(playlistTitle)
                 .accessibilityLabel("Playlist \(playlistTitle)")
+            Spacer(minLength: 8)
+            ModeSwitch(mode: viewModel.mode) { newMode in
+                viewModel.requestMode(newMode)
+                onModeChange?(viewModel.mode)
+            }
+        }
+        .frame(height: 28)
+    }
 
+    private var mainRow: some View {
+        HStack(spacing: 8) {
+            controlColumn
+            waveformBox
+            waveformActions
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    private var controlColumn: some View {
+        HStack(spacing: 2) {
             WorkspaceGlyphButton(
                 systemName: "arrow.uturn.backward",
                 label: "Undo",
@@ -76,23 +113,17 @@ struct PlaylistTransportStrip: View {
                 label: "Previous Track",
                 helpText: "Select the previous Track without playing"
             ) {
-                if let onPrevious {
-                    onPrevious()
-                } else {
-                    viewModel.selectPreviousEntry()
-                }
+                viewModel.selectPreviousEntry()
             }
 
             WorkspaceGlyphButton(
-                systemName: displayIsPlaying ? "pause.fill" : "play.fill",
-                label: displayIsPlaying ? "Pause" : "Play",
-                helpText: displayIsPlaying ? "Pause preview" : "Play preview from the playhead"
+                systemName: viewModel.editPreview.isPlaying ? "pause.fill" : "play.fill",
+                label: viewModel.editPreview.isPlaying ? "Pause" : "Play",
+                helpText: viewModel.editPreview.isPlaying
+                    ? "Pause preview"
+                    : "Play preview from the playhead"
             ) {
-                if let onTogglePlayPause {
-                    onTogglePlayPause()
-                } else {
-                    viewModel.editPreview.togglePlay()
-                }
+                viewModel.editPreview.togglePlay()
             }
 
             WorkspaceGlyphButton(
@@ -100,52 +131,107 @@ struct PlaylistTransportStrip: View {
                 label: "Next Track",
                 helpText: "Select the next Track without playing"
             ) {
-                if let onNext {
-                    onNext()
-                } else {
-                    viewModel.selectNextEntry()
+                viewModel.selectNextEntry()
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var waveformBox: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .topLeading) {
+                SharedWaveformPanel(
+                    editor: viewModel.waveformEditor,
+                    isInteractive: viewModel.mode == .edit,
+                    placeholderText: "Select a Track",
+                    onSelectHit: { hit in
+                        guard viewModel.canAnnotateWaveform else { return }
+                        viewModel.handleWaveformHit(hit)
+                    }
+                )
+                .frame(width: proxy.size.width, height: proxy.size.height)
+
+                if let popover = viewModel.waveformPopover {
+                    let width: CGFloat = 300
+                    let anchorX = CGFloat(viewModel.waveformPopoverAnchorNormalizedX) * proxy.size.width
+                    let maxX = max(proxy.size.width - width - 8, 8)
+                    let x = min(max(anchorX - width / 2, 8), maxX)
+                    WorkspaceWaveformPopoverView(viewModel: viewModel, popover: popover)
+                        .id(popover.id)
+                        .frame(width: width)
+                        .offset(x: x, y: 10)
+                        .zIndex(2)
                 }
             }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onReceive(viewModel.waveformEditor.$selectionPopover) { request in
+            viewModel.presentSelectionPopover(request)
+        }
+    }
 
-            TransportScrubber(progress: displayProgress, onScrub: handleScrub)
+    private var waveformActions: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                viewModel.presentCueAtPlayhead()
+            } label: {
+                Label("Add cue at playhead", systemImage: "plus.circle")
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            .disabled(!viewModel.canAnnotateWaveform)
+            .help("Add a point Cue at the Source Time playhead")
+            .accessibilityLabel("Add cue at playhead")
 
-            classRemainingView
-
-            ModeSwitch(mode: viewModel.mode) { newMode in
-                viewModel.requestMode(newMode)
-                onModeChange?(viewModel.mode)
+            if viewModel.waveformEditor.selection != nil {
+                Button("Clear selection") {
+                    viewModel.dismissWaveformPopover(clearSelection: true)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                .accessibilityLabel("Clear waveform selection")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .onReceive(Self.ticker) { _ in
-            guard viewModel.editPreview.isPlaying else { return }
-            viewModel.editPreview.tickPosition()
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(minWidth: 120, alignment: .leading)
+    }
+
+    private var metaRow: some View {
+        HStack(spacing: 8) {
+            Text("\(Self.formatDuration(clampedRemaining)) remaining")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .help("Class time remaining")
+                .accessibilityLabel("Class time remaining \(Self.formatDuration(clampedRemaining))")
+            Spacer(minLength: 8)
+            outputBadge
         }
+        .frame(height: 18)
     }
 
-    private static let ticker = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
-
-    private var displayIsPlaying: Bool {
-        onTogglePlayPause == nil ? viewModel.editPreview.isPlaying : isPlaying
-    }
-
-    private var displayProgress: Double {
-        if onScrub != nil { return playheadProgress }
-        let preview = viewModel.editPreview
-        guard preview.duration > 0 else { return 0 }
-        return min(max(preview.effectivePosition / preview.duration, 0), 1)
-    }
-
-    private func handleScrub(_ fraction: Double) {
-        if let onScrub {
-            onScrub(fraction)
-        } else {
-            let preview = viewModel.editPreview
-            preview.seek(effectiveTime: fraction * preview.duration)
+    private var outputBadge: some View {
+        let output = viewModel.output
+        return HStack(spacing: 4) {
+            Image(systemName: output.isWireless ? "exclamationmark.triangle.fill" : "cable.connector")
+                .font(.caption2)
+                .foregroundStyle(output.isWireless ? Color.orange : Color.secondary)
+                .accessibilityHidden(true)
+            Text(output.name)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+            Text("· \(output.latencyClass)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .help("Output: \(output.name) · \(output.latencyClass)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Output \(output.name), \(output.latencyClass)")
     }
+
+    // MARK: - Helpers
 
     private var playlistTitle: String {
         let name = viewModel.snapshot.playlist.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -158,9 +244,9 @@ struct PlaylistTransportStrip: View {
         } label: {
             Label("Back to Playlists", systemImage: "chevron.left")
                 .labelStyle(.titleAndIcon)
-                .font(.callout.weight(.medium))
-                .padding(.horizontal, 8)
-                .frame(minHeight: 44)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 6)
+                .frame(minHeight: 28)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -168,27 +254,11 @@ struct PlaylistTransportStrip: View {
         .accessibilityLabel("Back to Playlists")
     }
 
-    private var classRemainingView: some View {
-        let remaining = clampedRemaining
-        return VStack(alignment: .trailing, spacing: 0) {
-            Text(Self.formatDuration(remaining))
-                .font(.callout.weight(.semibold).monospacedDigit())
-            Text("remaining")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .frame(minWidth: 58, alignment: .trailing)
-        .help("Class time remaining")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Class time remaining \(Self.formatDuration(remaining))")
-    }
-
     private var clampedRemaining: Double {
-        let value = classRemainingSeconds
-            ?? viewModel.classRemaining(
-                for: viewModel.selectedEntryID,
-                effectivePosition: viewModel.editPreview.effectivePosition
-            )
+        let value = viewModel.classRemaining(
+            for: viewModel.selectedEntryID,
+            effectivePosition: viewModel.editPreview.effectivePosition
+        )
         guard value.isFinite else { return 0 }
         return max(value, 0)
     }
@@ -196,50 +266,6 @@ struct PlaylistTransportStrip: View {
     static func formatDuration(_ seconds: Double) -> String {
         let total = max(0, Int(seconds.rounded()))
         return String(format: "%d:%02d", total / 60, total % 60)
-    }
-}
-
-private struct TransportScrubber: View {
-    let progress: Double
-    let onScrub: ((Double) -> Void)?
-
-    var body: some View {
-        GeometryReader { proxy in
-            let fraction = clampedProgress
-            let width = max(proxy.size.width, 1)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.22))
-                    .frame(height: 6)
-                Capsule()
-                    .fill(Color.accentColor)
-                    .frame(width: width * fraction, height: 6)
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 12, height: 12)
-                    .offset(x: max(width * fraction - 6, 0))
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        guard let onScrub else { return }
-                        let raw = value.location.x / width
-                        onScrub(Double(min(max(raw, 0), 1)))
-                    }
-            )
-        }
-        .frame(minWidth: 120, minHeight: 44)
-        .accessibilityElement()
-        .accessibilityLabel("Playback scrubber")
-        .accessibilityValue("\(Int((clampedProgress * 100).rounded()))%")
-        .help("Waveform scrubber")
-    }
-
-    private var clampedProgress: Double {
-        guard progress.isFinite else { return 0 }
-        return min(max(progress, 0), 1)
     }
 }
 
@@ -253,7 +279,7 @@ private struct ModeSwitch: View {
             button(.live, title: "Live", systemName: "play.circle")
         }
         .padding(2)
-        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
         .help("Switch between Edit Mode and Live")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Edit or Live mode")
@@ -276,14 +302,14 @@ private struct ModeSwitch: View {
                     .font(.caption.weight(selected ? .bold : .medium))
             }
             .padding(.horizontal, 8)
-            .frame(minWidth: 58, minHeight: 44)
+            .frame(minWidth: 54, minHeight: 26)
             .contentShape(Rectangle())
             .background(
                 selected ? Color.accentColor.opacity(0.22) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 7)
+                in: RoundedRectangle(cornerRadius: 6)
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: 6)
                     .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1)
             }
             .foregroundStyle(Color.primary)

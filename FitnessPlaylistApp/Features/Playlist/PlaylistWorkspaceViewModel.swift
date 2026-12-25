@@ -249,6 +249,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             if mode != .edit {
                 editPreview.pause()
             }
+            if mode == .edit {
+                refreshOutput()
+            }
             syncWaveformEditor()
             onModeChanged?(mode)
         }
@@ -259,6 +262,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     @Published private(set) var selectedAnnotation: WorkspaceAnnotationSelection?
     @Published private(set) var preflightDialog: PlaylistPreflightDialog?
     @Published private(set) var liveViewModel: LiveViewModel?
+    @Published private(set) var output: LiveOutputInfo = LiveOutputInfo()
 
     let waveformEditor: WaveformEditorViewModel
     let editPreview: EditPreviewController
@@ -280,6 +284,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private let playlistRepository: PlaylistRepository
     private let analysisStore: LibraryAnalysisStore
     private let playbackEngine: PlaybackControlling
+    private let outputProvider: LiveOutputProviding
     private let liveSessionFactory: LiveSessionFactory?
     private var analysesByTrack: [UUID: AudioAnalysis] = [:]
     private var beatsByTrack: [UUID: [Beat]] = [:]
@@ -306,7 +311,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         analysisMonitor: AnalysisMonitor? = nil,
         waveformAvailabilityPublisher: AnyPublisher<Void, Never>? = nil,
         playbackEngine: PlaybackControlling = PlaybackEngine(),
-        liveSessionFactory: LiveSessionFactory? = nil
+        liveSessionFactory: LiveSessionFactory? = nil,
+        outputProvider: LiveOutputProviding = SystemOutputDeviceProvider()
     ) {
         self.playlistID = playlistID
         self.store = store
@@ -314,6 +320,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         self.playlistRepository = playlistRepository
         self.analysisStore = LibraryAnalysisStore(store: store)
         self.playbackEngine = playbackEngine
+        self.outputProvider = outputProvider
         self.liveSessionFactory = liveSessionFactory
         self.waveformEditor = WaveformEditorViewModel(interactionMode: .playlist)
         self.editPreview = EditPreviewController(engine: playbackEngine)
@@ -342,6 +349,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         snapshot = canonicalized(snapshot, loadSegments: true)
         selectedEntryID = nil
         mode = .edit
+        refreshOutput()
         syncWaveformEditor()
         previewCancellable = editPreview.objectWillChange.sink { [weak self] _ in
             Task { @MainActor in
@@ -1795,6 +1803,10 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     // MARK: - Derived state
+
+    func refreshOutput() {
+        output = outputProvider.currentOutput()
+    }
 
     func presentation(for entryID: UUID) -> PlaylistEntryPresentation? {
         guard let entry = snapshot.entries.first(where: { $0.id == entryID }) else { return nil }
