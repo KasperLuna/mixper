@@ -19,7 +19,7 @@ struct SharedWaveformPanel: View {
             if let unavailableMessage {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(MixperColors.warning.foreground.color)
                         .accessibilityHidden(true)
                     Text(unavailableMessage)
                         .font(.callout.weight(.semibold))

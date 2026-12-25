@@ -24,7 +24,7 @@ struct ReAddCopyPromptView: View {
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(MixperColors.warning.foreground.color)
                 .fixedSize(horizontal: false, vertical: true)
             }
             Divider()

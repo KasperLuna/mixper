@@ -27,9 +27,10 @@ struct PlaylistCatalogView: View {
                 if let notice = viewModel.addNotice {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(MixperColors.info.foreground.color)
                         Text(notice)
                             .font(.caption)
+                            .foregroundStyle(MixperColors.info.foreground.color)
                         Spacer()
                         Button("Dismiss") {
                             viewModel.dismissAddNotice()
@@ -38,7 +39,7 @@ struct PlaylistCatalogView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 6)
-                    .background(Color.blue.opacity(0.08))
+                    .background(MixperColors.info.surface.color)
                 }
                 if viewModel.cards.isEmpty {
                     emptyState(proxy: proxy)
@@ -225,14 +226,15 @@ struct PlaylistCatalogView: View {
     private func errorBanner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(MixperColors.error.foreground.color)
             Text(message)
                 .font(.caption.weight(.semibold))
+                .foregroundStyle(MixperColors.error.foreground.color)
                 .textSelection(.enabled)
             Spacer(minLength: 8)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.1))
+        .background(MixperColors.error.surface.color)
     }
 }

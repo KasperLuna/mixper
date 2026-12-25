@@ -575,28 +575,41 @@ struct AppShellView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let launchJournalError = shell.launchJournalError {
-                launchBanner(launchJournalError, systemImage: "exclamationmark.triangle.fill")
+                launchBanner(
+                    launchJournalError,
+                    systemImage: "exclamationmark.triangle.fill",
+                    palette: MixperColors.error
+                )
             }
             if let launchRestoreNotice = shell.launchRestoreNotice {
-                launchBanner(launchRestoreNotice, systemImage: "info.circle.fill")
+                launchBanner(
+                    launchRestoreNotice,
+                    systemImage: "info.circle.fill",
+                    palette: MixperColors.info
+                )
             }
             content
         }
     }
 
-    private func launchBanner(_ message: String, systemImage: String) -> some View {
+    private func launchBanner(
+        _ message: String,
+        systemImage: String,
+        palette: StatusColors
+    ) -> some View {
         HStack(spacing: 8) {
             Image(systemName: systemImage)
-                .foregroundStyle(.orange)
+                .foregroundStyle(palette.foreground.color)
                 .accessibilityHidden(true)
             Text(message)
                 .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.foreground.color)
                 .textSelection(.enabled)
             Spacer(minLength: 8)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.12))
+        .background(palette.surface.color)
     }
 
     private var content: some View {
@@ -605,9 +618,10 @@ struct AppShellView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 32))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(MixperColors.error.foreground.color)
                     Text(errorMessage)
                         .font(.headline)
+                        .foregroundStyle(MixperColors.error.foreground.color)
                         .multilineTextAlignment(.center)
                 }
                 .padding(40)

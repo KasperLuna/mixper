@@ -138,29 +138,33 @@ struct TrackInspectorView: View {
     private func sharedHint(_ text: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "arrow.triangle.branch")
-                .foregroundStyle(.orange)
+                .foregroundStyle(MixperColors.warning.foreground.color)
             Text(text)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(10)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            MixperColors.warning.surface.color,
+            in: RoundedRectangle(cornerRadius: 8)
+        )
         .accessibilityElement(children: .combine)
     }
 
     private func errorBanner(_ message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(MixperColors.error.foreground.color)
             Text(message)
                 .font(.caption)
+                .foregroundStyle(MixperColors.error.foreground.color)
                 .textSelection(.enabled)
             Spacer()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.1))
+        .background(MixperColors.error.surface.color)
     }
 
     // MARK: - Metadata
@@ -320,12 +324,12 @@ struct TrackInspectorView: View {
                     if viewModel.isOctaveAmbiguous {
                         Label("Octave ambiguous", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(MixperColors.warning.foreground.color)
                     }
                     if viewModel.isLowConfidence {
                         Label("Low confidence — verify or correct", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(MixperColors.warning.foreground.color)
                     }
                 }
                 Spacer()
@@ -420,7 +424,7 @@ struct TrackInspectorView: View {
                                 .foregroundStyle(.secondary)
                             Text(String(format: "%.1f LU", shortfall))
                                 .monospacedDigit()
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(MixperColors.warning.foreground.color)
                         }
                     }
                     if viewModel.analysis?.peakLimited == true {
@@ -428,7 +432,7 @@ struct TrackInspectorView: View {
                             Text("Peak limited")
                                 .foregroundStyle(.secondary)
                             Label("Capped by true-peak ceiling", systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(MixperColors.warning.foreground.color)
                         }
                     }
                 }

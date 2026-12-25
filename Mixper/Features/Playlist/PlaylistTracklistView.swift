@@ -291,7 +291,7 @@ private struct TracklistRowView: View {
         HStack(spacing: 8) {
             if row.isUnavailable {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(MixperColors.warning.foreground.color)
                     .accessibilityHidden(true)
             } else if isSelected {
                 Image(systemName: "checkmark.circle.fill")
@@ -306,7 +306,7 @@ private struct TracklistRowView: View {
                 if row.isUnavailable {
                     Text(row.cautionText ?? "Unavailable")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(MixperColors.warning.foreground.color)
                 }
                 if !row.subtitle.isEmpty {
                     Text(row.subtitle)

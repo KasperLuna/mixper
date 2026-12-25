@@ -361,7 +361,7 @@ struct LibraryView: View {
                     if monitor.snapshot.failed > 0 {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(MixperColors.error.foreground.color)
                             .help("\(monitor.snapshot.failed) failed analysis job(s)")
                     }
                 }
@@ -428,16 +428,22 @@ struct LibraryView: View {
     @ViewBuilder
     private var banners: some View {
         if let message = viewModel.errorMessage {
-            banner(icon: "exclamationmark.triangle.fill", color: .orange, title: message, lines: []) {
+            banner(
+                icon: "exclamationmark.triangle.fill",
+                palette: MixperColors.error,
+                title: message,
+                lines: []
+            ) {
                 EmptyView()
             }
         }
         if let notice = viewModel.addNotice {
             HStack(spacing: 8) {
                 Image(systemName: "info.circle.fill")
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(MixperColors.info.foreground.color)
                 Text(notice)
                     .font(.caption)
+                    .foregroundStyle(MixperColors.info.foreground.color)
                 Spacer()
                 Button("Dismiss") {
                     viewModel.dismissAddNotice()
@@ -446,12 +452,12 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
-            .background(Color.blue.opacity(0.08))
+            .background(MixperColors.info.surface.color)
         }
         if let summary = viewModel.lastImportSummary, summary.hasFailures {
             banner(
                 icon: "exclamationmark.triangle.fill",
-                color: .orange,
+                palette: MixperColors.error,
                 title: "Some files could not be imported",
                 lines: summary.failureLines
             ) {
@@ -465,17 +471,18 @@ struct LibraryView: View {
 
     private func banner<Accessory: View>(
         icon: String,
-        color: Color,
+        palette: StatusColors,
         title: String,
         lines: [String],
         @ViewBuilder accessory: () -> Accessory
     ) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: icon)
-                .foregroundStyle(color)
+                .foregroundStyle(palette.foreground.color)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.foreground.color)
                 ForEach(lines, id: \.self) { line in
                     Text(line)
                         .font(.caption)
@@ -488,7 +495,7 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(color.opacity(0.1))
+        .background(palette.surface.color)
     }
 
     private var emptyState: some View {
@@ -951,11 +958,11 @@ private struct TitleCell: View {
             } else if row.isUnavailable || row.isMissingFile {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(MixperColors.warning.foreground.color)
                     .help("File unavailable — use Locate…")
                 Text("Unavailable")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(MixperColors.warning.foreground.color)
             }
             Spacer(minLength: 24)
         }
@@ -1164,7 +1171,7 @@ private struct InlineBPMCell: View {
             if row.isLowConfidence {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(MixperColors.warning.foreground.color)
                     .help("Low-confidence BPM — correct inline or in Track Inspector")
             }
             if row.analysis?.bpmLocked == true {
@@ -1174,12 +1181,13 @@ private struct InlineBPMCell: View {
                     .help("Manual BPM lock")
             }
             if let match {
+                let palette = matchPalette(match)
                 Text(matchLabel(match))
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
-                    .background(matchColor(match).opacity(0.16), in: Capsule())
-                    .foregroundStyle(matchColor(match))
+                    .background(palette.surface.color, in: Capsule())
+                    .foregroundStyle(palette.foreground.color)
                     .help("BPM-band match")
             }
         }
@@ -1216,10 +1224,10 @@ private struct InlineBPMCell: View {
         }
     }
 
-    private func matchColor(_ match: BeatGrid.FixedBandMatch) -> Color {
+    private func matchPalette(_ match: BeatGrid.FixedBandMatch) -> StatusColors {
         switch match {
-        case .exact: return .green
-        case .halved, .doubled: return .orange
+        case .exact: return MixperColors.success
+        case .halved, .doubled: return MixperColors.warning
         }
     }
 }
@@ -1233,10 +1241,10 @@ private struct AnalysisCell: View {
             if let reason = row.failureReason {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(MixperColors.error.foreground.color)
                 Text("Failed")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(MixperColors.error.foreground.color)
                     .help(reason)
                 Button("Retry", action: onRetry)
                     .controlSize(.mini)
@@ -1256,9 +1264,9 @@ private struct AnalysisCell: View {
     }
 
     private var statusColor: Color {
-        if row.isLowConfidence { return .orange }
+        if row.isLowConfidence { return MixperColors.warning.foreground.color }
         if row.analysisJob?.state == .queued || row.analysisJob?.state == .running {
-            return .blue
+            return MixperColors.info.foreground.color
         }
         if row.analysis == nil { return .secondary }
         return .primary

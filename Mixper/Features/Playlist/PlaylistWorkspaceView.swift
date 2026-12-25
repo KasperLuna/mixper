@@ -81,9 +81,10 @@ struct PlaylistWorkspaceView: View {
             if let notice = viewModel.addNotice {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle.fill")
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(MixperColors.info.foreground.color)
                     Text(notice)
                         .font(.caption)
+                        .foregroundStyle(MixperColors.info.foreground.color)
                     Spacer()
                     Button("Dismiss") {
                         viewModel.dismissAddNotice()
@@ -92,7 +93,7 @@ struct PlaylistWorkspaceView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(Color.blue.opacity(0.08))
+                .background(MixperColors.info.surface.color)
             }
             HStack(spacing: 0) {
                 PlaylistTracklistView(
@@ -137,15 +138,16 @@ struct PlaylistWorkspaceView: View {
     private func errorBanner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(MixperColors.error.foreground.color)
             Text(message)
                 .font(.caption.weight(.semibold))
+                .foregroundStyle(MixperColors.error.foreground.color)
                 .textSelection(.enabled)
             Spacer(minLength: 8)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.1))
+        .background(MixperColors.error.surface.color)
     }
 
     private var mainArea: some View {
@@ -214,11 +216,11 @@ struct PlaylistWorkspaceView: View {
     private var tombstoneBanner: some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(MixperColors.warning.foreground.color)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Unavailable")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(MixperColors.warning.foreground.color)
                 Text("This Track is unavailable. Its Cues and Edits are preserved until you remove the entry or relink the Track.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -226,7 +228,10 @@ struct PlaylistWorkspaceView: View {
             Spacer(minLength: 0)
         }
         .padding(10)
-        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            MixperColors.warning.surface.color,
+            in: RoundedRectangle(cornerRadius: 8)
+        )
         .accessibilityElement(children: .combine)
     }
 
@@ -712,7 +717,7 @@ struct PlaylistPreflightDialogView: View {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.title2)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(MixperColors.warning.foreground.color)
                     .accessibilityHidden(true)
                 Text(dialog.title)
                     .font(.title2.weight(.bold))
@@ -771,15 +776,23 @@ struct PlaylistPreflightDialogView: View {
             Spacer(minLength: 8)
             Text(row.cautionText)
                 .font(.caption.weight(.bold))
+                .foregroundStyle(MixperColors.warning.foreground.color)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(Color.orange.opacity(0.18), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.orange.opacity(0.55)))
+                .background(MixperColors.warning.surface.color, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        MixperColors.warning.foreground.color.opacity(0.35)
+                    )
+                )
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(minHeight: 44, alignment: .leading)
-        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            MixperColors.warning.surface.color,
+            in: RoundedRectangle(cornerRadius: 8)
+        )
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(row.title), \(row.roleLabel), \(row.cautionText)")
     }

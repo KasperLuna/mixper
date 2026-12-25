@@ -110,9 +110,9 @@ struct PlaylistCardView: View {
             if card.hasUnavailable {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(MixperColors.warning.foreground.color)
                     Text("Unavailable Tracks")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(MixperColors.warning.foreground.color)
                 }
                 .font(.caption.weight(.semibold))
                 .accessibilityElement(children: .combine)

@@ -21,10 +21,10 @@ struct AnalysisQueuePopover: View {
             }
 
             HStack(spacing: 14) {
-                countBadge("Active", monitor.snapshot.active, color: .blue)
+                countBadge("Active", monitor.snapshot.active, color: MixperColors.info.foreground.color)
                 countBadge("Queued", monitor.snapshot.queued, color: .secondary)
-                countBadge("Failed", monitor.snapshot.failed, color: .red)
-                countBadge("Completed", monitor.snapshot.completedCount, color: .green)
+                countBadge("Failed", monitor.snapshot.failed, color: MixperColors.error.foreground.color)
+                countBadge("Completed", monitor.snapshot.completedCount, color: MixperColors.success.foreground.color)
             }
 
             Divider()
@@ -171,10 +171,10 @@ struct AnalysisQueuePopover: View {
                 .foregroundStyle(.secondary)
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
+                .foregroundStyle(MixperColors.error.foreground.color)
         case .completed:
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+                .foregroundStyle(MixperColors.success.foreground.color)
         }
     }
 
