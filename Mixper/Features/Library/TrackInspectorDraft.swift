@@ -1,5 +1,12 @@
 import Foundation
 
+enum TrackInspectorDraftField: Hashable {
+    case metadata
+    case comment
+    case playCount
+    case bpm
+}
+
 struct TrackInspectorDraft: Equatable {
     var title: String
     var artist: String
@@ -18,7 +25,26 @@ struct TrackInspectorDraft: Equatable {
     }
 
     func hasUnsavedChanges(comparedTo saved: TrackInspectorDraft) -> Bool {
-        self != saved
+        metadataChanged(comparedTo: saved)
+            || commentChanged(comparedTo: saved)
+            || playCountText != saved.playCountText
+            || bpmChanged(comparedTo: saved)
+    }
+
+    func metadataChanged(comparedTo saved: TrackInspectorDraft) -> Bool {
+        title != saved.title || artist != saved.artist || genre != saved.genre
+    }
+
+    func commentChanged(comparedTo saved: TrackInspectorDraft) -> Bool {
+        comment != saved.comment
+    }
+
+    func bpmChanged(comparedTo saved: TrackInspectorDraft) -> Bool {
+        if let current = parsedBPM, let previous = saved.parsedBPM {
+            return current != previous
+        }
+        return bpmText.trimmingCharacters(in: .whitespacesAndNewlines)
+            != saved.bpmText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Trimmed non-negative whole number.
@@ -39,14 +65,59 @@ struct TrackInspectorDraft: Equatable {
         return value
     }
 
+    /// Empty BPM is only valid when there was no saved BPM to clear.
+    func hasInvalidBPM(comparedTo saved: TrackInspectorDraft) -> Bool {
+        let trimmed = bpmText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return !saved.bpmText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return parsedBPM == nil
+    }
+
+    /// Merges a persisted snapshot back into draft/saved pairs while preserving
+    /// user-entered values for fields whose save failed or was not attempted.
+    func mergingAfterSave(
+        synced: TrackInspectorDraft,
+        saved: TrackInspectorDraft,
+        failedFields: Set<TrackInspectorDraftField>
+    ) -> (draft: TrackInspectorDraft, savedDraft: TrackInspectorDraft) {
+        var nextDraft = synced
+        var nextSaved = synced
+        if failedFields.contains(.metadata) {
+            nextDraft.title = title
+            nextDraft.artist = artist
+            nextDraft.genre = genre
+            nextSaved.title = saved.title
+            nextSaved.artist = saved.artist
+            nextSaved.genre = saved.genre
+        }
+        if failedFields.contains(.comment) {
+            nextDraft.comment = comment
+            nextSaved.comment = saved.comment
+        }
+        if failedFields.contains(.playCount) {
+            nextDraft.playCountText = playCountText
+            nextSaved.playCountText = saved.playCountText
+        }
+        if failedFields.contains(.bpm) {
+            nextDraft.bpmText = bpmText
+            nextSaved.bpmText = saved.bpmText
+        }
+        return (nextDraft, nextSaved)
+    }
+
+    static func formattedBPM(_ bpm: Double) -> String {
+        if abs(bpm.rounded() - bpm) < 0.005 {
+            return String(format: "%.0f", bpm)
+        }
+        return String(format: "%.1f", bpm)
+    }
+
     private static func effectiveBPMText(analysis: AudioAnalysis?) -> String {
         guard let analysis, case .measured = analysis.bpmState,
               let bpm = analysis.bpmEffective ?? analysis.bpmDetected else {
             return ""
         }
-        if abs(bpm.rounded() - bpm) < 0.005 {
-            return String(format: "%.0f", bpm)
-        }
-        return String(format: "%.1f", bpm)
+        return formattedBPM(bpm)
     }
 }

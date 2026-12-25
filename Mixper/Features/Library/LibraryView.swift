@@ -1293,8 +1293,8 @@ private struct InlineBPMCell: View {
 
     private func matchHelp(_ match: BeatGrid.FixedBandMatch) -> String {
         switch match {
-        case .exact: return "Matched the Tempo filter."
-        case .halved, .doubled: return "Matched at half/double tempo."
+        case .exact: return "Matched the BPM band."
+        case .halved, .doubled: return "Matched at half or double the BPM."
         }
     }
 }

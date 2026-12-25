@@ -62,7 +62,6 @@ struct JoinEditorPopover: View {
 
             Toggle("Snap timing to the beat", isOn: beatSnapBinding)
                 .toggleStyle(.checkbox)
-                .help("Optional: moves the Join to the nearest beat when a beat grid is available.")
             Text("Optional: moves the Join to the nearest beat when a beat grid is available.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

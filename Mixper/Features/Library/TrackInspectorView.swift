@@ -662,8 +662,7 @@ struct TrackInspectorView: View {
     }
 
     private var isBPMInvalid: Bool {
-        let trimmed = draft.bpmText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && draft.parsedBPM == nil
+        draft.hasInvalidBPM(comparedTo: savedDraft)
     }
 
     private var hasInvalidDraft: Bool {
@@ -702,33 +701,76 @@ struct TrackInspectorView: View {
         guard viewModel.track != nil else { return }
         guard draft.parsedPlayCount != nil, !isBPMInvalid else { return }
 
-        let metadataChanged = draft.title != savedDraft.title
-            || draft.artist != savedDraft.artist
-            || draft.genre != savedDraft.genre
+        let metadataChanged = draft.metadataChanged(comparedTo: savedDraft)
+        let commentChanged = draft.commentChanged(comparedTo: savedDraft)
+        let playCountChanged = draft.playCountText != savedDraft.playCountText
+        let bpmChanged = draft.bpmChanged(comparedTo: savedDraft)
+
+        var savedFields = Set<TrackInspectorDraftField>()
+        var canContinue = true
+
         if metadataChanged {
             viewModel.saveMetadata(
                 title: draft.title,
                 artist: draft.artist,
                 genre: draft.genre
             )
+            if viewModel.errorMessage == nil {
+                savedFields.insert(.metadata)
+            } else {
+                canContinue = false
+            }
         }
-        if draft.comment != savedDraft.comment {
+        if canContinue && commentChanged {
             viewModel.updateComment(draft.comment)
+            if viewModel.errorMessage == nil {
+                savedFields.insert(.comment)
+            } else {
+                canContinue = false
+            }
         }
-        if draft.playCountText != savedDraft.playCountText,
+        if canContinue && playCountChanged,
            let playCount = draft.parsedPlayCount {
             viewModel.setPlayCount(playCount)
+            if viewModel.errorMessage == nil {
+                savedFields.insert(.playCount)
+            } else {
+                canContinue = false
+            }
         }
-        if draft.bpmText != savedDraft.bpmText,
+        if canContinue && bpmChanged,
            let bpm = draft.parsedBPM {
             viewModel.setManualBPM(bpm)
+            if viewModel.errorMessage == nil {
+                savedFields.insert(.bpm)
+            }
         }
+
+        var failedFields = Set<TrackInspectorDraftField>()
+        if metadataChanged && !savedFields.contains(.metadata) {
+            failedFields.insert(.metadata)
+        }
+        if commentChanged && !savedFields.contains(.comment) {
+            failedFields.insert(.comment)
+        }
+        if playCountChanged && !savedFields.contains(.playCount) {
+            failedFields.insert(.playCount)
+        }
+        if bpmChanged && !savedFields.contains(.bpm) {
+            failedFields.insert(.bpm)
+        }
+
         let synced = TrackInspectorDraft(
             track: viewModel.track,
             analysis: viewModel.analysis
         )
-        draft = synced
-        savedDraft = synced
+        let merged = draft.mergingAfterSave(
+            synced: synced,
+            saved: savedDraft,
+            failedFields: failedFields
+        )
+        draft = merged.draft
+        savedDraft = merged.savedDraft
     }
 
     private func handleCompletedDrag(_ request: SelectionRequest?) {
@@ -748,10 +790,7 @@ struct TrackInspectorView: View {
     // MARK: - Formatting
 
     private func formatBPM(_ bpm: Double) -> String {
-        if abs(bpm.rounded() - bpm) < 0.005 {
-            return String(format: "%.0f", bpm)
-        }
-        return String(format: "%.1f", bpm)
+        TrackInspectorDraft.formattedBPM(bpm)
     }
 
     private func formatLUFS(_ value: Double?) -> String {

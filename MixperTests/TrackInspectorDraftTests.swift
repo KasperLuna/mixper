@@ -156,4 +156,100 @@ final class TrackInspectorDraftTests: XCTestCase {
         draft.bpmText = "nan"
         XCTAssertNil(draft.parsedBPM)
     }
+
+    func testInitHandlesMissingGenreAndComment() {
+        let track = makeTrack(genre: nil, comment: "")
+        let draft = TrackInspectorDraft(track: track, analysis: nil)
+        XCTAssertEqual(draft.genre, "")
+        XCTAssertEqual(draft.comment, "")
+    }
+
+    func testParsedValuesRejectNonIntegerAndOversizedInput() {
+        var draft = TrackInspectorDraft(track: nil, analysis: nil)
+        draft.bpmText = "1e309"
+        XCTAssertNil(draft.parsedBPM)
+        draft.bpmText = "128.5.2"
+        XCTAssertNil(draft.parsedBPM)
+        draft.bpmText = "12e1"
+        XCTAssertEqual(draft.parsedBPM ?? 0, 120, accuracy: 1e-9)
+        draft.playCountText = "999999999999999999999999999999"
+        XCTAssertNil(draft.parsedPlayCount)
+    }
+
+    func testClearingSavedBPMIsInvalidButEmptyToEmptyIsAllowed() {
+        let saved = TrackInspectorDraft(track: makeTrack(), analysis: makeAnalysis(bpmDetected: 120))
+        var cleared = saved
+        cleared.bpmText = ""
+        XCTAssertTrue(cleared.bpmChanged(comparedTo: saved))
+        XCTAssertTrue(cleared.hasInvalidBPM(comparedTo: saved))
+        XCTAssertTrue(cleared.hasUnsavedChanges(comparedTo: saved))
+
+        let noBPM = TrackInspectorDraft(
+            track: makeTrack(),
+            analysis: makeAnalysis(bpmDetected: nil, bpmState: .noBPM)
+        )
+        var stillEmpty = noBPM
+        stillEmpty.bpmText = ""
+        XCTAssertFalse(stillEmpty.hasInvalidBPM(comparedTo: noBPM))
+        XCTAssertFalse(stillEmpty.hasUnsavedChanges(comparedTo: noBPM))
+
+        var invalid = saved
+        invalid.bpmText = "fast"
+        XCTAssertTrue(invalid.hasInvalidBPM(comparedTo: saved))
+    }
+
+    func testNumericallyEqualBPMIsNotAChange() {
+        let saved = TrackInspectorDraft(track: makeTrack(), analysis: makeAnalysis(bpmDetected: 120))
+        var equivalent = saved
+        equivalent.bpmText = "120.0"
+        XCTAssertFalse(equivalent.bpmChanged(comparedTo: saved))
+        XCTAssertFalse(equivalent.hasUnsavedChanges(comparedTo: saved))
+
+        equivalent.bpmText = "120.00"
+        XCTAssertFalse(equivalent.bpmChanged(comparedTo: saved))
+
+        equivalent.bpmText = "121"
+        XCTAssertTrue(equivalent.bpmChanged(comparedTo: saved))
+        XCTAssertTrue(equivalent.hasUnsavedChanges(comparedTo: saved))
+    }
+
+    func testChangedFieldDetectionAndMergePreserveOnlyFailedFields() {
+        let saved = TrackInspectorDraft(track: makeTrack(), analysis: makeAnalysis(bpmDetected: 120))
+        var draft = saved
+        draft.title = "Edited title"
+        draft.comment = "Edited comment"
+        draft.playCountText = "9"
+        draft.bpmText = "126"
+        XCTAssertTrue(draft.metadataChanged(comparedTo: saved))
+        XCTAssertTrue(draft.commentChanged(comparedTo: saved))
+        XCTAssertEqual(draft.playCountText, "9")
+
+        let synced = TrackInspectorDraft(
+            track: makeTrack(title: "Edited title", comment: "Edited comment", playCount: 9),
+            analysis: makeAnalysis(bpmDetected: 126)
+        )
+
+        let allSaved = draft.mergingAfterSave(synced: synced, saved: saved, failedFields: [])
+        XCTAssertEqual(allSaved.draft, synced)
+        XCTAssertEqual(allSaved.savedDraft, synced)
+        XCTAssertFalse(allSaved.draft.hasUnsavedChanges(comparedTo: allSaved.savedDraft))
+
+        let commentFailed = draft.mergingAfterSave(
+            synced: synced,
+            saved: saved,
+            failedFields: [.comment]
+        )
+        XCTAssertEqual(commentFailed.draft.title, "Edited title")
+        XCTAssertEqual(commentFailed.draft.comment, "Edited comment")
+        XCTAssertEqual(commentFailed.savedDraft.comment, saved.comment)
+        XCTAssertTrue(commentFailed.draft.hasUnsavedChanges(comparedTo: commentFailed.savedDraft))
+
+        let allFailed = draft.mergingAfterSave(
+            synced: saved,
+            saved: saved,
+            failedFields: [.metadata, .comment, .playCount, .bpm]
+        )
+        XCTAssertEqual(allFailed.draft, draft)
+        XCTAssertEqual(allFailed.savedDraft, saved)
+    }
 }

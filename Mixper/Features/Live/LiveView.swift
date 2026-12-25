@@ -670,7 +670,7 @@ struct LiveView: View {
         if row.isUnavailable { parts.append("Unavailable") }
         if row.isCurrent { parts.append("Now playing") }
         if let gain = row.autoGainDB {
-            parts.append("auto gain \(String(format: "%+.1f", gain)) dB")
+            parts.append("Auto Normalize \(String(format: "%+.1f", gain)) dB")
         }
         if !row.subtitle.isEmpty { parts.append(row.subtitle) }
         return parts.joined(separator: ", ")
@@ -775,7 +775,7 @@ struct LiveView: View {
                 Text("Auto \(String(format: "%+.1f", gain)) dB")
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
                     .foregroundStyle(LivePalette.muted)
-                    .accessibilityLabel("Auto gain \(String(format: "%+.1f", gain)) dB")
+                    .accessibilityLabel("Auto Normalize \(String(format: "%+.1f", gain)) dB")
             }
             if !entry.heroText.isEmpty {
                 heroRow(entry)
