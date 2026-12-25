@@ -102,8 +102,8 @@ struct AnalysisQueuePopover: View {
             return "Downloading MP3 320 kbps…"
         case .completed:
             return "Downloaded · will import from Source Folder"
-        case let .failed(message):
-            return message
+        case let .failed(error):
+            return error.localizedDescription
         }
     }
 

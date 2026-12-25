@@ -6,7 +6,7 @@ struct DownloadJob: Identifiable, Equatable {
         case queued
         case running
         case completed(URL)
-        case failed(String)
+        case failed(DownloadError)
     }
 
     let id: UUID
@@ -31,6 +31,10 @@ struct DownloadJob: Identifiable, Equatable {
 @MainActor
 final class DownloadQueue: ObservableObject {
     @Published private(set) var jobs: [DownloadJob] = []
+
+    var hasActiveJobs: Bool {
+        jobs.contains { $0.state == .queued || $0.state == .running }
+    }
 
     /// Called after a job finishes downloading, with the file URL and the
     /// destination Source Folder. The owner triggers folder scan/import.
@@ -126,7 +130,7 @@ final class DownloadQueue: ObservableObject {
                 if let currentIndex = jobs.firstIndex(where: { $0.id == id }),
                    case .running = jobs[currentIndex].state {
                     jobs[currentIndex].state = .failed(
-                        error.localizedDescription
+                        error as? DownloadError ?? .processFailed(error.localizedDescription)
                     )
                 }
             }

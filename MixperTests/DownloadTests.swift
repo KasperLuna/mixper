@@ -32,6 +32,17 @@ final class DownloadTests: XCTestCase {
         }
     }
 
+    private final class GatedService: DownloadService {
+        var isReleased = false
+        var output: URL = URL(fileURLWithPath: "/tmp/out.mp3")
+        func download(_ request: DownloadRequest) async throws -> URL {
+            while !isReleased {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return output
+        }
+    }
+
     private func makeTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("MixperDownload-\(UUID().uuidString)", isDirectory: true)
@@ -135,6 +146,15 @@ final class DownloadTests: XCTestCase {
         XCTAssertNil(locator.locate("ffprobe"))
     }
 
+    func testDownloadErrorOffersToolUpdateOnlyForToolFailures() {
+        XCTAssertTrue(DownloadError.processFailed("x").offersToolUpdate)
+        XCTAssertTrue(DownloadError.missingTool("yt-dlp").offersToolUpdate)
+        XCTAssertFalse(DownloadError.spotifyUnsupported.offersToolUpdate)
+        XCTAssertFalse(DownloadError.invalidURL.offersToolUpdate)
+        XCTAssertFalse(DownloadError.outputMissing.offersToolUpdate)
+        XCTAssertFalse(DownloadError.unsupportedSource("example.com").offersToolUpdate)
+    }
+
     func testMissingToolMessageHasNoHomebrewInstructions() {
         let message = DownloadError.missingTool("yt-dlp").localizedDescription
         XCTAssertFalse(message.contains("brew"))
@@ -144,12 +164,6 @@ final class DownloadTests: XCTestCase {
             "Download tools are not installed. Open Download Audio and choose Update Tools."
         )
         XCTAssertEqual(DownloadError.invalidURL.localizedDescription, "Enter a valid https URL.")
-        XCTAssertTrue(DownloadError.processFailed("x").offersToolUpdate)
-        XCTAssertTrue(DownloadError.missingTool("yt-dlp").offersToolUpdate)
-        XCTAssertFalse(DownloadError.spotifyUnsupported.offersToolUpdate)
-        XCTAssertFalse(DownloadError.invalidURL.offersToolUpdate)
-        XCTAssertFalse(DownloadError.outputMissing.offersToolUpdate)
-        XCTAssertFalse(DownloadError.unsupportedSource("example.com").offersToolUpdate)
     }
 
     func testMediaDownloadServiceRunsYtDlpWith320kMP3AndDestination() async throws {
@@ -221,13 +235,67 @@ final class DownloadTests: XCTestCase {
 
         XCTAssertEqual(service.calls.map(\.url), [goodURL, badURL])
         XCTAssertEqual(queue.jobs[0].state, .completed(output))
-        guard case let .failed(message) = queue.jobs[1].state else {
+        XCTAssertEqual(queue.jobs[1].state, .failed(.processFailed("boom")))
+        guard case let .failed(error) = queue.jobs[1].state else {
             return XCTFail("Expected failed job, got \(queue.jobs[1].state)")
         }
-        XCTAssertTrue(message.contains("boom"))
+        XCTAssertTrue(error.localizedDescription.contains("boom"))
         XCTAssertEqual(delivered.count, 1)
         XCTAssertEqual(delivered.first?.0, output)
         XCTAssertEqual(delivered.first?.1, dir)
+    }
+
+    func testQueueMapsNonDownloadErrorsToProcessFailed() async throws {
+        let dir = try makeTempDir()
+        let service = FakeService()
+        let url = URL(string: "https://www.youtube.com/watch?v=nse")!
+        service.results[url.absoluteString] = .failure(
+            NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "native failure"])
+        )
+
+        let queue = DownloadQueue(service: service)
+        _ = queue.enqueue(urls: [url], destinationFolder: dir)
+        for _ in 0..<200 {
+            if queue.jobs.allSatisfy({ $0.isTerminal }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        guard case let .failed(error) = try XCTUnwrap(queue.jobs.first).state else {
+            return XCTFail("Expected failed job")
+        }
+        XCTAssertEqual(error, .processFailed("native failure"))
+        XCTAssertTrue(error.localizedDescription.contains("native failure"))
+    }
+
+    func testHasActiveJobsTracksQueuedRunningAndTerminalStates() async throws {
+        let dir = try makeTempDir()
+        let service = GatedService()
+        let url = URL(string: "https://www.youtube.com/watch?v=active")!
+        let output = dir.appendingPathComponent("active.mp3")
+        try Data([1]).write(to: output)
+        service.output = output
+
+        let queue = DownloadQueue(service: service)
+        XCTAssertFalse(queue.hasActiveJobs)
+
+        _ = queue.enqueue(urls: [url], destinationFolder: dir)
+        XCTAssertEqual(queue.jobs.map(\.state), [.queued])
+        XCTAssertTrue(queue.hasActiveJobs)
+
+        for _ in 0..<200 {
+            if case .running = queue.jobs.first?.state { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(queue.jobs.first?.state, .running)
+        XCTAssertTrue(queue.hasActiveJobs)
+
+        service.isReleased = true
+        for _ in 0..<200 {
+            if queue.jobs.allSatisfy({ $0.isTerminal }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(queue.jobs.first?.state, .completed(output))
+        XCTAssertFalse(queue.hasActiveJobs)
     }
 
     func testStartDownloadValidatesInputAndFolder() throws {
