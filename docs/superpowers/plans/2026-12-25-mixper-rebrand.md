@@ -284,18 +284,18 @@ magick /tmp/mixper-mark.png -resize x250 /tmp/mixper-mark-250.png
 magick -background none /tmp/mixper-mark-250.png \( -size 36x250 xc:none \) /tmp/mixper-wordmark.png +append /tmp/mixper-lockup.png
 ```
 
-Write the lockup imageset: `/tmp/mixper-lockup.png` (~1163×250) → `brand-lockup@2x.png`; `magick /tmp/mixper-lockup.png -resize 50%` → `brand-lockup.png`; `Contents.json` maps `brand-lockup.png` at `1x` and `brand-lockup@2x.png` at `2x` (universal, preserve vector representation not needed).
+Write the lockup imageset: `/tmp/mixper-lockup.png` (~1163×250) → `brand-lockup@2x.png`; `magick /tmp/mixper-lockup.png -resize 50%` → `brand-lockup.png`; `Contents.json` maps `brand-lockup.png` at `1x` and `brand-lockup@2x.png` at `2x` (universal, preserve vector representation not needed). Also write `BrandWordmark.imageset` from `/tmp/mixper-wordmark.png` at `1x`/`2x` the same way.
 
 Generate the icon from the mark on a navy rounded tile:
 ```bash
-magick -size 2048x2048 xc:none -fill '#051035' -draw 'roundrectangle 0,0 2047,2047 446,446' /tmp/mixper-tile.png
-magick "$SRC" -crop 476x451+393+245 +repage -fuzz 20% -transparent '#051035' -resize 1080x /tmp/mixper-icon-mark.png
+magick -size 2048x2048 xc:none -fill '#051035' -draw 'roundrectangle 200,200 1847,1847 370,370' /tmp/mixper-tile.png
+magick "$SRC" -crop 476x451+393+245 +repage -fuzz 20% -transparent '#051035' -resize 860x /tmp/mixper-icon-mark.png
 magick /tmp/mixper-tile.png /tmp/mixper-icon-mark.png -gravity center -composite /tmp/mixper-icon-2048.png
 for spec in 16:icon_16x16.png 32:icon_16x16@2x.png 32:icon_32x32.png 64:icon_32x32@2x.png \
   128:icon_128x128.png 256:icon_128x128@2x.png 256:icon_256x256.png 512:icon_256x256@2x.png \
   512:icon_512x512.png 1024:icon_512x512@2x.png; do
   px="${spec%%:*}"; name="${spec#*:}"
-  magick /tmp/mixper-icon-2048.png -resize "${px}x${px}" "Mixper/Resources/Assets.xcassets/AppIcon.appiconset/$name"
+  magick /tmp/mixper-icon-2048.png -resize "${px}x${px}" "PNG32:Mixper/Resources/Assets.xcassets/AppIcon.appiconset/$name"
 done
 ```
 
