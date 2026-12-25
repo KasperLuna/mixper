@@ -201,12 +201,18 @@ struct UserScrollMonitor: NSViewRepresentable {
 
 struct LiveView: View {
     @ObservedObject var viewModel: LiveViewModel
+    @ObservedObject var layout: WorkspaceLayoutStore
     let loadPeaks: (Track) -> WaveformPeaks?
 
     @StateObject private var waveform: LiveWaveformModel
 
-    init(viewModel: LiveViewModel, loadPeaks: @escaping (Track) -> WaveformPeaks?) {
+    init(
+        viewModel: LiveViewModel,
+        layout: WorkspaceLayoutStore,
+        loadPeaks: @escaping (Track) -> WaveformPeaks?
+    ) {
         self.viewModel = viewModel
+        self.layout = layout
         self.loadPeaks = loadPeaks
         _waveform = StateObject(wrappedValue: LiveWaveformModel(loadPeaks: loadPeaks))
     }
@@ -214,18 +220,21 @@ struct LiveView: View {
     var body: some View {
         let state = viewModel.viewState
         VStack(spacing: 0) {
-            topStrip(state: state)
+            topBand(state: state)
             bannerRegion(state: state)
-            waveformStrip(state: state)
             Rectangle()
                 .fill(LivePalette.divider)
                 .frame(height: 1)
             HStack(spacing: 0) {
                 tracklist(state: state)
-                    .frame(width: 288)
-                Rectangle()
-                    .fill(LivePalette.divider)
-                    .frame(width: 1)
+                    .frame(width: layout.sidebarWidth)
+                WorkspaceResizeHandle(
+                    axis: .width,
+                    value: layout.sidebarWidth,
+                    range: WorkspaceLayoutStore.sidebarWidthRange
+                ) { newValue in
+                    layout.sidebarWidth = newValue
+                }
                 cueSheet(state: state)
             }
         }
@@ -238,10 +247,39 @@ struct LiveView: View {
         .onChange(of: viewModel.info.traversal) { _, _ in syncWaveform() }
     }
 
-    // MARK: Top strip
+    // MARK: Top band
 
-    private func topStrip(state: LiveViewState) -> some View {
-        HStack(spacing: 8) {
+    private func topBand(state: LiveViewState) -> some View {
+        WorkspaceTopBand(height: $layout.topBandHeight, background: LivePalette.chrome) {
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    controlColumn(state: state)
+                    SharedWaveformPanel(
+                        editor: waveform.editor,
+                        isInteractive: false,
+                        placeholderText: "No Track",
+                        unavailableMessage: waveform.unavailableMessage
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    LiveUnlockButton(viewModel: viewModel)
+                }
+                .frame(maxHeight: .infinity)
+
+                HStack(spacing: 8) {
+                    classRemainingView(state: state)
+                    Spacer(minLength: 8)
+                    outputBadge(state: state)
+                }
+                .frame(height: 22)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private func controlColumn(state: LiveViewState) -> some View {
+        HStack(spacing: 2) {
             LiveGlyphButton(
                 systemName: state.isPlaying ? "pause.fill" : "play.fill",
                 label: state.isPlaying ? "Pause" : "Play",
@@ -271,27 +309,18 @@ struct LiveView: View {
                 holdSeconds: 0.6,
                 action: { viewModel.next() }
             )
-
-            Spacer(minLength: 8)
-
-            classRemainingView(state: state)
-            outputBadge(state: state)
-            LiveUnlockButton(viewModel: viewModel)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(LivePalette.chrome)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func classRemainingView(state: LiveViewState) -> some View {
-        VStack(alignment: .trailing, spacing: 0) {
+        HStack(spacing: 6) {
             Text("\(state.classRemainingText) left")
-                .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
+                .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
             Text("class remaining")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(LivePalette.muted)
         }
-        .frame(minWidth: 94, alignment: .trailing)
         .help("Class time remaining excludes Walk-in, Walk-out, and cut audio")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Class time remaining \(state.classRemainingText)")
@@ -299,52 +328,36 @@ struct LiveView: View {
 
     @ViewBuilder
     private func outputBadge(state: LiveViewState) -> some View {
-        if state.isWireless {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(LivePalette.caution)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Wireless warning")
-                        .font(.system(size: 12, weight: .bold))
-                    Text("\(state.outputName) · \(state.outputLatencyClass)")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(LivePalette.muted)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(LivePalette.caution.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(LivePalette.caution.opacity(0.55))
-            )
-            .frame(minHeight: 44)
-            .help("Wireless output \(state.outputName): \(state.outputLatencyClass). Cueing over wireless is not promised.")
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Wireless output warning, \(state.outputName), \(state.outputLatencyClass)")
-        } else {
-            HStack(spacing: 6) {
-                Image(systemName: "cable.connector")
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(state.outputName)
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                    Text(state.outputLatencyClass)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(LivePalette.muted)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(minHeight: 44)
-            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .help("Output: \(state.outputName) · \(state.outputLatencyClass)")
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Output \(state.outputName), \(state.outputLatencyClass)")
+        HStack(spacing: 5) {
+            Image(systemName: state.isWireless ? "exclamationmark.triangle.fill" : "cable.connector")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(state.isWireless ? LivePalette.caution : LivePalette.text)
+                .accessibilityHidden(true)
+            Text(state.isWireless
+                ? "Wireless: \(state.outputName) · \(state.outputLatencyClass)"
+                : "\(state.outputName) · \(state.outputLatencyClass)")
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
         }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(
+            state.isWireless ? LivePalette.caution.opacity(0.16) : Color.white.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .overlay {
+            if state.isWireless {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(LivePalette.caution.opacity(0.55))
+            }
+        }
+        .help(state.isWireless
+            ? "Wireless output \(state.outputName): \(state.outputLatencyClass). Cueing over wireless is not promised."
+            : "Output: \(state.outputName) · \(state.outputLatencyClass)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state.isWireless
+            ? "Wireless output warning, \(state.outputName), \(state.outputLatencyClass)"
+            : "Output \(state.outputName), \(state.outputLatencyClass)")
     }
 
     // MARK: Banners
@@ -450,57 +463,6 @@ struct LiveView: View {
     }
 
     // MARK: Waveform
-
-    private func waveformStrip(state: LiveViewState) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text("Waveform")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(LivePalette.muted)
-                if let current = currentEntry {
-                    Text(current.title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(LivePalette.muted)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                Text("Source \(state.currentSourceText)")
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(LivePalette.muted)
-                    .accessibilityLabel("Source time \(state.currentSourceText)")
-            }
-            ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(LivePalette.panel)
-                if let message = waveform.unavailableMessage, currentEntry?.isTombstone == true {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(LivePalette.caution)
-                            .accessibilityHidden(true)
-                        Text("\(message) — waveform not shown")
-                            .font(.system(size: 15, weight: .bold))
-                    }
-                } else {
-                    WaveformEditorView(viewModel: waveform.editor)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .padding(5)
-                }
-            }
-            .frame(height: 128)
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.white.opacity(0.12))
-            )
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(
-                "Read-only full-source waveform with Hard Cut zebra stripes, Segments, Cues, and Levels"
-            )
-            .accessibilityValue("Source \(state.currentSourceText)")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(LivePalette.background)
-    }
 
     private var currentEntry: LiveEntry? {
         guard let id = viewModel.currentProgramEntryID else { return nil }
@@ -1131,7 +1093,7 @@ private struct LiveUnlockButton: View {
             }
             .padding(.horizontal, 10)
         }
-        .frame(minWidth: 136, minHeight: 44)
+        .frame(width: 136, height: 44)
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)

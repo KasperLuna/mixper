@@ -3,13 +3,13 @@ import Combine
 
 @MainActor
 final class WorkspaceLayoutStore: ObservableObject {
-    static let defaultSidebarWidth: CGFloat = 300
-    static let sidebarWidthRange: ClosedRange<CGFloat> = 200...520
-    static let sidebarWidthKey = "workspace.sidebarWidth"
+    nonisolated static let defaultSidebarWidth: CGFloat = 300
+    nonisolated static let sidebarWidthRange: ClosedRange<CGFloat> = 200...520
+    nonisolated static let sidebarWidthKey = "workspace.sidebarWidth"
 
-    static let defaultTopBandHeight: CGFloat = 120
-    static let topBandHeightRange: ClosedRange<CGFloat> = 104...280
-    static let topBandHeightKey = "workspace.topBandHeight"
+    nonisolated static let defaultTopBandHeight: CGFloat = 120
+    nonisolated static let topBandHeightRange: ClosedRange<CGFloat> = 104...280
+    nonisolated static let topBandHeightKey = "workspace.topBandHeight"
 
     private let defaults: UserDefaults
 

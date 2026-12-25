@@ -23,6 +23,7 @@ struct PlaylistWorkspaceView: View {
             if viewModel.mode == .live, let liveViewModel = viewModel.liveViewModel {
                 LiveView(
                     viewModel: liveViewModel,
+                    layout: layout,
                     loadPeaks: { [weak viewModel] track in
                         viewModel?.liveWaveformPeaks(for: track)
                     }
