@@ -61,6 +61,10 @@ struct PlaylistWorkspaceView: View {
                 PlaylistPreflightDialogView(
                     dialog: dialog,
                     onBackToEdit: { viewModel.dismissPreflightDialog() },
+                    onAddTracks: {
+                        viewModel.dismissPreflightDialog()
+                        viewModel.presentAddTracksPicker()
+                    },
                     onContinue: { viewModel.continueWithoutUnavailable() }
                 )
             }
@@ -712,6 +716,7 @@ struct WorkspaceWaveformPopoverView: View {
 struct PlaylistPreflightDialogView: View {
     let dialog: PlaylistPreflightDialog
     let onBackToEdit: () -> Void
+    let onAddTracks: () -> Void
     let onContinue: () -> Void
 
     var body: some View {
@@ -740,29 +745,70 @@ struct PlaylistPreflightDialogView: View {
                 .frame(maxHeight: 220)
             }
 
+            actions
+        }
+        .padding(22)
+        .frame(minWidth: 440, maxWidth: 540)
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        switch dialog.kind {
+        case .emptyPlaylist:
             HStack(spacing: 10) {
-                Button(dialog.backButtonTitle) {
-                    onBackToEdit()
-                }
-                .keyboardShortcut(.cancelAction)
-                .frame(minHeight: 44)
-                .help("Return to Edit Mode without going Live")
-                .accessibilityLabel(dialog.backButtonTitle)
-
+                backToEditButton(prominent: false)
                 Spacer(minLength: 8)
-
+                if let addTitle = dialog.addTracksButtonTitle {
+                    Button(addTitle) {
+                        onAddTracks()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minHeight: 44)
+                    .help("Add Tracks from the Track Library")
+                    .accessibilityLabel(addTitle)
+                }
+            }
+        case .allUnavailable:
+            HStack(spacing: 10) {
+                backToEditButton(prominent: true)
+            }
+        case .partialUnavailable:
+            HStack(spacing: 10) {
+                backToEditButton(prominent: true)
+                Spacer(minLength: 8)
                 if let continueTitle = dialog.continueButtonTitle {
                     Button(continueTitle) {
                         onContinue()
                     }
+                    .buttonStyle(.bordered)
                     .frame(minHeight: 44)
                     .help("Go Live skipping unavailable entries; they stay in the Live tracklist marked Unavailable")
                     .accessibilityLabel(continueTitle)
                 }
             }
         }
-        .padding(22)
-        .frame(minWidth: 440, maxWidth: 540)
+    }
+
+    private func backToEditButton(prominent: Bool) -> some View {
+        Group {
+            if prominent {
+                backToEditButtonBase
+                    .buttonStyle(.borderedProminent)
+            } else {
+                backToEditButtonBase
+                    .buttonStyle(.bordered)
+            }
+        }
+        .keyboardShortcut(.cancelAction)
+        .frame(minHeight: 44)
+        .help("Return to Edit Mode without going Live")
+        .accessibilityLabel(dialog.backButtonTitle)
+    }
+
+    private var backToEditButtonBase: some View {
+        Button(dialog.backButtonTitle) {
+            onBackToEdit()
+        }
     }
 
     private func unavailableRow(_ row: PlaylistPreflightUnavailableEntry) -> some View {

@@ -895,6 +895,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         let emptyPreflight = emptyVM.preflight()
         XCTAssertEqual(emptyPreflight.unavailableEntryIDs, [])
         XCTAssertEqual(emptyPreflight.playableEntryCount, 0)
+        XCTAssertEqual(emptyPreflight.totalEntryCount, 0)
+        XCTAssertTrue(emptyPreflight.isEmptyPlaylist)
         XCTAssertFalse(emptyPreflight.canContinueSkippingUnavailable)
         XCTAssertTrue(emptyPreflight.blocksLive)
 
@@ -902,6 +904,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         let singlePreflight = singleVM.preflight()
         XCTAssertEqual(singlePreflight.unavailableEntryIDs, [])
         XCTAssertEqual(singlePreflight.playableEntryCount, 1)
+        XCTAssertEqual(singlePreflight.totalEntryCount, 1)
+        XCTAssertFalse(singlePreflight.isEmptyPlaylist)
         XCTAssertFalse(singlePreflight.canContinueSkippingUnavailable)
         XCTAssertFalse(singlePreflight.blocksLive)
 
@@ -910,6 +914,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         preflight = vm.preflight()
         XCTAssertEqual(preflight.unavailableEntryIDs, [walkIn.id, main.id])
         XCTAssertEqual(preflight.playableEntryCount, 0)
+        XCTAssertEqual(preflight.totalEntryCount, 2)
+        XCTAssertFalse(preflight.isEmptyPlaylist)
         XCTAssertFalse(preflight.canContinueSkippingUnavailable)
         XCTAssertTrue(preflight.blocksLive)
     }
@@ -942,6 +948,12 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(vm.mode, .edit, "all-unavailable preflight must block Live")
         XCTAssertNil(vm.liveViewModel, "blocked preflight must never build a Live session")
         let dialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertEqual(dialog.kind, .allUnavailable)
+        XCTAssertEqual(dialog.title, "Tracks Are Unavailable")
+        XCTAssertEqual(
+            dialog.message,
+            "Every Track in this Playlist is unavailable. Relink or remove them in Edit Mode before going Live."
+        )
         XCTAssertTrue(dialog.blocksLive)
         XCTAssertFalse(dialog.canContinueWithoutUnavailable)
         XCTAssertEqual(dialog.unavailableEntries.map(\.entryID), [walkIn.id, main.id])
@@ -953,6 +965,7 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
             dialog.unavailableEntries.allSatisfy { $0.cautionText == "Unavailable" }
         )
         XCTAssertEqual(dialog.backButtonTitle, "Back to Edit")
+        XCTAssertNil(dialog.addTracksButtonTitle)
         XCTAssertNil(dialog.continueButtonTitle)
         XCTAssertEqual(engine.playCount, 0)
 
@@ -965,6 +978,52 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertNil(vm.preflightDialog)
         XCTAssertEqual(vm.mode, .edit)
         XCTAssertNil(vm.liveViewModel)
+    }
+
+    func testEmptyPlaylistLivePreflightShowsAddTracksState() throws {
+        let env = try makeEnvironment()
+        let playlist = try env.playlistRepository.createPlaylist(name: "Empty")
+        let engine = WorkspaceFakeEngine()
+        let vm = makeViewModel(playlistID: playlist.id, environment: env, engine: engine)
+        XCTAssertFalse(vm.isAddTracksPickerPresented)
+
+        vm.requestLiveMode()
+
+        XCTAssertEqual(vm.mode, .edit, "empty Playlist must not enter Live")
+        XCTAssertNil(vm.liveViewModel)
+        let dialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertEqual(dialog.kind, .emptyPlaylist)
+        XCTAssertEqual(dialog.title, "Add Tracks to Go Live")
+        XCTAssertEqual(dialog.message, "This Playlist is empty. Add Tracks, then go Live.")
+        XCTAssertTrue(dialog.unavailableEntries.isEmpty)
+        XCTAssertEqual(dialog.backButtonTitle, "Back to Edit")
+        XCTAssertEqual(dialog.addTracksButtonTitle, "Add Tracks")
+        XCTAssertNil(dialog.continueButtonTitle)
+        XCTAssertTrue(dialog.blocksLive)
+        XCTAssertFalse(dialog.canContinueWithoutUnavailable)
+        XCTAssertTrue(dialog.preflight.isEmptyPlaylist)
+        XCTAssertEqual(engine.playCount, 0)
+
+        vm.continueWithoutUnavailable()
+        XCTAssertNotNil(vm.preflightDialog, "continue is a no-op for an empty Playlist")
+        XCTAssertEqual(vm.mode, .edit)
+        XCTAssertNil(vm.liveViewModel)
+
+        vm.presentAddTracksPicker()
+        XCTAssertTrue(vm.isAddTracksPickerPresented)
+
+        vm.dismissPreflightDialog()
+        XCTAssertNil(vm.preflightDialog)
+        XCTAssertTrue(vm.isAddTracksPickerPresented, "picker state stays under explicit control")
+        vm.isAddTracksPickerPresented = false
+        XCTAssertFalse(vm.isAddTracksPickerPresented)
+    }
+
+    func testAddTracksPickerPresentationDefaultsFalse() throws {
+        let env = try makeEnvironment()
+        let playlist = try env.playlistRepository.createPlaylist(name: "Empty")
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        XCTAssertFalse(vm.isAddTracksPickerPresented)
     }
 
     func testContinueWithoutUnavailableBuildsProgramSkippingTombstones() throws {
@@ -1001,6 +1060,12 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(vm.mode, .edit, "partial preflight waits for explicit continue")
         XCTAssertNil(vm.liveViewModel)
         let dialog = try XCTUnwrap(vm.preflightDialog)
+        XCTAssertEqual(dialog.kind, .partialUnavailable)
+        XCTAssertEqual(dialog.title, "Some Tracks Are Unavailable")
+        XCTAssertEqual(
+            dialog.message,
+            "1 unavailable entry is skipped if you continue. They stay in the Live tracklist marked Unavailable."
+        )
         XCTAssertFalse(dialog.blocksLive)
         XCTAssertTrue(dialog.canContinueWithoutUnavailable)
         XCTAssertEqual(dialog.unavailableEntries.map(\.entryID), [missingMain.id])
@@ -1009,6 +1074,7 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
             "Continue Without Unavailable Tracks"
         )
         XCTAssertEqual(dialog.backButtonTitle, "Back to Edit")
+        XCTAssertNil(dialog.addTracksButtonTitle)
 
         let plan = vm.liveLaunchPlan(skipUnavailable: true)
         XCTAssertEqual(plan.program.entries.map(\.id), [walkIn.id, playableMain.id])

@@ -71,12 +71,39 @@ struct EditTopBand: View {
                 .help(playlistTitle)
                 .accessibilityLabel("Playlist \(playlistTitle)")
             Spacer(minLength: 8)
-            ModeSwitch(mode: viewModel.mode) { newMode in
-                viewModel.requestMode(newMode)
-                onModeChange?(viewModel.mode)
-            }
+            Label("Edit Mode", systemImage: "pencil")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Current mode: Edit Mode")
+            goLiveButton
         }
         .frame(height: 28)
+    }
+
+    private var goLiveButton: some View {
+        Group {
+            if viewModel.snapshot.entries.isEmpty {
+                goLiveButtonBase
+                    .buttonStyle(.bordered)
+            } else {
+                goLiveButtonBase
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .help("Check this Playlist and start Live")
+        .accessibilityLabel("Go Live")
+    }
+
+    private var goLiveButtonBase: some View {
+        Button {
+            viewModel.requestLiveMode()
+            onModeChange?(viewModel.mode)
+        } label: {
+            Label("Go Live", systemImage: "play.circle.fill")
+                .font(.callout.weight(.medium))
+                .frame(minHeight: 28)
+                .contentShape(Rectangle())
+        }
     }
 
     private var mainRow: some View {
@@ -326,54 +353,3 @@ struct EditTopBand: View {
     }
 }
 
-private struct ModeSwitch: View {
-    let mode: WorkspaceMode
-    let onChange: (WorkspaceMode) -> Void
-
-    var body: some View {
-        HStack(spacing: 2) {
-            button(.edit, title: "Edit", systemName: "pencil")
-            button(.live, title: "Live", systemName: "play.circle")
-        }
-        .padding(2)
-        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-        .help("Switch between Edit Mode and Live")
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Edit or Live mode")
-    }
-
-    private func button(
-        _ target: WorkspaceMode,
-        title: String,
-        systemName: String
-    ) -> some View {
-        let selected = mode == target
-        return Button {
-            onChange(target)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: systemName)
-                    .font(.caption.weight(.semibold))
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.caption.weight(selected ? .bold : .medium))
-            }
-            .padding(.horizontal, 8)
-            .frame(minWidth: 54, minHeight: 26)
-            .contentShape(Rectangle())
-            .background(
-                selected ? Color.accentColor.opacity(0.22) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1)
-            }
-            .foregroundStyle(Color.primary)
-        }
-        .buttonStyle(.plain)
-        .help(target == .edit ? "Edit Mode" : "Live Mode")
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}

@@ -4,6 +4,11 @@ import Combine
 struct PlaylistPreflight: Equatable {
     let unavailableEntryIDs: [UUID]
     let playableEntryCount: Int
+    let totalEntryCount: Int
+
+    var isEmptyPlaylist: Bool {
+        totalEntryCount == 0
+    }
 
     var canContinueSkippingUnavailable: Bool {
         playableEntryCount > 0 && !unavailableEntryIDs.isEmpty
@@ -25,29 +30,58 @@ struct PlaylistPreflightUnavailableEntry: Identifiable, Equatable {
 }
 
 struct PlaylistPreflightDialog: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case emptyPlaylist
+        case allUnavailable
+        case partialUnavailable
+    }
+
     let playlistID: UUID
     let preflight: PlaylistPreflight
     let unavailableEntries: [PlaylistPreflightUnavailableEntry]
     let playableEntryCount: Int
 
     var id: UUID { playlistID }
-    var title: String { "Unavailable Tracks" }
     var blocksLive: Bool { preflight.blocksLive }
     var canContinueWithoutUnavailable: Bool { preflight.canContinueSkippingUnavailable }
     var backButtonTitle: String { "Back to Edit" }
-    var continueButtonTitle: String? {
-        canContinueWithoutUnavailable ? "Continue Without Unavailable Tracks" : nil
+
+    var kind: Kind {
+        if preflight.totalEntryCount == 0 { return .emptyPlaylist }
+        if playableEntryCount == 0 { return .allUnavailable }
+        return .partialUnavailable
+    }
+
+    var title: String {
+        switch kind {
+        case .emptyPlaylist:
+            return "Add Tracks to Go Live"
+        case .allUnavailable:
+            return "Tracks Are Unavailable"
+        case .partialUnavailable:
+            return "Some Tracks Are Unavailable"
+        }
     }
 
     var message: String {
-        if blocksLive {
-            return unavailableEntries.isEmpty
-                ? "This Playlist has no playable Tracks. Add or relink Tracks before going Live."
-                : "No playable Tracks remain. Go Back to Edit to relink or remove the unavailable entries."
+        switch kind {
+        case .emptyPlaylist:
+            return "This Playlist is empty. Add Tracks, then go Live."
+        case .allUnavailable:
+            return "Every Track in this Playlist is unavailable. Relink or remove them in Edit Mode before going Live."
+        case .partialUnavailable:
+            let count = unavailableEntries.count
+            let noun = count == 1 ? "entry is" : "entries are"
+            return "\(count) unavailable \(noun) skipped if you continue. They stay in the Live tracklist marked Unavailable."
         }
-        let count = unavailableEntries.count
-        let noun = count == 1 ? "entry is" : "entries are"
-        return "\(count) unavailable \(noun) skipped if you continue. They stay in the Live tracklist marked Unavailable."
+    }
+
+    var addTracksButtonTitle: String? {
+        kind == .emptyPlaylist ? "Add Tracks" : nil
+    }
+
+    var continueButtonTitle: String? {
+        canContinueWithoutUnavailable ? "Continue Without Unavailable Tracks" : nil
     }
 }
 
@@ -275,6 +309,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     @Published var waveformPopover: WorkspaceWaveformPopover?
     @Published private(set) var selectedAnnotation: WorkspaceAnnotationSelection?
     @Published private(set) var preflightDialog: PlaylistPreflightDialog?
+    @Published var isAddTracksPickerPresented = false
     @Published private(set) var liveViewModel: LiveViewModel?
     @Published private(set) var output: LiveOutputInfo = LiveOutputInfo()
 
@@ -2241,7 +2276,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         }
         return PlaylistPreflight(
             unavailableEntryIDs: unavailable,
-            playableEntryCount: playableCount
+            playableEntryCount: playableCount,
+            totalEntryCount: ordered.count
         )
     }
 
@@ -2299,6 +2335,10 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     func dismissPreflightDialog() {
         preflightDialog = nil
         pendingRestoreHold = false
+    }
+
+    func presentAddTracksPicker() {
+        isAddTracksPickerPresented = true
     }
 
     func requestEditMode() {

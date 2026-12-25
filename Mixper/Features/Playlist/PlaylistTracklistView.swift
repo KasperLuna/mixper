@@ -28,8 +28,6 @@ struct PlaylistTracklistView: View {
     var onShowTrackInfo: ((UUID) -> Void)? = nil
     var onImportAudio: (() -> Void)? = nil
 
-    @State private var showingAddTracks = false
-
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -112,21 +110,21 @@ struct PlaylistTracklistView: View {
         }
         .help("Add Tracks from the Track Library")
         .accessibilityLabel("Add Tracks")
-        .popover(isPresented: $showingAddTracks, arrowEdge: .trailing) {
+        .popover(isPresented: $viewModel.isAddTracksPickerPresented, arrowEdge: .trailing) {
             AddTracksPickerView(
                 viewModel: viewModel,
                 onImportAudio: onImportAudio,
-                onCancel: { showingAddTracks = false }
+                onCancel: { viewModel.isAddTracksPickerPresented = false }
             ) { trackIDs, role in
                 viewModel.requestAddTracks(trackIDs, role: role)
-                showingAddTracks = false
+                viewModel.isAddTracksPickerPresented = false
             }
         }
     }
 
     private var addTracksButtonBase: some View {
         Button {
-            showingAddTracks = true
+            viewModel.presentAddTracksPicker()
         } label: {
             Label("Add Tracks", systemImage: "plus")
                 .font(.callout.weight(.medium))
