@@ -48,7 +48,7 @@ NSViewRepresentable), with the visible grip drawn at the trailing edge:
   extends from the selection anchor. The visible grip remains as an affordance.
 - After a 3 pt drag threshold it starts an `NSDraggingSession` with a
   pasteboard item publishing the JSON payload under both the custom
-  `com.kasperluna.fitnessplaylist.library-track-ids` type and
+  `com.kasperluna.mixper.library-track-ids` type and
   `public.utf8-plain-text`.
 - Payload contains all selected visible Tracks when the dragged row is part of
   the selection, otherwise just that row. Snapshot IDs at drag start.

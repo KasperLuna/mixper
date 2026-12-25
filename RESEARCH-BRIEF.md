@@ -1,4 +1,4 @@
-# Research brief — fitness playlist app (macOS, local-first)
+# Research brief — mixper (macOS, local-first)
 
 Status: RESEARCH ONLY. No product code, no scaffolding, no dependencies installed.
 Output per agent: one Markdown file under `docs/research/` + short return summary.

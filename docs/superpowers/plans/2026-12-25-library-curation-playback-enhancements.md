@@ -34,10 +34,10 @@
 ### Task 1: Schema v6, models, Library repository
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Core/Storage/LibraryStore.swift`
-- Modify: `FitnessPlaylistApp/Core/Storage/Models.swift`
-- Modify: `FitnessPlaylistApp/Core/Storage/LibraryRepository.swift`
-- Create: `FitnessPlaylistAppTests/LibraryCurationTests.swift`
+- Modify: `Mixper/Core/Storage/LibraryStore.swift`
+- Modify: `Mixper/Core/Storage/Models.swift`
+- Modify: `Mixper/Core/Storage/LibraryRepository.swift`
+- Create: `MixperTests/LibraryCurationTests.swift`
 
 **Interfaces:**
 - Produces: `LibraryFolder { id: UUID; var name: String; var createdAt: Date }`
@@ -52,8 +52,8 @@
 ### Task 2: Playlist previous occurrences and copy-forward
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Core/Storage/PlaylistRepository.swift`
-- Create: `FitnessPlaylistAppTests/PlaylistReAddTests.swift`
+- Modify: `Mixper/Core/Storage/PlaylistRepository.swift`
+- Create: `MixperTests/PlaylistReAddTests.swift`
 
 **Interfaces:**
 - Produces: `PreviousEntryOccurrence { id: UUID (entry); playlistID; playlistName; entryTitle: String; subtitle; brief; cues: [PlaylistCue] }`
@@ -68,9 +68,9 @@
 ### Task 3: Track Inspector curation controls
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Library/TrackInspectorViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Library/TrackInspectorView.swift`
-- Modify: `FitnessPlaylistAppTests/TrackInspectorViewModelTests.swift`
+- Modify: `Mixper/Features/Library/TrackInspectorViewModel.swift`
+- Modify: `Mixper/Features/Library/TrackInspectorView.swift`
+- Modify: `MixperTests/TrackInspectorViewModelTests.swift`
 
 **Interfaces:**
 - Produces on VM: `folders: [LibraryFolder]`, `updateComment(_:)`, `setPlayCount(_:)`, `resetPlayCount()`, `setFolder(_ folderID: UUID?)`.
@@ -83,9 +83,9 @@
 ### Task 4: Library folders, search comment, playcount column
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Library/LibraryViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Library/LibraryView.swift`
-- Create: `FitnessPlaylistAppTests/LibraryCurationViewModelTests.swift`
+- Modify: `Mixper/Features/Library/LibraryViewModel.swift`
+- Modify: `Mixper/Features/Library/LibraryView.swift`
+- Create: `MixperTests/LibraryCurationViewModelTests.swift`
 
 **Interfaces:**
 - Produces: `LibraryFolderFilter { all, unfiled, folder(UUID) }`
@@ -99,10 +99,10 @@
 ### Task 5: Playlist catalog and in-Playlist search
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Playlists/PlaylistCatalogViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlists/PlaylistCatalogView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift`
+- Modify: `Mixper/Features/Playlists/PlaylistCatalogViewModel.swift`
+- Modify: `Mixper/Features/Playlists/PlaylistCatalogView.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTracklistView.swift`
 - Modify: tests `PlaylistCatalogViewModelTests.swift`, `PlaylistWorkspaceViewModelTests.swift`
 
 **Interfaces:**
@@ -116,8 +116,8 @@
 ### Task 6: Re-add prompt coordinator and UI
 
 **Files:**
-- Create: `FitnessPlaylistApp/Core/Domain/ReAddCopyPlanner.swift`
-- Create: `FitnessPlaylistApp/Features/Shared/ReAddCopyPromptView.swift`
+- Create: `Mixper/Core/Domain/ReAddCopyPlanner.swift`
+- Create: `Mixper/Features/Shared/ReAddCopyPromptView.swift`
 - Modify: `LibraryViewModel.swift`, `PlaylistCatalogViewModel.swift`, `PlaylistWorkspaceViewModel.swift`, corresponding Views.
 - Tests in `PlaylistReAddTests.swift`.
 
@@ -134,9 +134,9 @@
 ### Task 7: Live scrub while armed
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveTransport.swift`
-- Modify: `FitnessPlaylistApp/Features/Live/LiveView.swift`
-- Modify: `FitnessPlaylistAppTests/LiveTests.swift`
+- Modify: `Mixper/Features/Live/LiveTransport.swift`
+- Modify: `Mixper/Features/Live/LiveView.swift`
+- Modify: `MixperTests/LiveTests.swift`
 
 **Interfaces:**
 - VM: `isScrubArmed`, `scrubHoldProgress`, `beginScrubHold()`, `continueScrubHold() -> Bool`, `endScrubHold()`, `scrub(toEffectiveFraction:) -> Bool`; `LiveViewState` includes scrub fields.
@@ -149,8 +149,8 @@
 ### Task 8: Playcount increment on completed entries
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveTransport.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Modify: `Mixper/Features/Live/LiveTransport.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
 - Tests `LiveTests.swift` / `PlaylistRepositoryTests.swift`
 
 **Interfaces:**
@@ -164,10 +164,10 @@
 ### Task 9: Appearance setting
 
 **Files:**
-- Create: `FitnessPlaylistApp/App/AppAppearance.swift`
-- Modify: `FitnessPlaylistApp/App/FitnessPlaylistApp.swift`
-- Modify: `FitnessPlaylistApp/Features/Start/StartPageView.swift`
-- Create: `FitnessPlaylistAppTests/AppAppearanceTests.swift`
+- Create: `Mixper/App/AppAppearance.swift`
+- Modify: `Mixper/App/Mixper.swift`
+- Modify: `Mixper/Features/Start/StartPageView.swift`
+- Create: `MixperTests/AppAppearanceTests.swift`
 
 **Interfaces:**
 - `enum AppAppearance: String, CaseIterable, Identifiable { system, light, dark }` with `colorScheme: ColorScheme?`; `AppStorage` key `appAppearance`; app root applies `.preferredColorScheme`; app menu + Start Page picker.
@@ -179,11 +179,11 @@
 ### Task 10: Download service, queue, and sheet
 
 **Files:**
-- Create: `FitnessPlaylistApp/Core/Downloads/DownloadService.swift`
-- Create: `FitnessPlaylistApp/Core/Downloads/DownloadQueue.swift`
-- Create: `FitnessPlaylistApp/Features/Library/DownloadSheet.swift`
+- Create: `Mixper/Core/Downloads/DownloadService.swift`
+- Create: `Mixper/Core/Downloads/DownloadQueue.swift`
+- Create: `Mixper/Features/Library/DownloadSheet.swift`
 - Modify: `LibraryViewModel.swift`, `LibraryView.swift`, `AnalysisQueuePopover.swift`
-- Create: `FitnessPlaylistAppTests/DownloadTests.swift`
+- Create: `MixperTests/DownloadTests.swift`
 
 **Interfaces:**
 - `DownloadRequest { url; destinationFolder; bitrateKbps = 320 }`

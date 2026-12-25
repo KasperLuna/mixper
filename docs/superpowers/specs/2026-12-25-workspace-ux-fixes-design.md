@@ -38,7 +38,7 @@ Fix the first-pass UX problems in the Playlists catalog and the Edit/Live playli
 
 - Existing SwiftUI + AppKit macOS app, Swift 5 language mode, macOS 14 minimum.
 - Existing Playback engine, presentation, undo/redo, auto-save, and Live safety contracts stay as they are.
-- Tests: `swift test` or `xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`.
+- Tests: `swift test` or `xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`.
 - Local data is disposable; no schema migration needed.
 
 ## Approaches for resizable panels

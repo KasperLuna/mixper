@@ -4,8 +4,8 @@
 
 Date: 2026-12-24
 Status: Superseded
-Related: `docs/superpowers/specs/2026-12-13-fitness-playlist-design.md`,
-`docs/superpowers/plans/2026-12-13-fitness-playlist-v1.md`, demo reference
+Related: `docs/superpowers/specs/2026-12-13-mixper-design.md`,
+`docs/superpowers/plans/2026-12-13-mixper-v1.md`, demo reference
 `Class player demo.html` (meeting capture, not shipped).
 
 ## Intent
@@ -217,7 +217,7 @@ program plus playlist details/cues:
 ### Show in Finder
 
 - Resolve the actual audio URL from `Track.storageMode` (`managedCopy` URL in
-  `~/Library/Application Support/FitnessPlaylist/Audio/...`, or the reference
+  `~/Library/Application Support/Mixper/Audio/...`, or the reference
   URL in place). Reveal with `NSWorkspace.shared.activateFileViewerSelecting`.
 - Context menu item **Show in Finder** on library rows, sequence track rows
   (including Block children), and song editor header. Disabled with "File

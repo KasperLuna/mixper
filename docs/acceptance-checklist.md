@@ -1,9 +1,9 @@
-# Acceptance checklist — Fitness Playlist App redesign
+# Acceptance checklist — mixper redesign
 
 **Status: AUTOMATED SUITE GREEN; MANUAL REDESIGN PASS, INSTRUCTOR SESSIONS, AND
 REMAINING MAC SPIKES NOT YET EXECUTED.** Automated verification ran on macOS
 27.0.1 / Xcode 27.3 on 2026-12-25: `swift test` and
-`xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`
+`xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`
 → 334 tests, 0 failures. ONNX Runtime 1.24.2 + BeatThis! `small0`/`final0` are
 wired. No manual visual, gesture, or audible verification of the redesign has
 been performed. The two instructor calibration sessions below have never
@@ -12,7 +12,7 @@ the Mac and both sessions are recorded.**
 
 An acceptance "pass" requires all three parts:
 
-1. Automated suite green (`FitnessPlaylistAppTests`, including `AppShellIntegrationTests` and `ExportTests`).
+1. Automated suite green (`MixperTests`, including `AppShellIntegrationTests` and `ExportTests`).
 2. Manual redesign pass below (UX, Live safety, restore) on the Mac.
 3. Session A — BPM ground truth on ≥30 of her real tracks meets the bars, and
    Session B — full classroom rehearsal on her Mac and PA.
@@ -26,7 +26,7 @@ Run:
 ```bash
 xcodegen generate
 swift test
-xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'
+xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'
 ```
 
 | Area | Representative suites / tests | Expected | Pass | Evidence |
@@ -205,7 +205,7 @@ expected, check the box, record what you saw.
 - Pass ☐  Evidence: ______________________________
 
 ### B6. Crash drill (`kill -9`, real subprocess)
-- ☐ Action: mid-play, `kill -9 <FitnessPlaylistApp pid>`; relaunch the app.
+- ☐ Action: mid-play, `kill -9 <Mixper pid>`; relaunch the app.
 - ☐ Expected: restored paused at the last journaled logical position (≤ 1 s
   loss), restored hold banner shown, **zero audio** before an explicit play
   press.
@@ -234,11 +234,11 @@ Signed: ____________________  Date: __________  Mac/OS: __________  PA/room: ___
 Tick each after verifying on the Mac. These are named doubts carried from the
 task reviews; none are proven by automated tests alone.
 
-- ☑ Full test run: whole `FitnessPlaylistAppTests` suite green on Mac under both
+- ☑ Full test run: whole `MixperTests` suite green on Mac under both
   `swift test` and `xcodebuild test` (334 tests, 0 failures each, 2026-12-25).
 - ☑ ONNX Runtime wiring spike: ONNX Runtime 1.24.2 (arm64) + bundled
   `small0`/`final0`/`logmel` models (hashes in
-  `FitnessPlaylistApp/Resources/Models/SHA256SUMS`); synthetic 120 BPM clicks
+  `Mixper/Resources/Models/SHA256SUMS`); synthetic 120 BPM clicks
   pass both models, and a real 2:48 stereo FLAC (`Jetta`) analyzed to 115.38 BPM
   high confidence, −10.20 LUFS, −0.04 dBTP in ~13 s on Debug.
 - ☐ Sparkle spike decision: signature continuity under ad-hoc signing, quarantine

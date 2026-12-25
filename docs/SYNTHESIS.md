@@ -1,4 +1,4 @@
-# Synthesis — fitness playlist app (research round 1)
+# Synthesis — mixper (research round 1)
 
 Sources: `docs/research/01`–`06` (1,714 lines). Status: pre-grill draft, not approved design.
 

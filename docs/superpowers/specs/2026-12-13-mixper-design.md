@@ -1,4 +1,4 @@
-# Design — local macOS fitness playlist app
+# Design — local macOS mixper app
 
 Date: 2026-12-13. Status: DRAFT for approval (builder check resolved 2026-12-13).
 Evidence base: `RESEARCH-BRIEF.md`, `docs/research/01`–`06`, `docs/SYNTHESIS.md`
