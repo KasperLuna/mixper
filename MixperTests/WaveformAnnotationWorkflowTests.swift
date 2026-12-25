@@ -794,6 +794,176 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
         XCTAssertEqual(viewModel.cues(for: entryID).first?.text, "now")
     }
 
+    func testInlineCuePresentsPointFormAtPlayhead() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(into: environment)
+        let context = try makeWorkspace(environment: environment, track: track)
+        let viewModel = context.viewModel
+        let entryID = context.entry.id
+
+        viewModel.setPlayhead(sourceSeconds: 7.5)
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.cue), .presented)
+        guard case let .cueForm(range, cueID) = viewModel.waveformPopover else {
+            return XCTFail("Expected cue form popover")
+        }
+        XCTAssertEqual(range, TimeRange(start: 7.5, end: 7.5))
+        XCTAssertNil(cueID)
+        XCTAssertNil(viewModel.selectedAnnotation)
+
+        XCTAssertTrue(
+            viewModel.applySelection(.cue(text: "Point", tag: .build), to: range)
+        )
+        let cue = try XCTUnwrap(viewModel.cues(for: entryID).first)
+        XCTAssertEqual(cue.startSeconds, 7.5, accuracy: 1e-9)
+        XCTAssertNil(cue.endSeconds)
+        XCTAssertEqual(cue.text, "Point")
+    }
+
+    func testInlineVolumeUsesWholeTrackWithoutRangeAndSelectionRangeWhenPresent() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(into: environment)
+        let context = try makeWorkspace(environment: environment, track: track)
+        let viewModel = context.viewModel
+
+        XCTAssertNil(viewModel.waveformEditor.selection)
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.volume), .presented)
+        XCTAssertEqual(
+            viewModel.waveformPopover,
+            .levelForm(range: nil, editID: nil, scope: .wholeTrack)
+        )
+
+        let selection = TimeRange(start: 4, end: 8)
+        viewModel.waveformEditor.selectSourceRange(selection)
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.volume), .presented)
+        XCTAssertEqual(
+            viewModel.waveformPopover,
+            .levelForm(range: selection, editID: nil, scope: .range)
+        )
+    }
+
+    func testInlineSegmentNeedsRangeThenPresentsForSelection() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(into: environment)
+        let context = try makeWorkspace(environment: environment, track: track)
+        let viewModel = context.viewModel
+        let entryID = context.entry.id
+
+        XCTAssertTrue(viewModel.createCue(from: TimeRange(start: 1, end: 2), text: "cue", tag: nil))
+        let cue = try XCTUnwrap(viewModel.cues(for: entryID).first)
+        XCTAssertTrue(viewModel.selectCue(id: cue.id))
+        XCTAssertNotNil(viewModel.selectedAnnotation)
+        viewModel.dismissWaveformPopover(clearSelection: false)
+        viewModel.waveformEditor.selectSourceRange(nil)
+
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.segment), .needsRange)
+        XCTAssertNil(viewModel.waveformPopover)
+        XCTAssertNotNil(viewModel.selectedAnnotation)
+
+        let selection = TimeRange(start: 4, end: 8)
+        viewModel.waveformEditor.selectSourceRange(selection)
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.segment), .presented)
+        XCTAssertEqual(
+            viewModel.waveformPopover,
+            .segmentForm(range: selection, segmentID: nil)
+        )
+        XCTAssertNil(viewModel.selectedAnnotation)
+    }
+
+    func testInlineCutNeedsRangeThenCreatesHardCutFromSelectionAndRejectsOverlap() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(into: environment)
+        let context = try makeWorkspace(environment: environment, track: track)
+        let viewModel = context.viewModel
+        let entryID = context.entry.id
+
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.cut), .needsRange)
+        XCTAssertNil(viewModel.waveformPopover)
+        XCTAssertTrue(viewModel.edits(for: entryID).isEmpty)
+
+        let selection = TimeRange(start: 2, end: 5)
+        viewModel.waveformEditor.selectSourceRange(selection)
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.cut), .created)
+        XCTAssertNil(viewModel.waveformPopover)
+        XCTAssertNil(viewModel.waveformEditor.selection)
+        XCTAssertNil(viewModel.errorMessage)
+        XCTAssertEqual(viewModel.edits(for: entryID).count, 1)
+        XCTAssertEqual(viewModel.edits(for: entryID).first?.kind, .hardCut)
+        XCTAssertEqual(viewModel.edits(for: entryID).first?.startSeconds, 2)
+        XCTAssertEqual(viewModel.edits(for: entryID).first?.endSeconds, 5)
+
+        let overlapping = TimeRange(start: 4, end: 7)
+        viewModel.waveformEditor.selectSourceRange(overlapping)
+        XCTAssertEqual(viewModel.performInlineAnnotationAction(.cut), .rejected)
+        XCTAssertNotNil(viewModel.errorMessage)
+        XCTAssertEqual(viewModel.edits(for: entryID).count, 1)
+    }
+
+    func testInlineActionsUnavailableWhileWaveformPendingOrReadOnly() throws {
+        let environment = try makeEnvironment()
+        let pendingTrack = try importTrack(into: environment)
+        let pending = try makeWorkspace(
+            environment: environment,
+            track: pendingTrack,
+            seedPeaks: false
+        )
+        let pendingViewModel = pending.viewModel
+        let allActions: [InlineAnnotationAction] = [.cue, .segment, .cut, .volume]
+
+        XCTAssertFalse(pendingViewModel.canAnnotateWaveform)
+        XCTAssertFalse(pendingViewModel.waveformEditor.isWaveformReady)
+        for action in allActions {
+            XCTAssertEqual(
+                pendingViewModel.performInlineAnnotationAction(action),
+                .unavailable
+            )
+        }
+        XCTAssertNil(pendingViewModel.waveformPopover)
+        XCTAssertTrue(pendingViewModel.cues(for: pending.entry.id).isEmpty)
+        XCTAssertTrue(pendingViewModel.edits(for: pending.entry.id).isEmpty)
+        XCTAssertTrue(pendingViewModel.segments(for: pending.entry.id).isEmpty)
+
+        let readyTrack = try importTrack(into: environment)
+        let ready = try makeWorkspace(environment: environment, track: readyTrack)
+        let readyViewModel = ready.viewModel
+        readyViewModel.mode = .live
+        XCTAssertTrue(readyViewModel.waveformEditor.isReadOnly)
+        XCTAssertFalse(readyViewModel.canAnnotateWaveform)
+        for action in allActions {
+            XCTAssertEqual(
+                readyViewModel.performInlineAnnotationAction(action),
+                .unavailable
+            )
+        }
+        XCTAssertNil(readyViewModel.waveformPopover)
+        XCTAssertTrue(readyViewModel.cues(for: ready.entry.id).isEmpty)
+        XCTAssertTrue(readyViewModel.edits(for: ready.entry.id).isEmpty)
+        XCTAssertTrue(readyViewModel.segments(for: ready.entry.id).isEmpty)
+    }
+
+    func testSelectionOptionsAreCuesFirstWithExactSubtitles() {
+        XCTAssertEqual(WaveformSelectionOption.allCases, [.cue, .segment, .edit])
+        XCTAssertEqual(WaveformSelectionOption.cue.title, "Cue")
+        XCTAssertEqual(WaveformSelectionOption.cue.subtitle, "Note/time marker for this playlist")
+        XCTAssertEqual(WaveformSelectionOption.segment.title, "Segment")
+        XCTAssertEqual(
+            WaveformSelectionOption.segment.subtitle,
+            "Reusable range saved to this track"
+        )
+        XCTAssertEqual(WaveformSelectionOption.edit.title, "Edit")
+        XCTAssertEqual(WaveformSelectionOption.edit.subtitle, "Cut or volume change")
+    }
+
+    func testEditOptionsUseHardCutAndVolumeLevelTitlesAndSubtitles() {
+        XCTAssertEqual(WaveformEditOption.allCases, [.cut, .level])
+        XCTAssertEqual(WaveformEditOption.cut.title, "Hard Cut")
+        XCTAssertEqual(WaveformEditOption.cut.subtitle, "Remove audio range from playback")
+        XCTAssertEqual(WaveformEditOption.level.title, "Volume (Level)")
+        XCTAssertEqual(
+            WaveformEditOption.level.subtitle,
+            "Changes loudness over a range or the whole track"
+        )
+    }
+
     func testCommitWaveformSelectionManipulationUpdatesCueSegmentAndEdits() throws {
         let environment = try makeEnvironment()
         let track = try importTrack(seconds: 20, into: environment)

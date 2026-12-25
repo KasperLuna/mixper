@@ -4,11 +4,14 @@ struct AnnotationListView: View {
     @ObservedObject var viewModel: PlaylistWorkspaceViewModel
     let entryID: UUID
 
+    @State private var rangeHint: String?
+    @State private var rangeHintAction: InlineAnnotationAction?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             cuesSection
-            segmentsSection
             editsSection
+            segmentsSection
         }
     }
 
@@ -28,10 +31,20 @@ struct AnnotationListView: View {
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
+            Text("Track-wide · shared by every Playlist using this Track.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if rows.isEmpty {
-                Text("No Segments for this Track.")
+                Text("No Segments on this track yet.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    inlineAddButton("Add Segment", action: .segment, systemImage: "plus")
+                }
+                if rangeHintAction == .segment, let rangeHint {
+                    rangeHintText(rangeHint)
+                }
             } else {
                 VStack(spacing: 4) {
                     ForEach(rows) { segment in
@@ -100,10 +113,17 @@ struct AnnotationListView: View {
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
+            Text("Notes at a point or range, shown in Live for this Playlist.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if rows.isEmpty {
-                Text("No Cues for this entry.")
+                Text("No cues on this track yet.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    inlineAddButton("Add Cue", action: .cue, systemImage: "flag")
+                }
             } else {
                 VStack(spacing: 4) {
                     ForEach(rows) { row in
@@ -168,16 +188,27 @@ struct AnnotationListView: View {
         let rows = viewModel.editRows(for: entryID)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Edits")
+                Text("Cuts & Volume (Edits)")
                     .font(.headline)
                 Text("\(rows.count)")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
+            Text("Audio changes for this track only; the file stays untouched.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if rows.isEmpty {
-                Text("No Edits for this entry.")
+                Text("No cuts or volume changes on this track yet.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    inlineAddButton("Add Cut", action: .cut, systemImage: "scissors")
+                    inlineAddButton("Add Volume", action: .volume, systemImage: "slider.horizontal.3")
+                }
+                if rangeHintAction == .cut, let rangeHint {
+                    rangeHintText(rangeHint)
+                }
             } else {
                 VStack(spacing: 4) {
                     ForEach(rows) { row in
@@ -186,6 +217,45 @@ struct AnnotationListView: View {
                 }
             }
         }
+    }
+
+    private func inlineAddButton(
+        _ title: String,
+        action: InlineAnnotationAction,
+        systemImage: String
+    ) -> some View {
+        Button {
+            performInlineAction(action)
+        } label: {
+            Label(title, systemImage: systemImage)
+                .font(.callout)
+                .frame(minHeight: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .disabled(!viewModel.canAnnotateWaveform)
+        .accessibilityLabel(title)
+    }
+
+    private func performInlineAction(_ action: InlineAnnotationAction) {
+        switch viewModel.performInlineAnnotationAction(action) {
+        case .needsRange:
+            rangeHint = "Drag across the waveform to select a range first."
+            rangeHintAction = action
+        case .presented, .created:
+            rangeHint = nil
+            rangeHintAction = nil
+        case .rejected, .unavailable:
+            break
+        }
+    }
+
+    private func rangeHintText(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(MixperColors.info.foreground.color)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(text)
     }
 
     private func editRow(_ row: PlaylistEditRow) -> some View {
@@ -256,8 +326,8 @@ struct AnnotationListView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Delete Level edit")
-            .accessibilityLabel("Delete Level")
+            .help("Delete Volume (Level)")
+            .accessibilityLabel("Delete Volume (Level)")
         }
     }
 

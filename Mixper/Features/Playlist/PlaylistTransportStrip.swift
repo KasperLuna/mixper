@@ -182,6 +182,24 @@ struct EditTopBand: View {
                 )
                 .frame(width: proxy.size.width, height: proxy.size.height)
 
+                if let caption = waveformCaption {
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.regularMaterial, in: Capsule())
+                        .allowsHitTesting(false)
+                        .accessibilityLabel(caption)
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: .infinity,
+                            alignment: .bottomLeading
+                        )
+                        .padding(6)
+                        .allowsHitTesting(false)
+                }
+
                 let anchorX = min(
                     max(CGFloat(viewModel.waveformPopoverAnchorNormalizedX) * proxy.size.width, 0),
                     proxy.size.width
@@ -214,18 +232,31 @@ struct EditTopBand: View {
         }
     }
 
+    private var waveformCaption: String? {
+        guard viewModel.mode == .edit,
+              let entryID = viewModel.selectedEntryID,
+              let track = viewModel.track(for: entryID),
+              track.status == .present else {
+            return nil
+        }
+        if viewModel.isWaveformReady {
+            return "Drag across the waveform to select a range for a Cue, Segment, Hard Cut, or Volume change."
+        }
+        return "Waiting for analysis — waveform range actions unlock when analysis finishes."
+    }
+
     private var waveformActions: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button {
                 viewModel.presentCueAtPlayhead()
             } label: {
-                Label("Add cue at playhead", systemImage: "plus.circle")
+                Label("Add Cue at playhead", systemImage: "plus.circle")
                     .font(.caption)
                     .lineLimit(1)
             }
             .disabled(!viewModel.canAnnotateWaveform)
-            .help("Add a point Cue at the Source Time playhead")
-            .accessibilityLabel("Add cue at playhead")
+            .help("Add a point Cue at the playhead")
+            .accessibilityLabel("Add Cue at playhead")
 
             if viewModel.waveformEditor.selection != nil {
                 Button("Clear selection") {

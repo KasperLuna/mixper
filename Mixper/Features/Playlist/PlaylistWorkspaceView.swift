@@ -180,7 +180,7 @@ struct PlaylistWorkspaceView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Select a Track")
                 .font(.title2.weight(.semibold))
-            Text("Choose a Track in the Tracklist to edit its title, subtext, brief, Cues, and Edits.")
+            Text("Choose a Track in the Tracklist to edit its title, subtext, brief, cues, cuts, and volume.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -192,31 +192,72 @@ struct PlaylistWorkspaceView: View {
         entryID: UUID,
         presentation: PlaylistEntryPresentation
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            TextField("Title", text: titleBinding(for: entryID))
-                .textFieldStyle(.plain)
-                .font(.system(size: 28, weight: .bold))
-                .accessibilityLabel("Entry title")
-                .help("Title shown for this Playlist Entry; defaults to the Track title")
-            TextField("Subtext", text: subtitleBinding(for: entryID))
-                .textFieldStyle(.plain)
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel("Subtext")
-                .help("Subtext for this Playlist Entry")
-            TextField("Brief", text: briefBinding(for: entryID), axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1...3)
-                .accessibilityLabel("Track brief")
-                .help("Brief for this Playlist Entry")
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Title")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                editableFieldChrome {
+                    TextField("Track title", text: titleBinding(for: entryID))
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 28, weight: .bold))
+                        .accessibilityLabel("Title")
+                        .help("Title shown for this Playlist Entry; defaults to the Track title")
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Subtext — e.g. Track 3 · 4 sets")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                editableFieldChrome {
+                    TextField("e.g. Track 3 · 4 sets", text: subtitleBinding(for: entryID))
+                        .textFieldStyle(.plain)
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Subtext — e.g. Track 3 · 4 sets")
+                        .help("Subtext for this Playlist Entry")
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Brief — note shown during class")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                editableFieldChrome {
+                    TextField(
+                        "Note shown during class",
+                        text: briefBinding(for: entryID),
+                        axis: .vertical
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1...3)
+                    .accessibilityLabel("Brief — note shown during class")
+                    .help("Brief for this Playlist Entry")
+                }
+            }
             if presentation.isTitleOverridden {
                 Text("Custom title · default \(presentation.defaultTitle)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func editableFieldChrome<Content: View>(
+        @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        content()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.secondary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
+            )
     }
 
     private var tombstoneBanner: some View {
@@ -371,62 +412,109 @@ struct WorkspaceWaveformPopoverView: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func selectionActions(_ request: SelectionRequest) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Apply to range")
+    private func popoverHeading(_ title: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
                 .font(.headline)
-            Text("\(rangeLabel(request.range)) · Source Time")
+            Spacer(minLength: 8)
+            Button {
+                viewModel.dismissWaveformPopover(clearSelection: true)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .frame(minWidth: 24, minHeight: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close")
+            .accessibilityLabel("Close")
+        }
+    }
+
+    @ViewBuilder
+    private func optionButton(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        prominent: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let base = Button(action: action) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: systemImage)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.callout.weight(.semibold))
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("\(title) — \(subtitle)")
+
+        if prominent {
+            base.buttonStyle(.borderedProminent)
+        } else {
+            base.buttonStyle(.bordered)
+        }
+    }
+
+    private func selectionActions(_ request: SelectionRequest) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            popoverHeading("Apply to range")
+            Text("\(rangeLabel(request.range)) · original track time")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-            HStack(spacing: 8) {
+            VStack(spacing: 6) {
                 ForEach(WaveformSelectionOption.allCases) { option in
-                    Button {
+                    optionButton(
+                        title: option.title,
+                        subtitle: option.subtitle,
+                        systemImage: option.systemImage,
+                        prominent: option == .cue
+                    ) {
                         viewModel.chooseSelectionOption(option)
-                    } label: {
-                        Label(option.title, systemImage: option.systemImage)
                     }
-                    .buttonStyle(.bordered)
-                    .help("Create a \(option.title) on the selected waveform range")
-                    .accessibilityLabel("\(option.title) on selected range")
                 }
             }
-            Button("Cancel") {
-                viewModel.dismissWaveformPopover(clearSelection: true)
-            }
-            .buttonStyle(.link)
-            .accessibilityLabel("Cancel selection")
         }
     }
 
     private func editChoice(_ request: SelectionRequest) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Edit")
-                .font(.headline)
-            Text("\(rangeLabel(request.range)) · Source Time")
+        VStack(alignment: .leading, spacing: 10) {
+            popoverHeading("Audio change")
+            Text("\(rangeLabel(request.range)) · original track time")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-            HStack(spacing: 8) {
+            VStack(spacing: 6) {
                 ForEach(WaveformEditOption.allCases) { option in
-                    Button {
+                    optionButton(
+                        title: option.title,
+                        subtitle: option.subtitle,
+                        systemImage: option.systemImage,
+                        prominent: false
+                    ) {
                         viewModel.chooseEditOption(option)
-                    } label: {
-                        Label(option.title, systemImage: option.systemImage)
                     }
-                    .buttonStyle(.bordered)
-                    .help(option == .cut ? "Hard Cut removes this source range from playback" : "Level changes gain over a range or the whole entry")
-                    .accessibilityLabel(option.title)
                 }
             }
-            Button("Back") {
-                viewModel.waveformPopover = .selection(request)
+            HStack {
+                Button {
+                    viewModel.waveformPopover = .selection(request)
+                } label: {
+                    Label("Back", systemImage: "chevron.left")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Back to annotation choices")
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.link)
-            .accessibilityLabel("Back to annotation choices")
-            Button("Cancel") {
-                viewModel.dismissWaveformPopover(clearSelection: true)
-            }
-            .buttonStyle(.link)
-            .accessibilityLabel("Cancel edit")
         }
     }
 
@@ -435,18 +523,23 @@ struct WorkspaceWaveformPopoverView: View {
         return VStack(alignment: .leading, spacing: 8) {
             Text(cueID == nil ? (isPoint ? "New Point Cue" : "New Range Cue") : "Edit Cue")
                 .font(.headline)
-            Text(isPoint ? "\(rangeLabel(range)) · Source Time" : "\(rangeLabel(range)) · Source Time")
+            Text("\(rangeLabel(range)) · original track time")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             TextField("Cue text", text: $cueText)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Cue text")
+            Text("Tag (optional)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Picker("Tag", selection: $cueTagRaw) {
                 Text("No tag").tag("")
                 ForEach(AnnotationTag.allCases, id: \.rawValue) { tag in
                     Text(tag.label).tag(tag.rawValue)
                 }
             }
+            .labelsHidden()
+            .accessibilityLabel("Tag (optional)")
             if let tag = AnnotationTag(rawValue: cueTagRaw) {
                 TagChip(tag: tag)
             }
@@ -469,7 +562,7 @@ struct WorkspaceWaveformPopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(segmentID == nil ? "New Segment" : "Edit Segment")
                 .font(.headline)
-            Text("\(rangeLabel(range)) · Source Time")
+            Text("\(rangeLabel(range)) · original track time")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             TextField("Segment name", text: $segmentName)
@@ -481,11 +574,13 @@ struct WorkspaceWaveformPopoverView: View {
                 }
             }
             TagChip(tag: segmentTag)
-            Text(PlaylistWorkspaceViewModel.sharedSegmentHint)
+            Text("Track-level Segment — shared by every Playlist using this Track.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(PlaylistWorkspaceViewModel.sharedSegmentHint)
+                .accessibilityLabel(
+                    "Track-level Segment — shared by every Playlist using this Track."
+                )
             HStack {
                 if let segmentID {
                     Button(role: .destructive) {
@@ -518,18 +613,22 @@ struct WorkspaceWaveformPopoverView: View {
 
     private func levelForm(range: TimeRange?, editID: UUID?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(editID == nil ? "New Level" : "Edit Level")
+            Text(editID == nil ? "New Volume (Level)" : "Edit Volume (Level)")
                 .font(.headline)
+            Text("Changes loudness over a range or the whole track.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if let range {
-                Text("\(rangeLabel(range)) · Source Time")
+                Text("\(rangeLabel(range)) · original track time")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Picker("Apply to", selection: $levelScope) {
+                Picker("Apply Volume to", selection: $levelScope) {
                     Text("Range").tag(WaveformLevelScope.range)
                     Text("Whole track").tag(WaveformLevelScope.wholeTrack)
                 }
                 .pickerStyle(.segmented)
-                .accessibilityLabel("Level scope")
+                .accessibilityLabel("Apply Volume to")
             } else {
                 Text("Whole track")
                     .font(.caption)
@@ -572,12 +671,12 @@ struct WorkspaceWaveformPopoverView: View {
                 Button("Cancel") {
                     viewModel.dismissWaveformPopover(clearSelection: true)
                 }
-                Button(editID == nil ? "Add Level" : "Update Level") {
+                Button(editID == nil ? "Add Volume" : "Update Volume") {
                     commitLevel(range: range, editID: editID)
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!viewModel.canAnnotateWaveform)
-                .accessibilityLabel(editID == nil ? "Add Level" : "Update Level")
+                .accessibilityLabel(editID == nil ? "Add Volume" : "Update Volume")
             }
         }
     }
@@ -587,7 +686,11 @@ struct WorkspaceWaveformPopoverView: View {
         return VStack(alignment: .leading, spacing: 8) {
             Text("Edit Hard Cut")
                 .font(.headline)
-            Text("\(rangeLabel(range)) · Source Time")
+            Text("Removes this audio range from playback; the waveform stays in place under a gray mark.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("\(rangeLabel(range)) · original track time")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
@@ -643,8 +746,8 @@ struct WorkspaceWaveformPopoverView: View {
                 Button("Close") {
                     viewModel.dismissWaveformPopover(clearSelection: true)
                 }
-                .accessibilityLabel("Close Hard Cut editor")
-                Button("Apply Cut") {
+                .accessibilityLabel("Close")
+                Button("Apply Hard Cut") {
                     let updated = TimeRange(start: cutStartSeconds, end: cutEndSeconds)
                     if viewModel.updateHardCut(id: editID, range: updated) {
                         viewModel.dismissWaveformPopover(clearSelection: true)
@@ -652,7 +755,7 @@ struct WorkspaceWaveformPopoverView: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!viewModel.canAnnotateWaveform)
-                .accessibilityLabel("Apply Hard Cut range")
+                .accessibilityLabel("Apply Hard Cut")
             }
         }
     }

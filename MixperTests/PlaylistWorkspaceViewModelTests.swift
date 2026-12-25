@@ -2035,7 +2035,7 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(cutRow.detailText, "0:02–0:04 · In cut")
         XCTAssertEqual(cutRow.actionTitle, "Restore")
         let wholeRow = try XCTUnwrap(editRows.first { $0.id == wholeLevel.id })
-        XCTAssertEqual(wholeRow.title, "Level")
+        XCTAssertEqual(wholeRow.title, "Volume (Level)")
         XCTAssertEqual(wholeRow.rangeText, "Whole entry")
         XCTAssertEqual(wholeRow.gainText, "+3.0 dB")
         XCTAssertEqual(wholeRow.detailText, "Whole entry · +3.0 dB")

@@ -164,6 +164,14 @@ enum WaveformSelectionOption: String, CaseIterable, Identifiable, Equatable {
         }
     }
 
+    var subtitle: String {
+        switch self {
+        case .cue: return "Note/time marker for this playlist"
+        case .segment: return "Reusable range saved to this track"
+        case .edit: return "Cut or volume change"
+        }
+    }
+
     var systemImage: String {
         switch self {
         case .cue: return "flag"
@@ -181,8 +189,15 @@ enum WaveformEditOption: String, CaseIterable, Identifiable, Equatable {
 
     var title: String {
         switch self {
-        case .cut: return "Cut"
-        case .level: return "Level"
+        case .cut: return "Hard Cut"
+        case .level: return "Volume (Level)"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .cut: return "Remove audio range from playback"
+        case .level: return "Changes loudness over a range or the whole track"
         }
     }
 
@@ -192,6 +207,21 @@ enum WaveformEditOption: String, CaseIterable, Identifiable, Equatable {
         case .level: return "slider.horizontal.3"
         }
     }
+}
+
+enum InlineAnnotationAction: Equatable {
+    case cue
+    case segment
+    case cut
+    case volume
+}
+
+enum InlineAnnotationOutcome: Equatable {
+    case presented
+    case created
+    case needsRange
+    case rejected
+    case unavailable
 }
 
 enum WaveformLevelScope: String, Equatable {
@@ -1605,6 +1635,42 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         waveformPopover = .cueForm(range: TimeRange(start: time, end: time), cueID: nil)
     }
 
+    @discardableResult
+    func performInlineAnnotationAction(_ action: InlineAnnotationAction) -> InlineAnnotationOutcome {
+        guard canAnnotateWaveform else { return .unavailable }
+        let selection = waveformEditor.selection.flatMap {
+            $0.duration > 0 ? $0 : nil
+        }
+        switch action {
+        case .cue:
+            presentCueAtPlayhead()
+            return .presented
+        case .segment:
+            guard let range = selection else { return .needsRange }
+            selectedAnnotation = nil
+            waveformPopover = .segmentForm(range: range, segmentID: nil)
+            return .presented
+        case .cut:
+            guard let range = selection else { return .needsRange }
+            guard applySelection(.hardCut, to: range) else { return .rejected }
+            dismissWaveformPopover(clearSelection: true)
+            return .created
+        case .volume:
+            let range: TimeRange?
+            let scope: WaveformLevelScope
+            if let selection {
+                range = selection
+                scope = .range
+            } else {
+                range = nil
+                scope = .wholeTrack
+            }
+            selectedAnnotation = nil
+            waveformPopover = .levelForm(range: range, editID: nil, scope: scope)
+            return .presented
+        }
+    }
+
     func dismissWaveformPopover(clearSelection: Bool = false) {
         waveformPopover = nil
         if clearSelection {
@@ -2133,7 +2199,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 let gainText = String(format: "%+.1f dB", edit.gainDB)
                 return PlaylistEditRow(
                     edit: edit,
-                    title: "Level",
+                    title: "Volume (Level)",
                     rangeText: rangeText,
                     statusText: nil,
                     gainText: gainText,
