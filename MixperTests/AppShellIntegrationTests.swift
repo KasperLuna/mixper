@@ -644,4 +644,35 @@ final class AppShellIntegrationTests: XCTestCase {
         let importedID = try XCTUnwrap(summary.importedTrackIDs.first)
         XCTAssertNotNil(workspace.tracksByID[importedID])
     }
+
+    func testScanSummaryRoutesToLibraryBanner() async throws {
+        let environment = try makeEnvironment()
+        let importedID = UUID()
+        let summary = ImportSummary(
+            importedTrackIDs: [importedID],
+            undecodable: [
+                (
+                    URL(fileURLWithPath: "/tmp/clip.wav"),
+                    "not a supported audio file"
+                )
+            ]
+        )
+
+        environment.shell.sourceFolderCoordinator?.onImportSummary?(summary)
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(environment.shell.lastImportSummary?.importedTrackIDs, [importedID])
+        let librarySummary = try XCTUnwrap(environment.shell.library?.lastImportSummary)
+        XCTAssertEqual(librarySummary.importedTrackIDs, [importedID])
+        XCTAssertEqual(librarySummary.feedbackTitle, "Import finished with issues")
+        XCTAssertEqual(
+            librarySummary.feedbackLines,
+            [
+                "Added 1 Track.",
+                "Could not import clip.wav: not a supported audio file"
+            ]
+        )
+    }
 }

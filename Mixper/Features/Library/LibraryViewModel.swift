@@ -764,6 +764,10 @@ final class LibraryViewModel: ObservableObject {
         lastImportSummary = nil
     }
 
+    func recordImportSummary(_ summary: ImportSummary) {
+        lastImportSummary = summary
+    }
+
     // MARK: - BPM correction
 
     func updateBPM(trackID: UUID, bpm: Double) {

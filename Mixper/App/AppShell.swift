@@ -501,6 +501,7 @@ final class AppShell: ObservableObject {
         coordinator.onImportSummary = { [weak self] summary in
             Task { @MainActor in
                 self?.lastImportSummary = summary
+                self?.library?.recordImportSummary(summary)
                 self?.library?.refresh()
                 self?.workspace?.refreshTrackCatalog()
             }

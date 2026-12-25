@@ -454,12 +454,16 @@ struct LibraryView: View {
             .padding(.vertical, 6)
             .background(MixperColors.info.surface.color)
         }
-        if let summary = viewModel.lastImportSummary, summary.hasFailures {
+        if let summary = viewModel.lastImportSummary {
             banner(
-                icon: "exclamationmark.triangle.fill",
-                palette: MixperColors.error,
-                title: "Some files could not be imported",
-                lines: summary.failureLines
+                icon: summary.hasFailures
+                    ? "exclamationmark.triangle.fill"
+                    : (summary.hasNewTracks ? "checkmark.circle.fill" : "info.circle.fill"),
+                palette: summary.hasFailures
+                    ? MixperColors.warning
+                    : (summary.hasNewTracks ? MixperColors.success : MixperColors.info),
+                title: summary.feedbackTitle,
+                lines: summary.feedbackLines
             ) {
                 Button("Dismiss") {
                     viewModel.dismissImportSummary()

@@ -41,6 +41,37 @@ struct ImportSummary {
     }
 }
 
+extension ImportSummary {
+    var hasNewTracks: Bool {
+        !importedTrackIDs.isEmpty || !revivedTrackIDs.isEmpty
+    }
+
+    var resultLines: [String] {
+        var lines: [String] = []
+        if !importedTrackIDs.isEmpty {
+            let count = importedTrackIDs.count
+            lines.append("Added \(count) \(count == 1 ? "Track" : "Tracks").")
+        }
+        if !revivedTrackIDs.isEmpty {
+            let count = revivedTrackIDs.count
+            lines.append("Restored \(count) deleted \(count == 1 ? "Track" : "Tracks").")
+        }
+        if !duplicateTrackIDs.isEmpty {
+            let count = duplicateTrackIDs.count
+            lines.append("Skipped \(count) duplicate \(count == 1 ? "file" : "files").")
+        }
+        return lines.isEmpty ? ["No new audio files found."] : lines
+    }
+
+    var feedbackTitle: String {
+        hasFailures ? "Import finished with issues" : "Import finished"
+    }
+
+    var feedbackLines: [String] {
+        resultLines + failureLines.map { "Could not import \($0)" }
+    }
+}
+
 enum TrackReconcileResult: Equatable {
     case present(trackID: UUID)
     case relinked(trackID: UUID, movedTo: URL)
