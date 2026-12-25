@@ -74,6 +74,30 @@ struct TrackInspectorDraft: Equatable {
         return parsedBPM == nil
     }
 
+    /// Resyncs fields from an external reload while preserving in-progress
+    /// user edits in every dirty field group.
+    func syncingFromPersisted(
+        _ synced: TrackInspectorDraft,
+        saved: TrackInspectorDraft
+    ) -> (draft: TrackInspectorDraft, savedDraft: TrackInspectorDraft) {
+        var nextDraft = synced
+        if metadataChanged(comparedTo: saved) {
+            nextDraft.title = title
+            nextDraft.artist = artist
+            nextDraft.genre = genre
+        }
+        if commentChanged(comparedTo: saved) {
+            nextDraft.comment = comment
+        }
+        if playCountText != saved.playCountText {
+            nextDraft.playCountText = playCountText
+        }
+        if bpmChanged(comparedTo: saved) {
+            nextDraft.bpmText = bpmText
+        }
+        return (nextDraft, synced)
+    }
+
     /// Merges a persisted snapshot back into draft/saved pairs while preserving
     /// user-entered values for fields whose save failed or was not attempted.
     func mergingAfterSave(

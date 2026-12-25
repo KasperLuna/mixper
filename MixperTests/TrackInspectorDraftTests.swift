@@ -252,4 +252,68 @@ final class TrackInspectorDraftTests: XCTestCase {
         XCTAssertEqual(allFailed.draft, draft)
         XCTAssertEqual(allFailed.savedDraft, saved)
     }
+
+    func testPartialSuccessReloadPreservesFailedDraftEdits() {
+        let saved = TrackInspectorDraft(
+            track: makeTrack(title: "Old title", comment: "Old comment", playCount: 7),
+            analysis: makeAnalysis(bpmDetected: 120)
+        )
+        var draft = saved
+        draft.title = "New title"
+        draft.comment = "New comment"
+        draft.playCountText = "9"
+
+        // Metadata persisted, then comment save failed: persisted snapshot has
+        // only the metadata and play-count reload still pending/failed.
+        let partialSynced = TrackInspectorDraft(
+            track: makeTrack(title: "New title", comment: "Old comment", playCount: 7),
+            analysis: makeAnalysis(bpmDetected: 120)
+        )
+        let afterFailure = draft.mergingAfterSave(
+            synced: partialSynced,
+            saved: saved,
+            failedFields: [.comment, .playCount]
+        )
+        XCTAssertEqual(afterFailure.draft.title, "New title")
+        XCTAssertEqual(afterFailure.savedDraft.title, "New title")
+        XCTAssertEqual(afterFailure.draft.comment, "New comment")
+        XCTAssertEqual(afterFailure.savedDraft.comment, "Old comment")
+        XCTAssertEqual(afterFailure.draft.playCountText, "9")
+        XCTAssertEqual(afterFailure.savedDraft.playCountText, "7")
+        XCTAssertTrue(afterFailure.draft.hasUnsavedChanges(comparedTo: afterFailure.savedDraft))
+
+        // The reload's onChange must not overwrite the failed comment edit.
+        let afterOnChange = afterFailure.draft.syncingFromPersisted(
+            partialSynced,
+            saved: afterFailure.savedDraft
+        )
+        XCTAssertEqual(afterOnChange.draft.title, "New title")
+        XCTAssertEqual(afterOnChange.savedDraft.title, "New title")
+        XCTAssertEqual(afterOnChange.draft.comment, "New comment")
+        XCTAssertEqual(afterOnChange.savedDraft.comment, "Old comment")
+        XCTAssertEqual(afterOnChange.draft.playCountText, "9")
+        XCTAssertEqual(afterOnChange.savedDraft.playCountText, "7")
+        XCTAssertTrue(afterOnChange.draft.hasUnsavedChanges(comparedTo: afterOnChange.savedDraft))
+    }
+
+    func testExternalReloadPreservesDirtyEditsAndUpdatesCleanFields() {
+        let saved = TrackInspectorDraft(
+            track: makeTrack(title: "Old title", comment: "Old comment", playCount: 7),
+            analysis: makeAnalysis(bpmDetected: 120)
+        )
+        var draft = saved
+        draft.title = "Unsaved title"
+        let synced = TrackInspectorDraft(
+            track: makeTrack(title: "Old title", comment: "External comment", playCount: 8),
+            analysis: makeAnalysis(bpmDetected: 124)
+        )
+        let merged = draft.syncingFromPersisted(synced, saved: saved)
+        XCTAssertEqual(merged.draft.title, "Unsaved title")
+        XCTAssertEqual(merged.savedDraft.title, "Old title")
+        XCTAssertEqual(merged.draft.comment, "External comment")
+        XCTAssertEqual(merged.savedDraft.comment, "External comment")
+        XCTAssertEqual(merged.draft.playCountText, "8")
+        XCTAssertEqual(merged.draft.bpmText, "124")
+        XCTAssertTrue(merged.draft.hasUnsavedChanges(comparedTo: merged.savedDraft))
+    }
 }

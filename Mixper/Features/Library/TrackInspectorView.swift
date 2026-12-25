@@ -64,8 +64,8 @@ struct TrackInspectorView: View {
             }
         }
         .frame(minWidth: 620, idealWidth: 680, minHeight: 620, idealHeight: 720)
-        .onChange(of: viewModel.track) { _, _ in syncDrafts() }
-        .onChange(of: viewModel.analysis) { _, _ in syncDrafts() }
+        .onChange(of: viewModel.track) { _, _ in syncDraftsPreservingDirtyEdits() }
+        .onChange(of: viewModel.analysis) { _, _ in syncDraftsPreservingDirtyEdits() }
         .onReceive(viewModel.waveformEditor.$selectionDragCompleted) { request in
             handleCompletedDrag(request)
         }
@@ -695,6 +695,16 @@ struct TrackInspectorView: View {
         )
         draft = synced
         savedDraft = synced
+    }
+
+    private func syncDraftsPreservingDirtyEdits() {
+        let synced = TrackInspectorDraft(
+            track: viewModel.track,
+            analysis: viewModel.analysis
+        )
+        let merged = draft.syncingFromPersisted(synced, saved: savedDraft)
+        draft = merged.draft
+        savedDraft = merged.savedDraft
     }
 
     private func saveAllChanges() {
