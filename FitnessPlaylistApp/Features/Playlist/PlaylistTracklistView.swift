@@ -76,7 +76,7 @@ struct PlaylistTracklistView: View {
                         viewModel: viewModel,
                         onCancel: { showingAddTracks = false }
                     ) { trackIDs in
-                        viewModel.addTracks(trackIDs)
+                        viewModel.requestAddTracks(trackIDs)
                         showingAddTracks = false
                     }
                 }
@@ -85,6 +85,15 @@ struct PlaylistTracklistView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search titles, notes, cues", text: $viewModel.searchText)
+                    .textFieldStyle(.plain)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
             HStack(spacing: 8) {
                 Toggle(
                     "Auto Normalize",
@@ -186,12 +195,15 @@ private struct TracklistSectionView: View {
             RoundedRectangle(cornerRadius: 10)
                 .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
         )
-        .dropDestination(for: LibraryTrackDragPayload.self) { payloads, _ in
-            let trackIDs = payloads.flatMap(\.trackIDs)
-            guard !trackIDs.isEmpty else { return false }
-            return viewModel.addTracks(trackIDs, role: section.role)
-        } isTargeted: { targeted in
-            isLibraryDropTargeted = targeted
+        .onDrop(of: [.plainText], isTargeted: $isLibraryDropTargeted) { providers in
+            guard providers.contains(where: {
+                $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+            }) else { return false }
+            let role = section.role
+            LibraryTrackDragPayload.loadTrackIDs(from: providers) { trackIDs in
+                _ = viewModel.addTracks(trackIDs, role: role)
+            }
+            return true
         }
     }
 
@@ -613,18 +625,33 @@ private struct AddTracksPickerView: View {
     let onAdd: ([UUID]) -> Void
 
     @State private var selection: Set<UUID> = []
+    @State private var searchText = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Add Tracks to Main")
                 .font(.headline)
-            let tracks = availableTracks
-            if tracks.isEmpty {
-                Text("No Tracks in the Track Library.")
-                    .font(.callout)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 12)
+                TextField("Search tracks", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel("Search Tracks to Add")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+            let tracks = viewModel.addableTracks(matching: searchText)
+            if tracks.isEmpty {
+                Text(
+                    searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "No Tracks in the Track Library."
+                        : "No Tracks match “\(searchText)”."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 12)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
@@ -643,7 +670,9 @@ private struct AddTracksPickerView: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 Button {
-                    let ordered = tracks.map(\.id).filter { selection.contains($0) }
+                    let ordered = viewModel.addableTracks(matching: "")
+                        .map(\.id)
+                        .filter { selection.contains($0) }
                     guard !ordered.isEmpty else { return }
                     onAdd(ordered)
                 } label: {
@@ -656,16 +685,6 @@ private struct AddTracksPickerView: View {
         }
         .padding(14)
         .frame(width: 340)
-    }
-
-    private var availableTracks: [Track] {
-        viewModel.tracksByID.values
-            .filter { $0.status == .present }
-            .sorted { lhs, rhs in
-                let comparison = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
-                if comparison != .orderedSame { return comparison == .orderedAscending }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }
     }
 
     private func trackRow(_ track: Track) -> some View {

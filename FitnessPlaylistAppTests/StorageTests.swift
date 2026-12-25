@@ -6,7 +6,7 @@ final class StorageTests: XCTestCase {
     func testMigrationsAndIntegrity() throws {
         let store = try LibraryStore.makeInMemoryForTesting()
         XCTAssertNoThrow(try store.runIntegrityChecks())
-        XCTAssertEqual(LibraryStore.schemaVersion, 5)
+        XCTAssertEqual(LibraryStore.schemaVersion, 6)
 
         let version: String? = try store.dbWriter.read { db in
             try String.fetchOne(
@@ -14,16 +14,16 @@ final class StorageTests: XCTestCase {
                 sql: "SELECT value FROM library_setting WHERE key = 'schema_version'"
             )
         }
-        XCTAssertEqual(version, "5")
+        XCTAssertEqual(version, "6")
 
         let tables = try tableNames(in: store)
         for expected in [
             "track", "track_segment", "playlist", "playlist_entry",
             "playlist_cue", "playlist_edit", "source_folder",
             "audio_analysis", "waveform_peaks", "beat", "library_setting",
-            "playback_state"
+            "playback_state", "library_folder"
         ] {
-            XCTAssertTrue(tables.contains(expected), "missing v5 table \(expected)")
+            XCTAssertTrue(tables.contains(expected), "missing v6 table \(expected)")
         }
         for legacy in ["cut", "playlist_item", "edit_event", "import_source", "song_detail", "song_section"] {
             XCTAssertFalse(tables.contains(legacy), "legacy table \(legacy) must be gone")

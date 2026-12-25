@@ -474,4 +474,33 @@ final class IngestTests: XCTestCase {
         XCTAssertTrue(report.results.isEmpty)
         XCTAssertEqual(try repository.loadTrack(id: track.id)?.status, .deleted)
     }
+
+    func testScanImportPolicyNeverRevivesDeletedTrack() throws {
+        let (importer, store, root) = try makeImporter()
+        let repository = LibraryRepository(store: store, libraryRoot: root)
+        let source = try copyFixture(
+            "tone.wav",
+            into: root.appendingPathComponent("deleted-policy", isDirectory: true)
+        )
+        let track = try importer.importFile(at: source, mode: .reference)
+        try repository.markTrackDeleted(id: track.id)
+
+        let scanReport = importer.importBatch(
+            at: [source],
+            mode: .reference,
+            allowDeletedRevival: false
+        )
+        XCTAssertTrue(scanReport.importedTrackIDs.isEmpty)
+        XCTAssertTrue(scanReport.revivedTrackIDs.isEmpty)
+        XCTAssertTrue(scanReport.duplicatesByHash.isEmpty)
+        XCTAssertEqual(try repository.loadTrack(id: track.id)?.status, .deleted)
+
+        let explicitReport = importer.importBatch(
+            at: [source],
+            mode: .reference,
+            allowDeletedRevival: true
+        )
+        XCTAssertEqual(explicitReport.revivedTrackIDs, [track.id])
+        XCTAssertEqual(try repository.loadTrack(id: track.id)?.status, .present)
+    }
 }

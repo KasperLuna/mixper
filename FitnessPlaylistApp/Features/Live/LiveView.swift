@@ -14,12 +14,32 @@ final class LiveWaveformModel: ObservableObject {
     let editor: WaveformEditorViewModel
     private let loadPeaks: (Track) -> WaveformPeaks?
     private var loadedKey: ReloadKey?
+    private var isApplyingPlaybackPosition = false
+    private var playheadCancellable: AnyCancellable?
+
+    /// Forwards pointer-originated editor playhead changes. Programmatic
+    /// playback-position syncs are suppressed so Live never feeds back.
+    var onPlayheadScrubbed: ((Double) -> Void)?
 
     @Published private(set) var unavailableMessage: String?
 
     init(loadPeaks: @escaping (Track) -> WaveformPeaks?) {
         self.loadPeaks = loadPeaks
         self.editor = WaveformEditorViewModel(interactionMode: .playlist, isReadOnly: true)
+        self.editor.allowsRangeSelection = false
+        self.playheadCancellable = editor.$playheadSourceSeconds
+            .dropFirst()
+            .sink { [weak self] value in
+                guard let self, !self.isApplyingPlaybackPosition else { return }
+                self.onPlayheadScrubbed?(value)
+            }
+    }
+
+    private func applyPlaybackPosition(_ seconds: Double) {
+        guard abs(editor.playheadSourceSeconds - seconds) > 0.0001 else { return }
+        isApplyingPlaybackPosition = true
+        editor.playheadSourceSeconds = seconds
+        isApplyingPlaybackPosition = false
     }
 
     private struct ReloadKey: Equatable {
@@ -66,11 +86,9 @@ final class LiveWaveformModel: ObservableObject {
             } else {
                 clamped = 0
             }
-            if abs(editor.playheadSourceSeconds - clamped) > 0.0001 {
-                editor.playheadSourceSeconds = clamped
-            }
+            applyPlaybackPosition(clamped)
         } else {
-            editor.playheadSourceSeconds = 0
+            applyPlaybackPosition(0)
         }
     }
 
@@ -104,7 +122,7 @@ final class LiveWaveformModel: ObservableObject {
         editor.cues = []
         editor.edits = []
         editor.isReadOnly = true
-        editor.playheadSourceSeconds = 0
+        applyPlaybackPosition(0)
         editor.clearSelection()
     }
 }
@@ -203,17 +221,20 @@ struct LiveView: View {
     @ObservedObject var viewModel: LiveViewModel
     @ObservedObject var layout: WorkspaceLayoutStore
     let loadPeaks: (Track) -> WaveformPeaks?
+    var onBack: (() -> Void)? = nil
 
     @StateObject private var waveform: LiveWaveformModel
 
     init(
         viewModel: LiveViewModel,
         layout: WorkspaceLayoutStore,
-        loadPeaks: @escaping (Track) -> WaveformPeaks?
+        loadPeaks: @escaping (Track) -> WaveformPeaks?,
+        onBack: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.layout = layout
         self.loadPeaks = loadPeaks
+        self.onBack = onBack
         _waveform = StateObject(wrappedValue: LiveWaveformModel(loadPeaks: loadPeaks))
     }
 
@@ -241,10 +262,19 @@ struct LiveView: View {
         .background(LivePalette.background)
         .foregroundStyle(LivePalette.text)
         .preferredColorScheme(.dark)
-        .onAppear { syncWaveform() }
+        .onAppear {
+            waveform.onPlayheadScrubbed = { [weak viewModel] newValue in
+                guard let viewModel,
+                      viewModel.isScrubUnlocked,
+                      abs(newValue - viewModel.currentSourceSeconds) > 0.001 else { return }
+                _ = viewModel.scrub(toSourceTime: newValue)
+            }
+            syncWaveform()
+        }
         .onChange(of: viewModel.currentProgramEntryID) { _, _ in syncWaveform() }
         .onChange(of: viewModel.currentSourceSeconds) { _, _ in syncWaveform() }
         .onChange(of: viewModel.info.traversal) { _, _ in syncWaveform() }
+        .onChange(of: viewModel.isScrubUnlocked) { _, _ in syncWaveform() }
     }
 
     // MARK: Top band
@@ -252,14 +282,36 @@ struct LiveView: View {
     private func topBand(state: LiveViewState) -> some View {
         WorkspaceTopBand(height: $layout.topBandHeight, background: LivePalette.chrome) {
             VStack(spacing: 4) {
+                if let onBack {
+                    HStack(spacing: 8) {
+                        Button(action: onBack) {
+                            Label("Back to Playlists", systemImage: "chevron.left")
+                                .labelStyle(.titleAndIcon)
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 6)
+                                .frame(minHeight: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Back to Playlists")
+                        .accessibilityLabel("Back to Playlists")
+                        Spacer(minLength: 0)
+                    }
+                }
                 HStack(spacing: 8) {
                     controlColumn(state: state)
-                    SharedWaveformPanel(
-                        editor: waveform.editor,
-                        isInteractive: false,
-                        placeholderText: "No Track",
-                        unavailableMessage: waveform.unavailableMessage
-                    )
+                    ZStack(alignment: .topTrailing) {
+                        SharedWaveformPanel(
+                            editor: waveform.editor,
+                            isInteractive: state.isScrubUnlocked,
+                            placeholderText: "No Track",
+                            unavailableMessage: waveform.unavailableMessage
+                        )
+                        if viewModel.state != .complete, state.currentEntryID != nil {
+                            LiveScrubLockButton(viewModel: viewModel)
+                                .padding(8)
+                        }
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     LiveUnlockButton(viewModel: viewModel)
                 }
@@ -268,6 +320,7 @@ struct LiveView: View {
                 HStack(spacing: 8) {
                     classRemainingView(state: state)
                     Spacer(minLength: 8)
+                    LiveVolumeControl(viewModel: viewModel, isEnabled: state.canChangeVolume)
                     outputBadge(state: state)
                 }
                 .frame(height: 22)
@@ -474,6 +527,27 @@ struct LiveView: View {
             entry: currentEntry,
             sourceSeconds: viewModel.currentSourceSeconds
         )
+        waveform.editor.isReadOnly = !(
+            viewModel.isScrubUnlocked && viewModel.state != .complete
+        )
+    }
+
+    private static let roleOrder: [PlaylistEntryRole] = [.walkIn, .main, .walkOut]
+
+    private func roleSectionHeader(_ title: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 10, weight: .heavy))
+                .tracking(0.9)
+                .foregroundStyle(LivePalette.muted)
+            Rectangle()
+                .fill(LivePalette.divider)
+                .frame(height: 1)
+        }
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title) section")
     }
 
     // MARK: Tracklist
@@ -493,8 +567,14 @@ struct LiveView: View {
             .padding(.vertical, 8)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(state.entries) { row in
-                        tracklistRow(row)
+                    ForEach(Self.roleOrder, id: \.rawValue) { role in
+                        let rows = state.entries.filter { $0.role == role }
+                        if !rows.isEmpty {
+                            roleSectionHeader(role.displayName.uppercased())
+                            ForEach(rows) { row in
+                                tracklistRow(row)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -607,12 +687,18 @@ struct LiveView: View {
                     })
                     .frame(width: 0, height: 0)
 
-                    ForEach(state.cueSheet) { entry in
-                        cueSheetSection(entry)
-                            .id(entry.id)
-                        Rectangle()
-                            .fill(LivePalette.divider)
-                            .frame(height: 1)
+                    ForEach(Self.roleOrder, id: \.rawValue) { role in
+                        let entries = state.cueSheet.filter { $0.role == role }
+                        if !entries.isEmpty {
+                            roleSectionHeader(role.displayName.uppercased())
+                            ForEach(entries) { entry in
+                                cueSheetSection(entry)
+                                    .id(entry.id)
+                                Rectangle()
+                                    .fill(LivePalette.divider)
+                                    .frame(height: 1)
+                            }
+                        }
                     }
                     Color.clear.frame(height: 220)
                 }
@@ -691,7 +777,9 @@ struct LiveView: View {
                     .foregroundStyle(LivePalette.muted)
                     .accessibilityLabel("Auto gain \(String(format: "%+.1f", gain)) dB")
             }
-            heroRow(entry)
+            if !entry.heroText.isEmpty {
+                heroRow(entry)
+            }
             if let next = nextLineText(for: entry) {
                 Text(next)
                     .font(.system(size: 20, weight: .semibold).monospacedDigit())
@@ -722,8 +810,8 @@ struct LiveView: View {
                     TagChip(tag: tag)
                 }
                 Text(entry.heroText)
-                    .font(.system(size: 66, weight: .bold))
-                    .minimumScaleFactor(0.42)
+                    .font(.system(size: 28, weight: .bold))
+                    .minimumScaleFactor(0.7)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Current cue \(entry.heroText)")
@@ -741,7 +829,7 @@ struct LiveView: View {
                 .accessibilityLabel("Cue time remaining \(timeText(remaining))")
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
     }
 
     private func otherCueSheetSection(_ entry: LiveCueSheetEntry) -> some View {
@@ -979,6 +1067,86 @@ private struct LiveHoldToJumpRow<Content: View>: View {
 }
 
 // MARK: - Hold gesture state
+
+private struct LiveVolumeControl: View {
+    @ObservedObject var viewModel: LiveViewModel
+    let isEnabled: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: viewModel.volumeDB <= -30 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(LivePalette.muted)
+                .accessibilityHidden(true)
+            Slider(
+                value: Binding(
+                    get: { viewModel.volumeDB },
+                    set: { viewModel.setVolume($0) }
+                ),
+                in: -40...0,
+                step: 1
+            )
+            .controlSize(.small)
+            .frame(width: 92)
+            .accessibilityLabel("Playback volume")
+            .accessibilityValue(String(format: "%+.0f dB", viewModel.volumeDB))
+            Text(String(format: "%+.0f dB", viewModel.volumeDB))
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(LivePalette.muted)
+                .frame(width: 42, alignment: .trailing)
+        }
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.55)
+        .help(isEnabled ? "Playback volume" : "Volume is adjustable while playing")
+    }
+}
+
+/// Small lock toggle on the waveform's right side. Unlocked lets click/drag
+/// move the current Entry's playhead; locked keeps the waveform read-only.
+private struct LiveScrubLockButton: View {
+    @ObservedObject var viewModel: LiveViewModel
+
+    var body: some View {
+        Button {
+            viewModel.toggleScrubUnlock()
+        } label: {
+            Image(systemName: viewModel.isScrubUnlocked ? "lock.open.fill" : "lock.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(
+                    viewModel.isScrubUnlocked ? Color.white : LivePalette.muted
+                )
+                .frame(width: 26, height: 26)
+                .background(
+                    viewModel.isScrubUnlocked
+                        ? LivePalette.accent.opacity(0.92)
+                        : Color.black.opacity(0.45),
+                    in: Circle()
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            viewModel.isScrubUnlocked
+                                ? LivePalette.accent
+                                : Color.white.opacity(0.25),
+                            lineWidth: 1
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .help(
+            viewModel.isScrubUnlocked
+                ? "Scrubbing unlocked — click or drag the waveform to move the playhead"
+                : "Unlock to move the playhead"
+        )
+        .accessibilityLabel("Scrub lock")
+        .accessibilityValue(viewModel.isScrubUnlocked ? "Unlocked" : "Locked")
+        .accessibilityHint(
+            viewModel.isScrubUnlocked
+                ? "Click or drag the waveform to move the playhead, then lock again"
+                : "Toggle to enable moving the playhead"
+        )
+    }
+}
 
 /// Pure press/hold latch used by Live's hold-to-fire controls (Restart, Next)
 /// and the hold-to-edit unlock. Once a press fires it stays latched as fired

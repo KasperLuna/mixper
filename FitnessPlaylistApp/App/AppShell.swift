@@ -520,12 +520,14 @@ final class AppShell: ObservableObject {
         openedFromPlaylist: Bool = false
     ) {
         guard let store, let repository else { return }
+        workspace?.pausePreview()
         let inspector = TrackInspectorViewModel(
             store: store,
             repository: repository,
             trackID: trackID,
             focus: focus,
-            openedFromPlaylist: openedFromPlaylist
+            openedFromPlaylist: openedFromPlaylist,
+            playbackEngine: previewEngine
         )
         inspector.onTracksChanged = { [weak self] in
             self?.library?.refresh()
@@ -541,7 +543,9 @@ final class AppShell: ObservableObject {
     }
 
     func closeTrackInspector() {
+        inspector?.stopPreview()
         inspector = nil
+        workspace?.reloadPreviewAfterExternalEngineUse()
     }
 
     // MARK: - Workspace track actions

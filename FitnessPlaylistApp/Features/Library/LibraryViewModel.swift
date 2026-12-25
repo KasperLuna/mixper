@@ -46,6 +46,13 @@ struct BPMFilter: Equatable {
     }
 }
 
+enum LibraryFolderFilter: Equatable {
+    case all
+    case unfiled
+    case folder(UUID)
+    case deleted
+}
+
 enum TrackInspectorFocus: Equatable {
     case info
     case segments
@@ -94,8 +101,12 @@ struct LibraryRow: Identifiable, Equatable {
         return analysis.octaveAmbiguous
     }
 
+    var isDeleted: Bool {
+        track.status == .deleted
+    }
+
     var isUnavailable: Bool {
-        track.status != .present
+        track.status == .missing
     }
 
     var isMissingFile: Bool {
@@ -183,7 +194,7 @@ struct PendingTrackDeletion: Identifiable, Equatable {
 
     var message: String {
         var lines = [
-            "The Track is removed from the Track Library. App-managed audio copies move to Trash; referenced source files are never touched."
+            "The Track is removed from the Track Library and Playlist entries become unavailable tombstones. Audio files are kept and can be restored from Deleted."
         ]
         if affectedPlaylists.isEmpty {
             lines.append("No Playlists are affected.")
@@ -195,6 +206,12 @@ struct PendingTrackDeletion: Identifiable, Equatable {
         }
         return lines.joined(separator: "\n\n")
     }
+}
+
+struct PendingRestoreMismatch: Identifiable, Equatable {
+    let id = UUID()
+    let trackID: UUID
+    let candidateURL: URL
 }
 
 /// Loads and persists analysis rows and manual BPM corrections. The analysis
@@ -344,10 +361,16 @@ final class LibraryViewModel: ObservableObject {
     @Published var searchText: String = ""
     @Published var sort: LibrarySort = LibrarySort()
     @Published var bpmFilter: BPMFilter?
+    @Published var folderFilter: LibraryFolderFilter = .all
+    @Published private(set) var folders: [LibraryFolder] = []
     @Published var selection: Set<UUID> = []
+    private var selectionAnchorID: UUID?
     @Published private(set) var sourceFolders: [SourceFolder] = []
     @Published private(set) var playlists: [Playlist] = []
     @Published private(set) var pendingDeletion: PendingTrackDeletion?
+    @Published private(set) var pendingRestoreMismatch: PendingRestoreMismatch?
+    @Published private(set) var pendingReAdd: PendingReAddRequest?
+    @Published private(set) var addNotice: String?
     @Published private(set) var lastImportSummary: ImportSummary?
     @Published private(set) var errorMessage: String?
 
@@ -361,10 +384,11 @@ final class LibraryViewModel: ObservableObject {
     let analysisQueue: AnalysisQueue?
     let analysisMonitor: AnalysisMonitor?
     let sourceFolderCoordinator: SourceFolderCoordinator?
+    let downloadQueue: DownloadQueue
 
     private let analysisStore: LibraryAnalysisStore
     private let manualBPMStore: ManualBPMEditStore
-    private let trashHandler: (URL) throws -> Void
+    private let restoreService: TrackRestoreService
     private let revealHandler: (Track) -> Void
     private let locateURLProvider: ((Track) -> URL?)?
     private var monitorCancellable: AnyCancellable?
@@ -377,9 +401,7 @@ final class LibraryViewModel: ObservableObject {
         analysisQueue: AnalysisQueue? = nil,
         analysisMonitor: AnalysisMonitor? = nil,
         sourceFolderCoordinator: SourceFolderCoordinator? = nil,
-        trashHandler: @escaping (URL) throws -> Void = {
-            try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
-        },
+        downloadQueue: DownloadQueue? = nil,
         revealHandler: @escaping (Track) -> Void = { TrackFileAccess.reveal($0) },
         locateURLProvider: ((Track) -> URL?)? = nil
     ) {
@@ -389,16 +411,24 @@ final class LibraryViewModel: ObservableObject {
         self.analysisQueue = analysisQueue
         self.analysisMonitor = analysisMonitor
         self.sourceFolderCoordinator = sourceFolderCoordinator
+        let resolvedDownloadQueue = downloadQueue ?? DownloadQueue()
+        self.downloadQueue = resolvedDownloadQueue
         let analysisStore = LibraryAnalysisStore(store: store)
         self.analysisStore = analysisStore
         self.manualBPMStore = ManualBPMEditStore(
             repository: repository,
             analysisStore: analysisStore
         )
-        self.trashHandler = trashHandler
+        self.restoreService = TrackRestoreService(
+            repository: repository,
+            importer: importer
+        )
         self.revealHandler = revealHandler
         self.locateURLProvider = locateURLProvider
 
+        resolvedDownloadQueue.onFileDownloaded = { [weak self] fileURL, destinationFolder in
+            self?.handleDownloadedFile(fileURL: fileURL, destinationFolder: destinationFolder)
+        }
         if let analysisMonitor {
             monitorCancellable = analysisMonitor.objectWillChange.sink { [weak self] _ in
                 Task { @MainActor in
@@ -409,7 +439,138 @@ final class LibraryViewModel: ObservableObject {
         refresh()
     }
 
+    // MARK: - Downloads
+
+    func startDownload(urlsText: String, folderID: UUID) -> String? {
+        let lines = urlsText
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else {
+            let message = "Enter at least one URL."
+            errorMessage = message
+            return message
+        }
+        var urls: [URL] = []
+        for line in lines {
+            guard let url = URL(string: line) else {
+                let message = DownloadError.invalidURL.localizedDescription
+                errorMessage = message
+                return message
+            }
+            do {
+                try DownloadSourceValidator.validate(url)
+            } catch {
+                let message = error.localizedDescription
+                errorMessage = message
+                return message
+            }
+            urls.append(url)
+        }
+        let folder = sourceFolders.first(where: { $0.id == folderID })
+            ?? (try? repository.loadSourceFolder(id: folderID))
+        guard let folder else {
+            let message = "Choose a Source Folder."
+            errorMessage = message
+            return message
+        }
+        errorMessage = nil
+        downloadQueue.enqueue(urls: urls, destinationFolder: folder.path)
+        return nil
+    }
+
+    private func handleDownloadedFile(fileURL: URL, destinationFolder: URL) {
+        let folder = sourceFolders.first {
+            $0.path.standardizedFileURL == destinationFolder.standardizedFileURL
+        } ?? (try? repository.loadSourceFolders())?.first {
+            $0.path.standardizedFileURL == destinationFolder.standardizedFileURL
+        }
+        guard let folder else {
+            errorMessage = "Downloaded audio could not be matched to a Source Folder."
+            return
+        }
+        Task { @MainActor in
+            let report: ImportReport
+            if let coordinator = self.sourceFolderCoordinator {
+                report = await coordinator.importExplicitly(fileURL, folder: folder)
+            } else {
+                report = self.importer.importBatch(
+                    at: [fileURL],
+                    mode: folder.mode,
+                    allowDeletedRevival: true
+                )
+            }
+            let summary = ImportSummary(
+                importedTrackIDs: report.importedTrackIDs,
+                revivedTrackIDs: report.revivedTrackIDs,
+                duplicateTrackIDs: report.duplicatesByHash,
+                undecodable: report.undecodable.map { ($0.0, $0.1) }
+            )
+            self.lastImportSummary = summary
+            let analyzeIDs = report.importedTrackIDs + report.revivedTrackIDs
+            if !analyzeIDs.isEmpty {
+                self.analysisQueue?.enqueue(trackIDs: analyzeIDs, priority: .batch)
+            }
+            self.refresh()
+            self.onPlaylistsChanged?()
+        }
+    }
+
+    // MARK: - Drag selection
+
+    /// Clicking the drag grip selects the row unless it is already part of a
+    /// multi-selection, in which case that selection is preserved.
+    func selectTrackForDrag(_ trackID: UUID) {
+        if !selection.contains(trackID) {
+            selection = [trackID]
+        }
+    }
+
+    /// Title-cell mouse-down selection. Preserves an existing multi-selection
+    /// so a drag from any selected row carries the whole set; supports Command
+    /// toggle and Shift range like a native table.
+    func handleTrackMouseDown(_ trackID: UUID, modifiers: NSEvent.ModifierFlags) {
+        let orderedIDs = visibleRows.map(\.id)
+        guard let index = orderedIDs.firstIndex(of: trackID) else { return }
+        if modifiers.contains(.shift),
+           let anchor = selectionAnchorID,
+           let anchorIndex = orderedIDs.firstIndex(of: anchor) {
+            let lower = min(anchorIndex, index)
+            let upper = max(anchorIndex, index)
+            selection = Set(orderedIDs[lower...upper])
+            return
+        }
+        if modifiers.contains(.command) {
+            if selection.contains(trackID) {
+                selection.remove(trackID)
+            } else {
+                selection.insert(trackID)
+            }
+            selectionAnchorID = trackID
+            return
+        }
+        if !selection.contains(trackID) {
+            selection = [trackID]
+        }
+        selectionAnchorID = trackID
+    }
+
+    /// IDs carried by a drag started from `trackID`: all selected visible rows
+    /// when the dragged row is selected, otherwise only that row.
+    func dragTrackIDs(for trackID: UUID) -> [UUID] {
+        if selection.contains(trackID) {
+            return visibleRows
+                .filter { selection.contains($0.id) }
+                .map(\.id)
+        }
+        return [trackID]
+    }
+
     // MARK: - Rows / filtering
+
+    var deletedTrackCount: Int {
+        rows.filter(\.isDeleted).count
+    }
 
     var visibleRows: [LibraryRow] {
         let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -419,9 +580,20 @@ final class LibraryViewModel: ObservableObject {
                     row.track.title,
                     row.track.artist,
                     row.track.album ?? "",
-                    row.track.genre ?? ""
+                    row.track.genre ?? "",
+                    row.track.comment
                 ].joined(separator: " ").lowercased()
                 if !haystack.contains(needle) { return false }
+            }
+            switch folderFilter {
+            case .deleted:
+                if !row.isDeleted { return false }
+            case .all:
+                if row.isDeleted { return false }
+            case .unfiled:
+                if row.isDeleted || row.track.folderID != nil { return false }
+            case let .folder(id):
+                if row.isDeleted || row.track.folderID != id { return false }
             }
             if let bpmFilter {
                 guard let analysis = row.analysis,
@@ -448,7 +620,6 @@ final class LibraryViewModel: ObservableObject {
     func refresh() {
         do {
             let tracks = try repository.loadTracks(includeUnavailable: true)
-                .filter { $0.status != .deleted }
             let analyses = try analysisStore.loadLatestAnalyses()
             let segmentCounts = try loadSegmentCounts()
             let jobs = currentJobs()
@@ -464,8 +635,16 @@ final class LibraryViewModel: ObservableObject {
                 )
             }
             sourceFolders = try repository.loadSourceFolders()
+            folders = try repository.loadFolders()
+            if case let .folder(id) = folderFilter,
+               !folders.contains(where: { $0.id == id }) {
+                folderFilter = .all
+            }
             playlists = try playlistRepository.loadPlaylists()
             selection.formIntersection(Set(rows.map(\.id)))
+            if let selectionAnchorID, !selection.contains(selectionAnchorID) {
+                self.selectionAnchorID = nil
+            }
             errorMessage = nil
         } catch {
             errorMessage = "Could not load Track Library: \(error.localizedDescription)"
@@ -489,6 +668,7 @@ final class LibraryViewModel: ObservableObject {
             analysisQueue.enqueue(trackIDs: analyzeIDs, priority: .batch)
         }
         refresh()
+        onPlaylistsChanged?()
         return summary
     }
 
@@ -559,22 +739,254 @@ final class LibraryViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Library Folders / Curation
+
+    @discardableResult
+    func createFolder(name: String) -> LibraryFolder? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Folder name is required."
+            return nil
+        }
+        do {
+            let folder = try repository.createFolder(name: trimmed)
+            refresh()
+            return folder
+        } catch {
+            errorMessage = "Could not create Folder: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func renameFolder(id: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try repository.renameFolder(id: id, name: trimmed)
+            refresh()
+        } catch {
+            errorMessage = "Could not rename Folder: \(error.localizedDescription)"
+        }
+    }
+
+    func deleteFolder(id: UUID) {
+        do {
+            try repository.deleteFolder(id: id)
+            refresh()
+        } catch {
+            errorMessage = "Could not delete Folder: \(error.localizedDescription)"
+        }
+    }
+
+    func assignTracks(_ trackIDs: [UUID], to folderID: UUID?) {
+        guard !trackIDs.isEmpty else { return }
+        do {
+            try repository.assignFolder(trackIDs: trackIDs, folderID: folderID)
+            refresh()
+        } catch {
+            errorMessage = "Could not move Tracks: \(error.localizedDescription)"
+        }
+    }
+
+    func assignSelection(to folderID: UUID?) {
+        assignTracks(Array(selection), to: folderID)
+    }
+
     // MARK: - Add to Playlist
 
     func addToPlaylist(trackIDs: [UUID], playlistID: UUID) {
         guard !trackIDs.isEmpty else { return }
         do {
+            let titles = trackTitles(for: trackIDs)
+            let playlistName = playlists.first(where: { $0.id == playlistID })?.name
+                ?? (try? playlistRepository.loadPlaylist(id: playlistID)?.name)
+                ?? "Playlist"
+            let assessment = try ReAddCopyPlanner.assess(
+                trackIDs: trackIDs,
+                playlistID: playlistID,
+                trackTitles: titles,
+                repository: playlistRepository
+            )
+            if let request = ReAddCopyPlanner.pendingRequest(
+                from: assessment,
+                playlistID: playlistID,
+                playlistName: playlistName,
+                trackIDs: trackIDs
+            ) {
+                pendingReAdd = request
+                return
+            }
             try playlistRepository.appendMainTracks(trackIDs: trackIDs, playlistID: playlistID)
             refresh()
+            addNotice = ReAddCopyPlanner.duplicateNotice(
+                for: assessment.alreadyInPlaylistTitles,
+                playlistName: playlistName
+            )
             onPlaylistsChanged?()
         } catch {
             errorMessage = "Could not add Tracks to Playlist: \(error.localizedDescription)"
         }
     }
 
+    func confirmReAdd(selections: [UUID: UUID]) {
+        guard let request = pendingReAdd else { return }
+        var copies: [UUID: UUID] = [:]
+        for candidate in request.candidates {
+            if let chosen = selections[candidate.trackID],
+               candidate.occurrences.contains(where: { $0.id == chosen }) {
+                copies[candidate.trackID] = chosen
+            }
+        }
+        do {
+            try playlistRepository.appendMainTracks(
+                trackIDs: request.trackIDs,
+                playlistID: request.playlistID,
+                copies: copies
+            )
+            pendingReAdd = nil
+            refresh()
+            addNotice = ReAddCopyPlanner.duplicateNotice(
+                for: request.alreadyInPlaylistTitles,
+                playlistName: request.playlistName
+            )
+            onPlaylistsChanged?()
+        } catch {
+            errorMessage = "Could not add Tracks to Playlist: \(error.localizedDescription)"
+        }
+    }
+
+    func cancelReAdd() {
+        pendingReAdd = nil
+    }
+
+    func dismissAddNotice() {
+        addNotice = nil
+    }
+
+    private func trackTitles(for trackIDs: [UUID]) -> [UUID: String] {
+        var titles: [UUID: String] = [:]
+        for id in trackIDs {
+            if let row = rows.first(where: { $0.id == id }) {
+                titles[id] = row.track.title
+            } else if let track = try? repository.loadTrack(id: id) {
+                titles[id] = track.title
+            } else {
+                titles[id] = ""
+            }
+        }
+        return titles
+    }
+
     func addSelectionToPlaylist(playlistID: UUID) {
         let orderedIDs = visibleRows.filter { selection.contains($0.id) }.map(\.id)
         addToPlaylist(trackIDs: orderedIDs, playlistID: playlistID)
+    }
+
+    // MARK: - Restore Deleted
+
+    func restoreDeletedTrack(id: UUID, forceLocate: Bool = false) async {
+        guard let track = try? repository.loadTrack(id: id) else {
+            errorMessage = "Track not found."
+            return
+        }
+        guard track.status == .deleted else {
+            errorMessage = "Track is not deleted."
+            return
+        }
+        if !forceLocate {
+            let service = restoreService
+            let candidate = await Task.detached(priority: .userInitiated) {
+                service.locateCandidate(for: track)
+            }.value
+            if let candidate {
+                await finishRestore(trackID: id, candidateURL: candidate)
+                return
+            }
+        }
+        let url: URL?
+        if let locateURLProvider {
+            url = locateURLProvider(track)
+        } else {
+            url = Self.openLocatePanel(for: track)
+        }
+        guard let url else { return }
+        await finishRestore(trackID: id, candidateURL: url)
+    }
+
+    func restoreDeletedTracks(ids: [UUID]) async {
+        var restoredAny = false
+        var unresolved: [String] = []
+        for id in ids {
+            guard let track = try? repository.loadTrack(id: id),
+                  track.status == .deleted else { continue }
+            let service = restoreService
+            guard let candidate = await Task.detached(priority: .userInitiated, operation: {
+                service.locateCandidate(for: track)
+            }).value else {
+                unresolved.append(track.title.isEmpty ? "Untitled" : track.title)
+                continue
+            }
+            let outcome = service.restore(trackID: id, using: candidate)
+            switch outcome {
+            case .restored(let restored):
+                restoredAny = true
+                selection.remove(restored.id)
+            case .contentMismatch:
+                unresolved.append("\(track.title) (different file found)")
+            case .failed(let reason):
+                unresolved.append("\(track.title): \(reason)")
+            }
+        }
+        if restoredAny {
+            errorMessage = nil
+            refresh()
+            onPlaylistsChanged?()
+        }
+        if !unresolved.isEmpty {
+            let noun = unresolved.count == 1 ? "Track" : "Tracks"
+            errorMessage = "Could not restore \(unresolved.count) \(noun): "
+                + unresolved.joined(separator: "; ")
+                + ". Use Restore with Locate for Tracks whose audio moved."
+        }
+    }
+
+    private func finishRestore(trackID: UUID, candidateURL: URL) async {
+        let service = restoreService
+        let outcome = service.restore(trackID: trackID, using: candidateURL)
+        switch outcome {
+        case .restored(let track):
+            selection.remove(track.id)
+            errorMessage = nil
+            refresh()
+            onPlaylistsChanged?()
+        case .contentMismatch:
+            pendingRestoreMismatch = PendingRestoreMismatch(
+                trackID: trackID,
+                candidateURL: candidateURL
+            )
+        case .failed(let reason):
+            errorMessage = "Could not restore Track: \(reason)"
+            refresh()
+        }
+    }
+
+    func cancelRestoreMismatch() {
+        pendingRestoreMismatch = nil
+    }
+
+    /// The Locate file did not match the deleted Track's content hash. The new
+    /// file is imported as its own Track; the old deleted Track remains intact.
+    func importMismatchedRestoreAsNewTrack() async {
+        guard let prompt = pendingRestoreMismatch else { return }
+        pendingRestoreMismatch = nil
+        guard let track = try? repository.loadTrack(id: prompt.trackID) else { return }
+        let mode: StorageModeChoice
+        switch track.storageMode {
+        case .managedCopy: mode = .copyDefault
+        case .reference: mode = .reference
+        }
+        _ = await importFiles(urls: [prompt.candidateURL], mode: mode)
+        onPlaylistsChanged?()
     }
 
     // MARK: - Delete
@@ -609,10 +1021,6 @@ final class LibraryViewModel: ObservableObject {
         var failures: [String] = []
         for track in request.tracks {
             do {
-                if case let .managedCopy(url) = track.storageMode,
-                   FileManager.default.fileExists(atPath: url.path) {
-                    try trashHandler(url)
-                }
                 try repository.markTrackDeleted(id: track.id)
             } catch {
                 let title = track.title.isEmpty ? track.sourcePath.lastPathComponent : track.title
@@ -624,6 +1032,7 @@ final class LibraryViewModel: ObservableObject {
             errorMessage = "Could not delete: " + failures.joined(separator: "; ")
         }
         refresh()
+        onPlaylistsChanged?()
     }
 
     // MARK: - Locate / reveal
@@ -684,10 +1093,12 @@ final class LibraryViewModel: ObservableObject {
         }
         do {
             try sourceFolderCoordinator.removeFolder(id: id)
-            refresh()
+            errorMessage = nil
         } catch {
             errorMessage = "Could not remove Source Folder: \(error.localizedDescription)"
         }
+        refresh()
+        onPlaylistsChanged?()
     }
 
     func scanSourceFolder(id: UUID) async {

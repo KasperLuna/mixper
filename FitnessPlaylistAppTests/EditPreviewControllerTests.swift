@@ -9,7 +9,7 @@ final class EditPreviewControllerTests: XCTestCase {
 
     // MARK: - Fake engine
 
-    private final class FakePlaybackEngine: PlaybackControlling {
+    private final class FakePlaybackEngine: PlaybackControlling, VolumeControlling {
         var onInterruption: ((Interruption) -> Void)?
         var currentPositionSeconds: Double = 0
         var currentItemIndex: Int = 0
@@ -21,6 +21,7 @@ final class EditPreviewControllerTests: XCTestCase {
         var loadStartIndices: [Int] = []
         var startAtCalls: [(itemIndex: Int, positionSeconds: Double)] = []
         var isPlaying = false
+        var masterGainCalls: [Double] = []
 
         func load(program: [ResolvedItem], startAt index: Int) {
             loadedPrograms.append(program)
@@ -41,6 +42,7 @@ final class EditPreviewControllerTests: XCTestCase {
         }
 
         func duck(_ on: Bool) {}
+        func setMasterGainDB(_ db: Double) { masterGainCalls.append(db) }
 
         func jumpToItem(_ index: Int) {
             currentItemIndex = index
@@ -474,7 +476,21 @@ final class EditPreviewControllerTests: XCTestCase {
         XCTAssertEqual(engine.playCount, 1, "natural end must not restart playback")
     }
 
-    func testDoesNotAutoAdvanceToNextEntry() {
+    func testPreviewVolumeClampsAndForwardsToEngine() {
+        let engine = FakePlaybackEngine()
+        let controller = EditPreviewController(engine: engine)
+        controller.setVolume(-6)
+        XCTAssertEqual(controller.volumeDB, -6, accuracy: 1e-9)
+        XCTAssertEqual(engine.masterGainCalls.last ?? 0, -6, accuracy: 1e-9)
+        controller.setVolume(5)
+        XCTAssertEqual(controller.volumeDB, 0, accuracy: 1e-9)
+        XCTAssertEqual(engine.masterGainCalls.last ?? -1, 0, accuracy: 1e-9)
+        controller.setVolume(-100)
+        XCTAssertEqual(controller.volumeDB, -40, accuracy: 1e-9)
+        XCTAssertEqual(engine.masterGainCalls.last ?? 0, -40, accuracy: 1e-9)
+    }
+
+    func testEditPreviewLoadsJoinsAndAdvancesThroughNextEntry() {
         let engine = FakePlaybackEngine()
         let controller = EditPreviewController(engine: engine)
         let playlist = makePlaylist()
@@ -491,23 +507,26 @@ final class EditPreviewControllerTests: XCTestCase {
         controller.load(program: program, entryID: entryA.id, atEffectiveTime: 8)
 
         let loaded = engine.loadedPrograms.last ?? []
-        XCTAssertEqual(loaded.count, 1)
-        XCTAssertTrue(loaded.allSatisfy { $0.sourceItemID == entryA.id })
+        XCTAssertEqual(loaded.count, 2)
+        XCTAssertEqual(loaded[0].transitionOutSeconds, 1, accuracy: 1e-9)
+        XCTAssertEqual(loaded[1].fadeInSeconds, 1, accuracy: 1e-9)
+        XCTAssertEqual(engine.loadStartIndices.last, 0)
         XCTAssertEqual(controller.duration, 10, accuracy: 1e-9)
 
         controller.togglePlay()
         XCTAssertEqual(engine.playCount, 1)
 
-        // The engine reports moving past the selected entry's chunk boundary.
-        engine.currentItemIndex = loaded.count
-        engine.currentPositionSeconds = 0
+        // Crossfade overlap lands on incoming entry B at local offset 2.
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 2
         controller.tickPosition()
 
-        XCTAssertFalse(controller.isPlaying)
-        XCTAssertEqual(controller.effectivePosition, controller.duration, accuracy: 1e-9)
-        XCTAssertEqual(controller.sourcePosition, 10, accuracy: 1e-9)
-        XCTAssertEqual(engine.playCount, 1)
-        XCTAssertTrue(engine.loadedPrograms.last?.allSatisfy { $0.sourceItemID == entryA.id } ?? false)
+        XCTAssertTrue(controller.isPlaying)
+        XCTAssertEqual(controller.currentEntryID, entryB.id)
+        XCTAssertEqual(controller.effectivePosition, 2, accuracy: 1e-9)
+        XCTAssertEqual(controller.sourcePosition, 2, accuracy: 1e-9)
+        XCTAssertEqual(controller.duration, 10, accuracy: 1e-9)
+        XCTAssertEqual(engine.playCount, 1, "following an entry must not restart playback")
     }
 
     func testSeekEffectiveMapsToSourceAndSnapsOutOfCut() {
@@ -552,6 +571,57 @@ final class EditPreviewControllerTests: XCTestCase {
         XCTAssertFalse(controller.sourcePosition > 5 && controller.sourcePosition < 10)
     }
 
+    func testTogglePreviewPlaybackWithoutSelectionStartsFirstEntry() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let trackA = try importTrack(seconds: 4, into: environment)
+        let trackB = try importTrack(seconds: 2, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        try saveSnapshot(playlist: playlist, entries: [entryA, entryB], into: environment)
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        XCTAssertNil(viewModel.selectedEntryID)
+
+        viewModel.toggleEditPreviewPlayback()
+
+        XCTAssertEqual(viewModel.selectedEntryID, entryA.id)
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+        XCTAssertEqual(engine.playCount, 1)
+        XCTAssertEqual(engine.loadStartIndices.last, 0)
+    }
+
+    func testEditPreviewFollowsNextEntryWithoutRestartingEngine() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let trackA = try importTrack(seconds: 4, into: environment)
+        let trackB = try importTrack(seconds: 2, into: environment)
+        try insertPeaks(for: trackA, into: environment)
+        try insertPeaks(for: trackB, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entryA = makeEntry(playlistID: playlist.id, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlist.id, trackID: trackB.id, position: 1)
+        try saveSnapshot(playlist: playlist, entries: [entryA, entryB], into: environment)
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        viewModel.selectEntry(id: entryA.id)
+        viewModel.toggleEditPreviewPlayback()
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+        let loadCount = engine.loadedPrograms.count
+        let playCount = engine.playCount
+
+        engine.currentItemIndex = 1
+        engine.currentPositionSeconds = 0.5
+        viewModel.editPreview.tickPosition()
+
+        XCTAssertEqual(viewModel.selectedEntryID, entryB.id)
+        XCTAssertEqual(viewModel.waveformEditor.track?.id, trackB.id)
+        XCTAssertEqual(viewModel.waveformEditor.playheadSourceSeconds, 0.5, accuracy: 0.05)
+        XCTAssertEqual(engine.loadedPrograms.count, loadCount)
+        XCTAssertEqual(engine.playCount, playCount)
+    }
+
     func testSelectedEntryChangeLoadsPausedAtZero() throws {
         let environment = try makeWorkspaceEnvironment()
         let trackA = try importTrack(seconds: 4, into: environment)
@@ -572,7 +642,8 @@ final class EditPreviewControllerTests: XCTestCase {
         XCTAssertFalse(viewModel.editPreview.isPlaying)
         XCTAssertFalse(engine.isPlaying)
         XCTAssertEqual(engine.playCount, 0)
-        XCTAssertTrue(engine.loadedPrograms.last?.allSatisfy { $0.sourceItemID == entryA.id } ?? false)
+        XCTAssertEqual(engine.loadedPrograms.last?.count, 2)
+        XCTAssertEqual(engine.loadStartIndices.last, 0)
 
         viewModel.editPreview.togglePlay()
         XCTAssertTrue(viewModel.editPreview.isPlaying)
@@ -588,7 +659,8 @@ final class EditPreviewControllerTests: XCTestCase {
         XCTAssertEqual(viewModel.editPreview.duration, 2, accuracy: 0.01)
         XCTAssertEqual(engine.playCount, 1, "selection change must never autoplay")
         XCTAssertGreaterThanOrEqual(engine.pauseCount, 1)
-        XCTAssertTrue(engine.loadedPrograms.last?.allSatisfy { $0.sourceItemID == entryB.id } ?? false)
+        XCTAssertEqual(engine.loadedPrograms.last?.count, 2)
+        XCTAssertEqual(engine.loadStartIndices.last, 1)
     }
 
     func testLeavingEditModePausesPreview() throws {

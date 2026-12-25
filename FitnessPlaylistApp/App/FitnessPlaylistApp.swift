@@ -3,10 +3,24 @@ import SwiftUI
 @main
 struct FitnessPlaylistApp: App {
     @StateObject private var shell = AppShell()
+    @AppStorage(AppAppearance.storageKey)
+    private var appearanceRaw = AppAppearance.defaultAppearance.rawValue
+
+    private var appearanceSelection: Binding<String> {
+        Binding(
+            get: { AppAppearance.resolved(rawValue: appearanceRaw).rawValue },
+            set: { appearanceRaw = AppAppearance.resolved(rawValue: $0).rawValue }
+        )
+    }
+
+    private var appearanceScheme: ColorScheme? {
+        AppAppearance.resolved(rawValue: appearanceRaw).colorScheme
+    }
 
     var body: some Scene {
         WindowGroup {
             AppShellView(shell: shell)
+                .preferredColorScheme(appearanceScheme)
         }
         .windowResizability(.contentMinSize)
         .commands {
@@ -22,6 +36,12 @@ struct FitnessPlaylistApp: App {
                 .disabled(!shell.importMenuEnabled)
             }
             CommandGroup(after: .appInfo) {
+                Picker("Appearance", selection: appearanceSelection) {
+                    ForEach(AppAppearance.allCases) { appearance in
+                        Text(appearance.displayName).tag(appearance.rawValue)
+                    }
+                }
+                Divider()
                 Toggle("Freeze Updates", isOn: Binding(
                     get: { shell.updatesFrozen },
                     set: { shell.setUpdatesFrozen($0) }

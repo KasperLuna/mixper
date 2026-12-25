@@ -5,6 +5,16 @@ enum PlaylistRepositoryError: Error, Equatable {
     case playlistNotFound(UUID)
 }
 
+struct PreviousEntryOccurrence: Identifiable, Equatable {
+    let id: UUID
+    let playlistID: UUID
+    let playlistName: String
+    let entryTitle: String
+    let subtitle: String
+    let brief: String
+    let cues: [PlaylistCue]
+}
+
 struct PlaylistSnapshot: Equatable {
     var playlist: Playlist
     var entries: [PlaylistEntry]
@@ -155,7 +165,13 @@ struct PlaylistRepository {
 
     /// Appends Tracks to the end of Main in order with the default crossfade,
     /// keeping any existing Walk-out entries after the new Main entries.
-    func appendMainTracks(trackIDs: [UUID], playlistID: UUID) throws {
+    /// `copies` maps a Track ID to a prior Playlist Entry whose subtitle,
+    /// brief, and Cues are copied onto the new entry (never Joins/Edits).
+    func appendMainTracks(
+        trackIDs: [UUID],
+        playlistID: UUID,
+        copies: [UUID: UUID] = [:]
+    ) throws {
         guard !trackIDs.isEmpty else { return }
         var snapshot = try loadSnapshot(playlistID: playlistID)
         var entries = snapshot.entries.sorted { lhs, rhs in
@@ -170,16 +186,48 @@ struct PlaylistRepository {
         } else {
             insertionIndex = entries.count
         }
+        var copyData: [UUID: (subtitle: String, brief: String, cues: [PlaylistCue])] = [:]
+        for (trackID, sourceEntryID) in copies {
+            copyData[trackID] = try presentationCopy(entryID: sourceEntryID)
+        }
+        var copiedCues: [PlaylistCue] = []
         let newEntries = trackIDs.map { trackID in
-            PlaylistEntry(
-                id: UUID(),
+            let entryID = UUID()
+            guard let source = copyData[trackID] else {
+                return PlaylistEntry(
+                    id: entryID,
+                    playlistID: playlistID,
+                    trackID: trackID,
+                    role: .main,
+                    position: 0,
+                    titleOverride: nil,
+                    subtitle: "",
+                    brief: "",
+                    join: .crossfade1s
+                )
+            }
+            for cue in source.cues {
+                copiedCues.append(
+                    PlaylistCue(
+                        id: UUID(),
+                        playlistID: playlistID,
+                        entryID: entryID,
+                        startSeconds: cue.startSeconds,
+                        endSeconds: cue.endSeconds,
+                        text: cue.text,
+                        tag: cue.tag
+                    )
+                )
+            }
+            return PlaylistEntry(
+                id: entryID,
                 playlistID: playlistID,
                 trackID: trackID,
                 role: .main,
                 position: 0,
                 titleOverride: nil,
-                subtitle: "",
-                brief: "",
+                subtitle: source.subtitle,
+                brief: source.brief,
                 join: .crossfade1s
             )
         }
@@ -188,7 +236,90 @@ struct PlaylistRepository {
             entries[index].position = index
         }
         snapshot.entries = entries
+        snapshot.cues.append(contentsOf: copiedCues)
         try saveSnapshot(snapshot)
+    }
+
+    func entryExists(trackID: UUID, inPlaylistID playlistID: UUID) throws -> Bool {
+        try store.dbWriter.read { db in
+            try Bool.fetchOne(
+                db,
+                sql: """
+                SELECT EXISTS(
+                    SELECT 1 FROM playlist_entry
+                    WHERE track_id = ? AND playlist_id = ?
+                )
+                """,
+                arguments: [trackID.uuidString, playlistID.uuidString]
+            ) ?? false
+        }
+    }
+
+    func previousOccurrences(
+        forTrackID trackID: UUID,
+        excludingPlaylistID: UUID
+    ) throws -> [PreviousEntryOccurrence] {
+        try store.dbWriter.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT e.id AS entry_id, e.playlist_id, e.subtitle, e.brief,
+                       e.title_override, t.title AS track_title, p.name AS playlist_name
+                FROM playlist_entry e
+                JOIN playlist p ON p.id = e.playlist_id
+                JOIN track t ON t.id = e.track_id
+                WHERE e.track_id = ? AND e.playlist_id != ?
+                ORDER BY p.created_at DESC, p.id, e.position, e.id
+                """,
+                arguments: [trackID.uuidString, excludingPlaylistID.uuidString]
+            )
+            return try rows.compactMap { row in
+                guard let entryID = UUID(uuidString: row["entry_id"]),
+                      let playlistID = UUID(uuidString: row["playlist_id"]) else { return nil }
+                let titleOverride: String? = row["title_override"]
+                let trackTitle: String = row["track_title"]
+                let cues = try Row.fetchAll(
+                    db,
+                    sql: """
+                    SELECT * FROM playlist_cue
+                    WHERE entry_id = ?
+                    ORDER BY start_seconds, id
+                    """,
+                    arguments: [entryID.uuidString]
+                ).compactMap(Self.cue(from:))
+                return PreviousEntryOccurrence(
+                    id: entryID,
+                    playlistID: playlistID,
+                    playlistName: row["playlist_name"],
+                    entryTitle: titleOverride ?? trackTitle,
+                    subtitle: row["subtitle"],
+                    brief: row["brief"],
+                    cues: cues
+                )
+            }
+        }
+    }
+
+    func presentationCopy(entryID: UUID) throws -> (subtitle: String, brief: String, cues: [PlaylistCue]) {
+        try store.dbWriter.read { db in
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT subtitle, brief FROM playlist_entry WHERE id = ?",
+                arguments: [entryID.uuidString]
+            ) else { return ("", "", []) }
+            let cues = try Row.fetchAll(
+                db,
+                sql: """
+                SELECT * FROM playlist_cue
+                WHERE entry_id = ?
+                ORDER BY start_seconds, id
+                """,
+                arguments: [entryID.uuidString]
+            ).compactMap(Self.cue(from:))
+            let subtitle: String = row["subtitle"]
+            let brief: String = row["brief"]
+            return (subtitle, brief, cues)
+        }
     }
 
     // MARK: - Snapshots

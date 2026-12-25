@@ -17,6 +17,50 @@ struct LibraryTrackDragPayload: Codable, Equatable, Transferable {
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: .libraryTrackIDs)
     }
+
+    static func itemProvider(trackIDs: [UUID]) -> NSItemProvider {
+        let payload = LibraryTrackDragPayload(trackIDs: trackIDs)
+        let data = (try? JSONEncoder().encode(payload)) ?? Data()
+        let provider = NSItemProvider()
+        for typeID in [
+            UTType.libraryTrackIDs.identifier,
+            UTType.utf8PlainText.identifier
+        ] {
+            provider.registerDataRepresentation(
+                forTypeIdentifier: typeID,
+                visibility: .all
+            ) { completion in
+                completion(data, nil)
+                return nil
+            }
+        }
+        return provider
+    }
+
+    static func loadTrackIDs(
+        from providers: [NSItemProvider],
+        completion: @escaping @MainActor ([UUID]) -> Void
+    ) {
+        let accepted = [
+            UTType.libraryTrackIDs.identifier,
+            UTType.utf8PlainText.identifier
+        ]
+        guard let provider = providers.first(where: { provider in
+            accepted.contains(where: provider.hasItemConformingToTypeIdentifier)
+        }), let typeID = accepted.first(where: provider.hasItemConformingToTypeIdentifier) else {
+            return
+        }
+        provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+            let payload = data.flatMap {
+                try? JSONDecoder().decode(LibraryTrackDragPayload.self, from: $0)
+            }
+            let ids = payload?.trackIDs ?? []
+            Task { @MainActor in
+                guard !ids.isEmpty else { return }
+                completion(ids)
+            }
+        }
+    }
 }
 
 /// iTunes-style searchable, sortable Track Library table with multi-select,
@@ -26,9 +70,19 @@ struct LibraryView: View {
     @ObservedObject var viewModel: LibraryViewModel
 
     @State private var showingSourceFolders = false
+    @State private var showingDownloadSheet = false
     @State private var showingAnalysisQueue = false
     @State private var isDropTargeted = false
     @State private var renameRequest: SegmentRenameRequest?
+    @State private var newFolderName = ""
+    @State private var isCreatingFolder = false
+    @State private var folderRename: FolderRenameRequest?
+    @State private var folderDelete: LibraryFolder?
+
+    private struct FolderRenameRequest: Identifiable {
+        let id: UUID
+        var draftName: String
+    }
 
     private struct SegmentRenameRequest: Identifiable {
         let id: UUID
@@ -42,11 +96,96 @@ struct LibraryView: View {
             toolbar
             Divider()
             banners
-            if viewModel.rows.isEmpty {
-                emptyState
-            } else {
-                trackTable
+            HStack(spacing: 0) {
+                folderSidebar
+                    .frame(width: 176)
+                Divider()
+                Group {
+                    if viewModel.rows.isEmpty {
+                        emptyState
+                    } else if viewModel.visibleRows.isEmpty,
+                              viewModel.folderFilter == .deleted {
+                        deletedEmptyState
+                    } else if viewModel.visibleRows.isEmpty,
+                              viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        activeEmptyState
+                    } else {
+                        trackTable
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .alert("New Folder", isPresented: $isCreatingFolder) {
+            TextField("Folder name", text: $newFolderName)
+            Button("Create") {
+                _ = viewModel.createFolder(name: newFolderName)
+                newFolderName = ""
+            }
+            Button("Cancel", role: .cancel) {
+                newFolderName = ""
+            }
+        }
+        .alert(
+            "Rename Folder",
+            isPresented: Binding(
+                get: { folderRename != nil },
+                set: { if !$0 { folderRename = nil } }
+            )
+        ) {
+            TextField(
+                "Folder name",
+                text: Binding(
+                    get: { folderRename?.draftName ?? "" },
+                    set: { folderRename?.draftName = $0 }
+                )
+            )
+            Button("Rename") {
+                if let request = folderRename {
+                    viewModel.renameFolder(id: request.id, name: request.draftName)
+                }
+                folderRename = nil
+            }
+            Button("Cancel", role: .cancel) {
+                folderRename = nil
+            }
+        }
+        .confirmationDialog(
+            Text("Delete “\(folderDelete?.name ?? "Folder")”?"),
+            isPresented: Binding(
+                get: { folderDelete != nil },
+                set: { if !$0 { folderDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Delete Folder", role: .destructive) {
+                if let folder = folderDelete {
+                    viewModel.deleteFolder(id: folder.id)
+                }
+                folderDelete = nil
+            }
+            Button("Cancel", role: .cancel) {
+                folderDelete = nil
+            }
+        } message: {
+            Text("Tracks stay in the Track Library and become Unfiled.")
+        }
+        .sheet(isPresented: $showingDownloadSheet) {
+            DownloadSheet(viewModel: viewModel)
+        }
+        .sheet(
+            item: Binding(
+                get: { viewModel.pendingReAdd },
+                set: { if $0 == nil { viewModel.cancelReAdd() } }
+            )
+        ) { request in
+            ReAddCopyPromptView(
+                request: request,
+                onCancel: { viewModel.cancelReAdd() },
+                onConfirm: { selections in
+                    viewModel.confirmReAdd(selections: selections)
+                }
+            )
         }
         .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
@@ -75,6 +214,22 @@ struct LibraryView: View {
             }
         } message: { pending in
             Text(pending.message)
+        }
+        .alert(
+            "Different Audio File",
+            isPresented: Binding(
+                get: { viewModel.pendingRestoreMismatch != nil },
+                set: { if !$0 { viewModel.cancelRestoreMismatch() } }
+            )
+        ) {
+            Button("Import as New Track") {
+                Task { await viewModel.importMismatchedRestoreAsNewTrack() }
+            }
+            Button("Cancel", role: .cancel) {
+                viewModel.cancelRestoreMismatch()
+            }
+        } message: {
+            Text("The selected file does not match this deleted Track's audio content. You can import it as a new Track; the deleted Track stays in Deleted.")
         }
         .alert(
             "Rename Segment",
@@ -115,7 +270,7 @@ struct LibraryView: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search title, artist, genre", text: $viewModel.searchText)
+                TextField("Search title, artist, genre, comment", text: $viewModel.searchText)
                     .textFieldStyle(.plain)
                     .frame(minWidth: 180)
             }
@@ -124,6 +279,19 @@ struct LibraryView: View {
             .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
 
             Divider().frame(height: 18)
+
+            if viewModel.folderFilter == .deleted, !viewModel.selection.isEmpty {
+                Button {
+                    let ids = viewModel.visibleRows
+                        .filter { viewModel.selection.contains($0.id) }
+                        .map(\.id)
+                    Task { await viewModel.restoreDeletedTracks(ids: ids) }
+                } label: {
+                    Label("Restore Selected", systemImage: "arrow.uturn.backward")
+                }
+                .help("Restore selected deleted Tracks")
+                .accessibilityLabel("Restore Selected Tracks")
+            }
 
             Button {
                 showingSourceFolders.toggle()
@@ -134,6 +302,18 @@ struct LibraryView: View {
             .popover(isPresented: $showingSourceFolders, arrowEdge: .bottom) {
                 SourceFoldersPopover(viewModel: viewModel)
             }
+
+            Button {
+                showingDownloadSheet = true
+            } label: {
+                Label("Download Audio…", systemImage: "arrow.down.circle")
+            }
+            .disabled(viewModel.sourceFolders.isEmpty)
+            .help(
+                viewModel.sourceFolders.isEmpty
+                    ? "Add a Source Folder before downloading audio"
+                    : "Download audio from YouTube or SoundCloud into a Source Folder"
+            )
 
             analysisQueueButton
 
@@ -189,6 +369,7 @@ struct LibraryView: View {
             .popover(isPresented: $showingAnalysisQueue, arrowEdge: .bottom) {
                 AnalysisQueuePopover(
                     monitor: monitor,
+                    downloadQueue: viewModel.downloadQueue,
                     titleForTrack: { viewModel.trackTitle(for: $0) },
                     onRetry: { viewModel.retryAnalysis(trackID: $0) }
                 )
@@ -245,6 +426,22 @@ struct LibraryView: View {
             banner(icon: "exclamationmark.triangle.fill", color: .orange, title: message, lines: []) {
                 EmptyView()
             }
+        }
+        if let notice = viewModel.addNotice {
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill")
+                    .foregroundStyle(.blue)
+                Text(notice)
+                    .font(.caption)
+                Spacer()
+                Button("Dismiss") {
+                    viewModel.dismissAddNotice()
+                }
+                .buttonStyle(.link)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(Color.blue.opacity(0.08))
         }
         if let summary = viewModel.lastImportSummary, summary.hasFailures {
             banner(
@@ -311,12 +508,161 @@ struct LibraryView: View {
         .padding(40)
     }
 
+    private var activeEmptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "music.note")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            Text("No Active Tracks")
+                .font(.headline)
+            Text("Restore deleted Tracks from the Deleted filter, or import audio.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if viewModel.deletedTrackCount > 0 {
+                Button("Show Deleted") {
+                    viewModel.folderFilter = .deleted
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(40)
+    }
+
+    private var deletedEmptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "trash")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            Text("No Deleted Tracks")
+                .font(.headline)
+            Text("Deleted Tracks stay here with their metadata, Segments, Cues, Edits, and Playlist tombstones until restored.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(40)
+    }
+
+    // MARK: - Folders sidebar
+
+    private var folderSidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Folders")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    newFolderName = ""
+                    isCreatingFolder = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.plain)
+                .help("New Library Folder")
+                .accessibilityLabel("New Library Folder")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    sidebarRow(title: "All Tracks", systemImage: "music.note.list", filter: .all)
+                    ForEach(viewModel.folders) { folder in
+                        folderRow(folder)
+                    }
+                    sidebarRow(title: "Unfiled", systemImage: "tray", filter: .unfiled)
+                        .onDrop(of: [.plainText], isTargeted: nil) { providers in
+                            guard providers.contains(where: {
+                                $0.hasItemConformingToTypeIdentifier(
+                                    UTType.utf8PlainText.identifier
+                                )
+                            }) else { return false }
+                            LibraryTrackDragPayload.loadTrackIDs(from: providers) { ids in
+                                viewModel.assignTracks(ids, to: nil)
+                            }
+                            return true
+                        }
+                    Divider().padding(.vertical, 4)
+                    sidebarRow(
+                        title: "Deleted",
+                        systemImage: "trash",
+                        filter: .deleted,
+                        count: viewModel.deletedTrackCount
+                    )
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 8)
+            }
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private func sidebarRow(
+        title: String,
+        systemImage: String,
+        filter: LibraryFolderFilter,
+        count: Int? = nil
+    ) -> some View {
+        let selected = viewModel.folderFilter == filter
+        return HStack(spacing: 6) {
+            Label(title, systemImage: systemImage)
+                .font(.callout)
+            Spacer(minLength: 0)
+            if let count {
+                Text("\(count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            selected ? Color.accentColor.opacity(0.18) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            viewModel.folderFilter = filter
+        }
+        .accessibilityLabel(count.map { "\(title), \($0)" } ?? title)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func folderRow(_ folder: LibraryFolder) -> some View {
+        let filter = LibraryFolderFilter.folder(folder.id)
+        return sidebarRow(title: folder.name, systemImage: "folder", filter: filter)
+            .contextMenu {
+                Button("Rename…") {
+                    folderRename = FolderRenameRequest(id: folder.id, draftName: folder.name)
+                }
+                Button("Delete…", role: .destructive) {
+                    folderDelete = folder
+                }
+            }
+            .onDrop(of: [.plainText], isTargeted: nil) { providers in
+                guard providers.contains(where: {
+                    $0.hasItemConformingToTypeIdentifier(
+                        UTType.utf8PlainText.identifier
+                    )
+                }) else { return false }
+                LibraryTrackDragPayload.loadTrackIDs(from: providers) { ids in
+                    viewModel.assignTracks(ids, to: folder.id)
+                }
+                return true
+            }
+    }
+
     // MARK: - Table
 
     private var trackTable: some View {
         Table(viewModel.visibleRows, selection: $viewModel.selection, sortOrder: sortOrderBinding) {
             TableColumn("Title", value: \.sortTitle) { row in
-                TitleCell(row: row, dragIDs: dragIDs(for: row))
+                TitleCell(row: row, viewModel: viewModel)
             }
             .width(min: 180, ideal: 280)
 
@@ -349,6 +695,23 @@ struct LibraryView: View {
                     .foregroundStyle(row.track.genre?.isEmpty == false ? .primary : .secondary)
             }
             .width(min: 70, ideal: 110)
+
+            TableColumn("Comments") { row in
+                let comment = row.track.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(comment.isEmpty ? "—" : comment)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(comment.isEmpty ? .secondary : .primary)
+                    .help(comment.isEmpty ? "" : comment)
+            }
+            .width(min: 120, ideal: 200)
+
+            TableColumn("Plays") { row in
+                Text("\(row.track.playCount)")
+                    .monospacedDigit()
+                    .foregroundStyle(row.track.playCount > 0 ? .primary : .secondary)
+            }
+            .width(min: 44, ideal: 56)
 
             TableColumn("Analysis", value: \.sortAnalysis) { row in
                 AnalysisCell(row: row) {
@@ -404,15 +767,6 @@ struct LibraryView: View {
         }
     }
 
-    private func dragIDs(for row: LibraryRow) -> [UUID] {
-        if viewModel.selection.contains(row.id) {
-            return viewModel.visibleRows
-                .filter { viewModel.selection.contains($0.id) }
-                .map(\.id)
-        }
-        return [row.id]
-    }
-
     // MARK: - Context menu
 
     @ViewBuilder
@@ -423,7 +777,32 @@ struct LibraryView: View {
                 .filter { items.contains($0.id) }
                 .map(\.id)
             let trackID = row.track.id
+            let ids = orderedIDs.isEmpty ? [trackID] : orderedIDs
 
+            if row.isDeleted {
+                if ids.count > 1 {
+                    Button("Restore Selected") {
+                        Task { await viewModel.restoreDeletedTracks(ids: ids) }
+                    }
+                } else {
+                    Button("Restore") {
+                        Task { await viewModel.restoreDeletedTrack(id: trackID) }
+                    }
+                    Button("Restore with Locate…") {
+                        Task {
+                            await viewModel.restoreDeletedTrack(
+                                id: trackID,
+                                forceLocate: true
+                            )
+                        }
+                    }
+                }
+                Divider()
+                Button("Show Audio in Finder") {
+                    viewModel.reveal(trackID: trackID)
+                }
+                .disabled(!TrackFileAccess.canReveal(row.track))
+            } else {
             Menu("Add to Playlist") {
                 if viewModel.playlists.isEmpty {
                     Button("No Playlists") {}
@@ -504,6 +883,7 @@ struct LibraryView: View {
                 viewModel.selection = items
                 viewModel.deleteSelection()
             }
+            }
         }
     }
 
@@ -548,13 +928,22 @@ struct LibraryView: View {
 
 private struct TitleCell: View {
     let row: LibraryRow
-    let dragIDs: [UUID]
+    @ObservedObject var viewModel: LibraryViewModel
 
     var body: some View {
         HStack(spacing: 5) {
             Text(row.track.title.isEmpty ? "Untitled" : row.track.title)
                 .lineLimit(1)
-            if row.isUnavailable || row.isMissingFile {
+                .foregroundStyle(row.isDeleted ? .secondary : .primary)
+            if row.isDeleted {
+                Image(systemName: "trash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Deleted — restore from context menu")
+                Text("Deleted")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            } else if row.isUnavailable || row.isMissingFile {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -563,11 +952,191 @@ private struct TitleCell: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.orange)
             }
+            Spacer(minLength: 24)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .draggable(LibraryTrackDragPayload(trackIDs: dragIDs))
         .help(row.track.title.isEmpty ? "Untitled" : row.track.title)
+        .overlay {
+            if !row.isDeleted {
+                LibraryTrackDragSurface(
+                    onMouseDown: { modifiers in
+                        viewModel.handleTrackMouseDown(row.id, modifiers: modifiers)
+                    },
+                    onDoubleClick: {
+                        viewModel.openInspector(trackID: row.id, focus: .info)
+                    },
+                    trackIDs: {
+                        viewModel.dragTrackIDs(for: row.id)
+                    },
+                    accessibilityTitle: row.track.title.isEmpty ? "Untitled" : row.track.title
+                )
+            }
+        }
+    }
+}
+
+/// AppKit drag source covering the entire Title cell. SwiftUI `.onDrag` inside
+/// a macOS Table only reliably starts from small hit targets and lets the Table
+/// win the gesture as a highlight; owning mouse-down/drag here makes
+/// click-and-drag anywhere on the title grab the Track(s), while a plain click
+/// still selects/highlights the row.
+private struct LibraryTrackDragSurface: NSViewRepresentable {
+    let onMouseDown: (NSEvent.ModifierFlags) -> Void
+    let onDoubleClick: () -> Void
+    let trackIDs: () -> [UUID]
+    let accessibilityTitle: String
+
+    func makeNSView(context: Context) -> LibraryTrackDragSurfaceView {
+        let view = LibraryTrackDragSurfaceView()
+        view.onMouseDown = onMouseDown
+        view.onDoubleClick = onDoubleClick
+        view.payloadProvider = trackIDs
+        view.configureAccessibility(accessibilityTitle)
+        return view
+    }
+
+    func updateNSView(_ nsView: LibraryTrackDragSurfaceView, context: Context) {
+        nsView.onMouseDown = onMouseDown
+        nsView.onDoubleClick = onDoubleClick
+        nsView.payloadProvider = trackIDs
+        nsView.configureAccessibility(accessibilityTitle)
+    }
+}
+
+@MainActor
+private final class LibraryTrackDragSurfaceView: NSView, NSDraggingSource {
+    var onMouseDown: ((NSEvent.ModifierFlags) -> Void)?
+    var onDoubleClick: (() -> Void)?
+    var payloadProvider: (() -> [UUID])?
+    private var mouseDownPoint: NSPoint?
+    private var activeSession: NSDraggingSession?
+    private let iconView = NSImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        wantsLayer = true
+        let symbol = NSImage(
+            systemSymbolName: "line.3.horizontal",
+            accessibilityDescription: "Drag Track"
+        )?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        )
+        iconView.image = symbol
+        iconView.contentTintColor = .tertiaryLabelColor
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 16),
+            iconView.heightAnchor.constraint(equalToConstant: 16)
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        toolTip = "Click and drag to a Folder or Playlist"
+    }
+
+    func configureAccessibility(_ title: String) {
+        setAccessibilityLabel("Drag Track \(title)")
+        setAccessibilityHelp("Click and drag to a Folder or Playlist")
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 {
+            mouseDownPoint = nil
+            onDoubleClick?()
+            return
+        }
+        onMouseDown?(event.modifierFlags)
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard activeSession == nil, let start = mouseDownPoint else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let distance = hypot(point.x - start.x, point.y - start.y)
+        guard distance >= 3 else { return }
+        mouseDownPoint = nil
+        beginDrag(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        mouseDownPoint = nil
+        NSCursor.openHand.set()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        // Let enclosing AppKit views (the SwiftUI Table host) own the menu.
+        if let own = super.menu(for: event) { return own }
+        var candidate = superview
+        while let view = candidate {
+            if let menu = view.menu(for: event) { return menu }
+            candidate = view.superview
+        }
+        return nil
+    }
+
+    private func beginDrag(with event: NSEvent) {
+        guard let ids = payloadProvider?(), !ids.isEmpty else { return }
+        let payload = LibraryTrackDragPayload(trackIDs: ids)
+        guard let data = try? JSONEncoder().encode(payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+
+        let pasteboardItem = NSPasteboardItem()
+        pasteboardItem.setString(json, forType: .string)
+        pasteboardItem.setData(
+            data,
+            forType: NSPasteboard.PasteboardType(UTType.libraryTrackIDs.identifier)
+        )
+        let draggingItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
+        let image = iconView.image ?? NSImage(size: NSSize(width: 18, height: 18))
+        draggingItem.setDraggingFrame(
+            NSRect(x: bounds.midX - 9, y: bounds.midY - 9, width: 18, height: 18),
+            contents: image
+        )
+        NSCursor.closedHand.set()
+        let session = beginDraggingSession(
+            with: [draggingItem],
+            event: event,
+            source: self
+        )
+        session.animatesToStartingPositionsOnCancelOrFail = true
+        session.draggingFormation = .none
+        activeSession = session
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        context == .withinApplication ? [.copy, .move] : []
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        activeSession = nil
+        NSCursor.openHand.set()
     }
 }
 

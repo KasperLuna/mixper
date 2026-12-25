@@ -7,6 +7,7 @@ struct PlaylistCatalogCard: Identifiable, Equatable {
     let duration: Double
     let entryCount: Int
     let hasUnavailable: Bool
+    let trackTitles: [String]
 
     var id: UUID { playlist.id }
 }
@@ -18,7 +19,10 @@ struct PlaylistCatalogCard: Identifiable, Equatable {
 @MainActor
 final class PlaylistCatalogViewModel: ObservableObject {
     @Published private(set) var cards: [PlaylistCatalogCard] = []
+    @Published var searchText: String = ""
     @Published private(set) var pendingDeletion: Playlist?
+    @Published private(set) var pendingReAdd: PendingReAddRequest?
+    @Published private(set) var addNotice: String?
     @Published private(set) var errorMessage: String?
 
     var onOpenPlaylist: ((UUID) -> Void)?
@@ -51,6 +55,15 @@ final class PlaylistCatalogViewModel: ObservableObject {
     }
 
     // MARK: - Loading
+
+    var filteredCards: [PlaylistCatalogCard] {
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return cards }
+        return cards.filter { card in
+            if card.playlist.name.lowercased().contains(needle) { return true }
+            return card.trackTitles.contains { $0.lowercased().contains(needle) }
+        }
+    }
 
     func reload() {
         do {
@@ -106,7 +119,10 @@ final class PlaylistCatalogViewModel: ObservableObject {
             coverTrackIDs: coverTrackIDs,
             duration: program.mainDuration,
             entryCount: snapshot.entries.count,
-            hasUnavailable: hasUnavailable
+            hasUnavailable: hasUnavailable,
+            trackTitles: ordered.map { entry in
+                tracksByID[entry.trackID]?.title ?? ""
+            }
         )
     }
 
@@ -188,12 +204,74 @@ final class PlaylistCatalogViewModel: ObservableObject {
     func addTracks(trackIDs: [UUID], to playlistID: UUID) {
         guard !trackIDs.isEmpty else { return }
         do {
+            let titleMap = Dictionary(
+                uniqueKeysWithValues: trackIDs.map { id in
+                    (id, tracksByID[id]?.title ?? "")
+                }
+            )
+            let playlistName = cards.first(where: { $0.id == playlistID })?.playlist.name
+                ?? (try? playlistRepository.loadPlaylist(id: playlistID))?.name
+                ?? "Playlist"
+            let assessment = try ReAddCopyPlanner.assess(
+                trackIDs: trackIDs,
+                playlistID: playlistID,
+                trackTitles: titleMap,
+                repository: playlistRepository
+            )
+            if let request = ReAddCopyPlanner.pendingRequest(
+                from: assessment,
+                playlistID: playlistID,
+                playlistName: playlistName,
+                trackIDs: trackIDs
+            ) {
+                pendingReAdd = request
+                return
+            }
             try playlistRepository.appendMainTracks(trackIDs: trackIDs, playlistID: playlistID)
             reload()
+            addNotice = ReAddCopyPlanner.duplicateNotice(
+                for: assessment.alreadyInPlaylistTitles,
+                playlistName: playlistName
+            )
             onPlaylistsChanged?()
         } catch {
             errorMessage = "Could not add Tracks to Playlist: \(error.localizedDescription)"
         }
+    }
+
+    func confirmReAdd(selections: [UUID: UUID]) {
+        guard let request = pendingReAdd else { return }
+        var copies: [UUID: UUID] = [:]
+        for candidate in request.candidates {
+            if let chosen = selections[candidate.trackID],
+               candidate.occurrences.contains(where: { $0.id == chosen }) {
+                copies[candidate.trackID] = chosen
+            }
+        }
+        do {
+            try playlistRepository.appendMainTracks(
+                trackIDs: request.trackIDs,
+                playlistID: request.playlistID,
+                copies: copies
+            )
+            pendingReAdd = nil
+            reload()
+            addNotice = ReAddCopyPlanner.duplicateNotice(
+                for: request.alreadyInPlaylistTitles,
+                playlistName: request.playlistName
+            )
+            onPlaylistsChanged?()
+        } catch {
+            errorMessage = "Could not add Tracks to Playlist: \(error.localizedDescription)"
+        }
+    }
+
+    func cancelReAdd() {
+        pendingReAdd = nil
+    }
+
+    func dismissAddNotice() {
+        addNotice = nil
     }
 
     func handleDrop(tracks: [UUID], playlistID: UUID) {

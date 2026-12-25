@@ -40,6 +40,15 @@ struct Track: Identifiable, Equatable {
     /// Embedded BPM tag read at ingest (ID3 TBPM / MP4 tmpo / Vorbis BPM).
     var bpmTag: Double?
     var deletedAt: Date? = nil
+    var comment: String = ""
+    var playCount: Int = 0
+    var folderID: UUID? = nil
+}
+
+struct LibraryFolder: Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    var createdAt: Date
 }
 
 struct AudioAnalysis: Equatable {

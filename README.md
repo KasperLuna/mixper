@@ -68,16 +68,32 @@ and `bs1770-swift-v1`.
 
 GRDB + SQLite in WAL mode, `synchronous=FULL`, `foreign_keys=ON`. Migrations run
 on every open and stamp `library_setting.schema_version`. Backups use `VACUUM INTO`
-(never copy a live WAL). Schema is **v5** (a destructive cutover for local
-disposable data): `playlist_entry` stores roles/positions/presentation/Join,
+(never copy a live WAL). Schema is **v6** (v5 destructive workspace cutover
+plus incremental v6 curation columns): `track.comment`, `track.play_count`,
+and `track.folder_id` join `library_folder`; `playlist_entry` stores
+roles/positions/presentation/Join,
 `playlist_cue` and `playlist_edit` store Entry-bound Cues and Edits,
 `track_segment` stores shared Track Segments, `source_folder` stores configured
 Source Folders, and `playback_state` journals logical entry/effective/source
 positions. `audio_analysis.bpm_locked` pins a manual BPM lock across
 analyzer-version reanalysis, and `track.bpm_tag` stores the file's embedded BPM
-tag read at ingest. Schema tables: `track`, `track_segment`, `audio_analysis`,
-`waveform_peaks`, `beat`, `playlist`, `playlist_entry`, `playlist_cue`,
-`playlist_edit`, `source_folder`, `library_setting`, `playback_state`.
+tag read at ingest. Schema tables: `track`, `library_folder`, `track_segment`,
+`audio_analysis`, `waveform_peaks`, `beat`, `playlist`, `playlist_entry`,
+`playlist_cue`, `playlist_edit`, `source_folder`, `library_setting`,
+`playback_state`.
+
+## Downloads and appearance
+
+**Download Audio…** in the Track Library downloads explicit YouTube or
+SoundCloud URLs as 320 kbps MP3 into a chosen Source Folder, then scans/imports
+through the normal pipeline. The app does not bundle tool binaries: it invokes
+local `yt-dlp` and `ffmpeg` (install with Homebrew) and reports missing tools or
+unsupported Spotify URLs per job/validation. Download research and MediaHuman
+capability notes live in `docs/research/07-mediahuman-download-curation.md`.
+
+Appearance is System / Light / Dark from the app menu or Start Page; the Live
+stage stays dark. See
+`docs/superpowers/specs/2026-12-25-library-curation-playback-enhancements-design.md`.
 
 ## Gatekeeper (first launch on each Mac)
 

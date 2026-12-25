@@ -287,7 +287,7 @@ final class ExportTests: XCTestCase {
         let manifest = try ExportManifest.load(
             from: fixture.bundleURL.appendingPathComponent("manifest.json")
         )
-        XCTAssertEqual(manifest.schemaVersion, 5)
+        XCTAssertEqual(manifest.schemaVersion, 6)
         XCTAssertEqual(manifest.schemaVersion, LibraryStore.schemaVersion)
         XCTAssertEqual(manifest.playlists, [])
         XCTAssertEqual(manifest.itemCount, 0)
@@ -808,7 +808,7 @@ final class ExportTests: XCTestCase {
             from: bundleURL.appendingPathComponent("manifest.json")
         )
 
-        XCTAssertEqual(manifest.schemaVersion, 5)
+        XCTAssertEqual(manifest.schemaVersion, 6)
         XCTAssertEqual(manifest.trackSegmentCount, fixture.segments.count)
         XCTAssertEqual(manifest.playlistCueCount, fixture.cues.count)
         XCTAssertEqual(manifest.playlistEditCount, fixture.edits.count)
@@ -948,8 +948,7 @@ final class ExportTests: XCTestCase {
                 store: environment.store,
                 repository: libraryRepository,
                 playlistRepository: playlistRepository,
-                importer: environment.importer,
-                trashHandler: { try FileManager.default.removeItem(at: $0) }
+                importer: environment.importer
             )
             library.selection = [track.id]
             library.deleteSelection()
@@ -958,9 +957,9 @@ final class ExportTests: XCTestCase {
         let deletedTrack = try XCTUnwrap(try libraryRepository.loadTrack(id: track.id))
         XCTAssertEqual(deletedTrack.status, .deleted)
         if case let .managedCopy(managedURL) = deletedTrack.storageMode {
-            XCTAssertFalse(
+            XCTAssertTrue(
                 FileManager.default.fileExists(atPath: managedURL.path),
-                "deleting through the Library trashes the managed copy"
+                "soft delete keeps the managed copy for Restore"
             )
         } else {
             XCTFail("expected managed copy")

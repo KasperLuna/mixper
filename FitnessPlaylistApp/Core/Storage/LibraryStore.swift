@@ -6,7 +6,7 @@ enum LibraryStoreError: Error {
 }
 
 final class LibraryStore {
-    static let schemaVersion = 5
+    static let schemaVersion = 6
 
     let dbWriter: any DatabaseWriter
 
@@ -79,6 +79,26 @@ final class LibraryStore {
             for statement in schemaStatements {
                 try db.execute(sql: statement)
             }
+        }
+        migrator.registerMigration("v6_library_curation") { db in
+            try db.execute(
+                sql: """
+                CREATE TABLE IF NOT EXISTS library_folder (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            try db.execute(
+                sql: "ALTER TABLE track ADD COLUMN comment TEXT NOT NULL DEFAULT ''"
+            )
+            try db.execute(
+                sql: "ALTER TABLE track ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0"
+            )
+            try db.execute(
+                sql: "ALTER TABLE track ADD COLUMN folder_id TEXT REFERENCES library_folder(id) ON DELETE SET NULL"
+            )
         }
         try migrator.migrate(writer)
     }

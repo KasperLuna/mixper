@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 /// Cover-card for one Playlist: mosaic of the first up to four Main Tracks,
 /// title, wall-clock Main duration, track count, and an explicit caution
@@ -48,13 +49,14 @@ struct PlaylistCardView: View {
                 }
             }
         }
-        .dropDestination(for: LibraryTrackDragPayload.self) { payloads, _ in
-            let trackIDs = payloads.flatMap(\.trackIDs)
-            guard !trackIDs.isEmpty else { return false }
-            onDropTracks(trackIDs)
+        .onDrop(of: [.plainText], isTargeted: $isDropTargeted) { providers in
+            guard providers.contains(where: {
+                $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+            }) else { return false }
+            LibraryTrackDragPayload.loadTrackIDs(from: providers) { trackIDs in
+                onDropTracks(trackIDs)
+            }
             return true
-        } isTargeted: { targeted in
-            isDropTargeted = targeted
         }
         .overlay {
             if isDropTargeted {

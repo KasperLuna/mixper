@@ -4,6 +4,33 @@ import GRDB
 
 @MainActor
 final class TrackInspectorViewModelTests: XCTestCase {
+    private final class FakePreviewEngine: PlaybackControlling {
+        var onInterruption: ((Interruption) -> Void)?
+        var currentPositionSeconds: Double = 0
+        var currentItemIndex: Int = 0
+        var programDurationSeconds: Double = 0
+        var loaded: [[ResolvedItem]] = []
+        var playCount = 0
+        var pauseCount = 0
+        var startAtCalls: [(Int, Double)] = []
+
+        func load(program: [ResolvedItem], startAt index: Int) {
+            loaded.append(program)
+            currentItemIndex = index
+            currentPositionSeconds = 0
+        }
+        func play() { playCount += 1 }
+        func pause() { pauseCount += 1 }
+        func duck(_ on: Bool) {}
+        func jumpToItem(_ index: Int) { currentItemIndex = index }
+        func restartCurrentItem() { currentPositionSeconds = 0 }
+        func startAt(itemIndex: Int, positionSeconds: Double) {
+            startAtCalls.append((itemIndex, positionSeconds))
+            currentItemIndex = itemIndex
+            currentPositionSeconds = positionSeconds
+        }
+    }
+
     private var fixturesDirectory: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -462,5 +489,57 @@ final class TrackInspectorViewModelTests: XCTestCase {
         let completed = try XCTUnwrap(vm.waveformEditor.selectionDragCompleted)
         XCTAssertEqual(completed.range, vm.waveformEditor.selection)
         XCTAssertNil(vm.waveformEditor.selectionPopover)
+    }
+
+    func testInspectorPreviewPlaybackMovesPlayheadAndRestartsAtEnd() throws {
+        let env = try makeEnvironment()
+        let source = try sourceFixture("tone.wav", into: env)
+        let track = try env.importer.importFile(at: source, mode: .reference)
+        try insertPeaks(into: env.store, track: track)
+        let engine = FakePreviewEngine()
+        let vm = TrackInspectorViewModel(
+            store: env.store,
+            repository: env.libraryRepository,
+            trackID: track.id,
+            playbackEngine: engine
+        )
+
+        XCTAssertEqual(engine.loaded.last?.count, 1)
+        XCTAssertEqual(engine.loaded.last?.first?.trackID, track.id)
+        XCTAssertTrue(vm.canPreviewPlayback)
+        XCTAssertFalse(vm.isPlaying)
+
+        vm.togglePreviewPlayback()
+        XCTAssertTrue(vm.isPlaying)
+        XCTAssertEqual(engine.playCount, 1)
+
+        let duration = vm.durationSeconds
+        let midpoint = duration * 0.5
+        let quarter = duration * 0.25
+        engine.currentPositionSeconds = midpoint
+        vm.tickPreview()
+        XCTAssertEqual(vm.waveformEditor.playheadSourceSeconds, midpoint, accuracy: 0.01)
+
+        vm.waveformEditor.seek(toSourceTime: quarter)
+        XCTAssertEqual(engine.startAtCalls.last?.0, 0)
+        XCTAssertEqual(engine.startAtCalls.last?.1 ?? -1, quarter, accuracy: 0.01)
+        XCTAssertTrue(vm.isPlaying)
+
+        vm.stopPreview()
+        XCTAssertFalse(vm.isPlaying)
+        XCTAssertGreaterThanOrEqual(engine.pauseCount, 1)
+
+        vm.togglePreviewPlayback()
+        XCTAssertTrue(vm.isPlaying)
+        engine.currentPositionSeconds = duration
+        vm.tickPreview()
+        XCTAssertFalse(vm.isPlaying)
+        XCTAssertEqual(vm.waveformEditor.playheadSourceSeconds, duration, accuracy: 0.01)
+
+        let startsBeforeRestart = engine.startAtCalls.count
+        vm.togglePreviewPlayback()
+        XCTAssertTrue(vm.isPlaying)
+        XCTAssertEqual(engine.startAtCalls.count, startsBeforeRestart + 1)
+        XCTAssertEqual(engine.startAtCalls.last?.1 ?? -1, 0, accuracy: 1e-9)
     }
 }

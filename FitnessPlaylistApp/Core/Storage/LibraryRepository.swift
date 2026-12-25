@@ -393,8 +393,115 @@ struct LibraryRepository {
             missingSince: missingSinceRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) },
             importedAt: Date(timeIntervalSince1970: TimeInterval(importedAtRaw)),
             bpmTag: row["bpm_tag"],
-            deletedAt: deletedAtRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+            deletedAt: deletedAtRaw.map { Date(timeIntervalSince1970: TimeInterval($0)) },
+            comment: (row["comment"] as String?) ?? "",
+            playCount: (row["play_count"] as Int64?).map { Int($0) } ?? 0,
+            folderID: (row["folder_id"] as String?).flatMap { UUID(uuidString: $0) }
         )
+    }
+
+    // MARK: - Curation
+
+    func loadFolders() throws -> [LibraryFolder] {
+        try store.dbWriter.read { db in
+            try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM library_folder ORDER BY name COLLATE NOCASE, id"
+            ).compactMap { row in
+                guard let id = UUID(uuidString: row["id"]) else { return nil }
+                let createdAtRaw: Int64 = row["created_at"]
+                return LibraryFolder(
+                    id: id,
+                    name: row["name"],
+                    createdAt: Date(timeIntervalSince1970: TimeInterval(createdAtRaw))
+                )
+            }
+        }
+    }
+
+    func createFolder(name: String) throws -> LibraryFolder {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = LibraryFolder(id: UUID(), name: trimmed, createdAt: Date())
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "INSERT INTO library_folder (id, name, created_at) VALUES (?, ?, ?)",
+                arguments: [
+                    folder.id.uuidString,
+                    folder.name,
+                    Int64(folder.createdAt.timeIntervalSince1970)
+                ]
+            )
+        }
+        return folder
+    }
+
+    func renameFolder(id: UUID, name: String) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE library_folder SET name = ? WHERE id = ?",
+                arguments: [trimmed, id.uuidString]
+            )
+        }
+    }
+
+    func deleteFolder(id: UUID) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "DELETE FROM library_folder WHERE id = ?",
+                arguments: [id.uuidString]
+            )
+        }
+    }
+
+    func assignFolder(trackIDs: [UUID], folderID: UUID?) throws {
+        guard !trackIDs.isEmpty else { return }
+        try store.dbWriter.write { db in
+            let resolvedFolderID: String?
+            if let folderID {
+                let exists = try Bool.fetchOne(
+                    db,
+                    sql: "SELECT EXISTS(SELECT 1 FROM library_folder WHERE id = ?)",
+                    arguments: [folderID.uuidString]
+                ) ?? false
+                resolvedFolderID = exists ? folderID.uuidString : nil
+            } else {
+                resolvedFolderID = nil
+            }
+            for trackID in trackIDs {
+                try db.execute(
+                    sql: "UPDATE track SET folder_id = ? WHERE id = ?",
+                    arguments: [resolvedFolderID, trackID.uuidString]
+                )
+            }
+        }
+    }
+
+    func updateComment(trackID: UUID, comment: String) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE track SET comment = ? WHERE id = ?",
+                arguments: [comment, trackID.uuidString]
+            )
+        }
+    }
+
+    func setPlayCount(trackID: UUID, count: Int) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE track SET play_count = ? WHERE id = ?",
+                arguments: [max(count, 0), trackID.uuidString]
+            )
+        }
+    }
+
+    func incrementPlayCount(trackID: UUID) throws {
+        try store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE track SET play_count = play_count + 1 WHERE id = ?",
+                arguments: [trackID.uuidString]
+            )
+        }
     }
 
 }

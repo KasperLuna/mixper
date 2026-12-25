@@ -793,4 +793,69 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
         )
         XCTAssertEqual(viewModel.cues(for: entryID).first?.text, "now")
     }
+
+    func testCommitWaveformSelectionManipulationUpdatesCueSegmentAndEdits() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(seconds: 20, into: environment)
+        let context = try makeWorkspace(environment: environment, track: track)
+        let viewModel = context.viewModel
+        let entryID = context.entry.id
+
+        XCTAssertTrue(viewModel.createCue(from: TimeRange(start: 5, end: 10), text: "range", tag: .build))
+        let rangeCue = try XCTUnwrap(viewModel.cues(for: entryID).first)
+        XCTAssertTrue(viewModel.selectCue(id: rangeCue.id))
+        XCTAssertTrue(viewModel.commitWaveformSelectionManipulation(TimeRange(start: 6, end: 11)))
+        let updatedCue = try XCTUnwrap(viewModel.cues(for: entryID).first)
+        XCTAssertEqual(updatedCue.startSeconds, 6, accuracy: 1e-9)
+        XCTAssertEqual(updatedCue.endSeconds ?? -1, 11, accuracy: 1e-9)
+
+        XCTAssertTrue(viewModel.createCue(from: TimeRange(start: 2, end: 2), text: "point", tag: .drop))
+        let pointCue = try XCTUnwrap(viewModel.cues(for: entryID).first { $0.endSeconds == nil })
+        XCTAssertTrue(viewModel.selectCue(id: pointCue.id))
+        XCTAssertEqual(viewModel.waveformEditor.selection, TimeRange(start: 2, end: 2))
+        XCTAssertTrue(viewModel.commitWaveformSelectionManipulation(TimeRange(start: 3, end: 3)))
+        let movedPoint = try XCTUnwrap(viewModel.cues(for: entryID).first { $0.id == pointCue.id })
+        XCTAssertEqual(movedPoint.startSeconds, 3, accuracy: 1e-9)
+        XCTAssertNil(movedPoint.endSeconds)
+
+        XCTAssertTrue(viewModel.createSegment(from: TimeRange(start: 4, end: 8), name: "Build", tag: .build))
+        let segment = try XCTUnwrap(viewModel.segments(for: entryID).first)
+        XCTAssertTrue(viewModel.selectSegment(id: segment.id))
+        XCTAssertTrue(viewModel.commitWaveformSelectionManipulation(TimeRange(start: 5, end: 9)))
+        let updatedSegment = try XCTUnwrap(viewModel.segments(for: entryID).first)
+        XCTAssertEqual(updatedSegment.startSeconds, 5, accuracy: 1e-9)
+        XCTAssertEqual(updatedSegment.endSeconds, 9, accuracy: 1e-9)
+
+        XCTAssertTrue(viewModel.createHardCut(from: TimeRange(start: 12, end: 14)))
+        let cut = try XCTUnwrap(viewModel.edits(for: entryID).first { $0.kind == .hardCut })
+        XCTAssertTrue(viewModel.selectEdit(id: cut.id))
+        XCTAssertTrue(viewModel.commitWaveformSelectionManipulation(TimeRange(start: 13, end: 16)))
+        XCTAssertEqual(
+            viewModel.edits(for: entryID).first { $0.id == cut.id }?.endSeconds ?? -1,
+            16,
+            accuracy: 1e-9
+        )
+
+        XCTAssertTrue(viewModel.createHardCut(from: TimeRange(start: 17, end: 18)))
+        let secondCut = try XCTUnwrap(viewModel.edits(for: entryID).first {
+            $0.kind == .hardCut && $0.id != cut.id
+        })
+        XCTAssertTrue(viewModel.selectEdit(id: secondCut.id))
+        XCTAssertFalse(viewModel.commitWaveformSelectionManipulation(TimeRange(start: 15.5, end: 18)))
+        XCTAssertNotNil(viewModel.errorMessage)
+        XCTAssertEqual(viewModel.waveformEditor.selection, TimeRange(start: 17, end: 18))
+        let unchanged = try XCTUnwrap(viewModel.edits(for: entryID).first { $0.id == secondCut.id })
+        XCTAssertEqual(unchanged.startSeconds, 17, accuracy: 1e-9)
+        XCTAssertEqual(unchanged.endSeconds ?? -1, 18, accuracy: 1e-9)
+
+        XCTAssertTrue(viewModel.createLevel(from: TimeRange(start: 18, end: 19), gainDB: -3))
+        let level = try XCTUnwrap(viewModel.edits(for: entryID).first { $0.kind == .level })
+        XCTAssertTrue(viewModel.selectEdit(id: level.id))
+        XCTAssertTrue(viewModel.commitWaveformSelectionManipulation(TimeRange(start: 18.5, end: 19.5)))
+        XCTAssertEqual(
+            viewModel.edits(for: entryID).first { $0.id == level.id }?.startSeconds ?? -1,
+            18.5,
+            accuracy: 1e-9
+        )
+    }
 }

@@ -98,17 +98,29 @@ final class Importer {
         case imported
         case revived
         case duplicate
+        case suppressedDeleted
     }
 
     func importFile(at url: URL, mode: StorageModeChoice) throws -> Track {
-        try performImport(at: url, mode: mode).track
+        try performImport(at: url, mode: mode, allowDeletedRevival: true).track
     }
 
-    func importBatch(at urls: [URL], mode: StorageModeChoice) -> ImportReport {
+    /// `allowDeletedRevival` is true only for explicit user imports/downloads.
+    /// Source-folder scans pass false so a deleted Track can never be revived by
+    /// a scan even if deletion races the prefilter.
+    func importBatch(
+        at urls: [URL],
+        mode: StorageModeChoice,
+        allowDeletedRevival: Bool = true
+    ) -> ImportReport {
         var report = ImportReport()
         for url in urls {
             do {
-                let outcome = try performImport(at: url, mode: mode)
+                let outcome = try performImport(
+                    at: url,
+                    mode: mode,
+                    allowDeletedRevival: allowDeletedRevival
+                )
                 switch outcome.disposition {
                 case .imported:
                     report.importedTrackIDs.append(outcome.track.id)
@@ -116,6 +128,8 @@ final class Importer {
                     report.revivedTrackIDs.append(outcome.track.id)
                 case .duplicate:
                     report.duplicatesByHash.append(outcome.track.id)
+                case .suppressedDeleted:
+                    break
                 }
             } catch {
                 report.undecodable.append((url, Self.reason(for: error)))
@@ -126,7 +140,8 @@ final class Importer {
 
     private func performImport(
         at url: URL,
-        mode: StorageModeChoice
+        mode: StorageModeChoice,
+        allowDeletedRevival: Bool
     ) throws -> (track: Track, disposition: ImportDisposition) {
         let sourceURL = url.standardizedFileURL
         guard SourceFolderScanner.isSupportedAudioFile(sourceURL) else {
@@ -137,6 +152,9 @@ final class Importer {
         if let existing = try existingTrack(contentSHA256: hash) {
             if existing.status == .present {
                 return (existing, .duplicate)
+            }
+            if existing.status == .deleted, !allowDeletedRevival {
+                return (existing, .suppressedDeleted)
             }
             let revived = try revive(existing, from: sourceURL, mode: mode)
             return (revived, .revived)
@@ -211,6 +229,74 @@ final class Importer {
         track.deletedAt = nil
         try updateRevivedTrack(track, fileRelPath: relPath)
         return track
+    }
+
+    /// Explicit restore of a deleted Track. Verifies exact content identity,
+    /// preserves metadata/Segments/Cues/Edits, keeps Reference mode as a
+    /// reference, and keeps managed copies in the managed Library.
+    func restoreDeletedTrack(trackID: UUID, from sourceURL: URL) throws -> Track {
+        guard let existing = try trackRow(id: trackID) else {
+            throw TrackRestoreError.trackNotFound
+        }
+        guard existing.status == .deleted else {
+            throw TrackRestoreError.notDeleted
+        }
+        let standardized = sourceURL.standardizedFileURL
+        let actualHash: String
+        do {
+            actualHash = try identity.sha256(of: standardized)
+        } catch {
+            throw TrackRestoreError.fileUnreadable(standardized, Self.reason(for: error))
+        }
+        guard actualHash == existing.contentSHA256 else {
+            throw TrackRestoreError.contentMismatch(
+                expected: existing.contentSHA256,
+                actual: actualHash
+            )
+        }
+
+        var restored = existing
+        restored.status = .present
+        restored.missingSince = nil
+        restored.deletedAt = nil
+        let relPath: String?
+        switch existing.storageMode {
+        case let .managedCopy(currentURL):
+            if currentURL.standardizedFileURL == standardized {
+                relPath = relativePath(for: currentURL)
+            } else {
+                var copied = try copyIntoLibrary(
+                    sourceURL: standardized,
+                    hash: existing.contentSHA256,
+                    fileExtension: standardized.pathExtension.lowercased()
+                )
+                var copiedHash = try identity.sha256(of: copied.url)
+                if copiedHash != existing.contentSHA256 {
+                    // A pre-existing content-addressed destination was corrupt.
+                    // It lives inside the managed Library Audio tree, so remove
+                    // it and copy once more from the hash-verified candidate.
+                    try? fileManager.removeItem(at: copied.url)
+                    copied = try copyIntoLibrary(
+                        sourceURL: standardized,
+                        hash: existing.contentSHA256,
+                        fileExtension: standardized.pathExtension.lowercased()
+                    )
+                    copiedHash = try identity.sha256(of: copied.url)
+                }
+                guard copiedHash == existing.contentSHA256 else {
+                    throw TrackRestoreError.copyFailed("copied file hash mismatch")
+                }
+                restored.storageMode = .managedCopy(copied.url)
+                restored.sourcePath = standardized
+                relPath = copied.relPath
+            }
+        case .reference:
+            restored.storageMode = .reference(standardized)
+            restored.sourcePath = standardized
+            relPath = nil
+        }
+        try updateRevivedTrack(restored, fileRelPath: relPath)
+        return restored
     }
 
     // MARK: - Relink

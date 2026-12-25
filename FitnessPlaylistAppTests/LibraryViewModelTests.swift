@@ -110,8 +110,7 @@ final class LibraryViewModelTests: XCTestCase {
         environment: Environment,
         analysisQueue: AnalysisQueue? = nil,
         analysisMonitor: AnalysisMonitor? = nil,
-        sourceFolderCoordinator: SourceFolderCoordinator? = nil,
-        trashHandler: @escaping (URL) throws -> Void = { _ in }
+        sourceFolderCoordinator: SourceFolderCoordinator? = nil
     ) -> LibraryViewModel {
         LibraryViewModel(
             store: environment.store,
@@ -120,8 +119,7 @@ final class LibraryViewModelTests: XCTestCase {
             importer: environment.importer,
             analysisQueue: analysisQueue,
             analysisMonitor: analysisMonitor,
-            sourceFolderCoordinator: sourceFolderCoordinator,
-            trashHandler: trashHandler
+            sourceFolderCoordinator: sourceFolderCoordinator
         )
     }
 
@@ -297,7 +295,7 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertTrue(snapshot.entries.allSatisfy { $0.join == .crossfade1s })
     }
 
-    func testDeleteMovesOnlyManagedCopyToTrashAndKeepsPlaylistTombstone() throws {
+    func testDeleteKeepsAudioFilesAndPlaylistTombstoneForRestore() throws {
         let env = try makeEnvironment()
         let managedSource = try sourceFixture("tone.wav", into: env)
         let referenceSource = try sourceFixture("tone.aiff", into: env)
@@ -320,11 +318,7 @@ final class LibraryViewModelTests: XCTestCase {
         try env.libraryRepository.saveSegments(trackID: managed.id, segments: [segment])
 
         let playlist = try env.playlistRepository.createPlaylist(name: "Class")
-        var trashed: [URL] = []
-        let vm = makeViewModel(environment: env) { url in
-            trashed.append(url)
-            try FileManager.default.removeItem(at: url)
-        }
+        let vm = makeViewModel(environment: env)
         vm.addToPlaylist(trackIDs: [managed.id, referenced.id], playlistID: playlist.id)
 
         vm.selection = [managed.id, referenced.id]
@@ -336,10 +330,14 @@ final class LibraryViewModelTests: XCTestCase {
         vm.confirmDeleteSelection()
 
         XCTAssertTrue(vm.pendingDeletion == nil)
-        XCTAssertEqual(trashed.map(\.standardizedFileURL), [managedURL.standardizedFileURL])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: managedURL.path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: managedURL.path),
+            "soft delete retains the managed copy for restore"
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: referenceSource.path))
-        XCTAssertTrue(vm.rows.isEmpty)
+        XCTAssertTrue(vm.visibleRows.isEmpty, "active Library excludes deleted Tracks")
+        XCTAssertEqual(vm.rows.count, 2, "deleted Tracks stay visible in Deleted")
+        XCTAssertEqual(vm.deletedTrackCount, 2)
 
         XCTAssertEqual(try env.libraryRepository.loadTrack(id: managed.id)?.status, .deleted)
         XCTAssertEqual(try env.libraryRepository.loadTrack(id: referenced.id)?.status, .deleted)
@@ -395,7 +393,12 @@ final class LibraryViewModelTests: XCTestCase {
             libraryRoot: env.libraryRoot,
             importer: env.importer
         )
-        let vm = makeViewModel(environment: env, sourceFolderCoordinator: coordinator)
+        var playlistsChanged = 0
+        let vm = makeViewModel(
+            environment: env,
+            sourceFolderCoordinator: coordinator
+        )
+        vm.onPlaylistsChanged = { playlistsChanged += 1 }
         XCTAssertTrue(vm.sourceFolders.isEmpty)
         XCTAssertTrue(vm.rows.isEmpty)
 
@@ -408,18 +411,26 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertNotNil(added.lastScanAt)
         XCTAssertEqual(vm.rows.count, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        let track = try XCTUnwrap(vm.rows.first?.track)
+        guard case let .managedCopy(copiedURL) = track.storageMode else {
+            return XCTFail("expected managed copy from folder import")
+        }
 
         vm.removeSourceFolder(id: added.id)
 
         XCTAssertTrue(vm.sourceFolders.isEmpty)
-        XCTAssertEqual(vm.rows.count, 1, "removing a Source Folder must never delete Tracks")
+        XCTAssertTrue(vm.visibleRows.isEmpty, "removing a Source Folder deletes its Tracks")
+        XCTAssertTrue(vm.rows.contains { $0.id == track.id && $0.isDeleted })
+        XCTAssertEqual(playlistsChanged, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
-        let copiedURL: URL
-        guard case let .managedCopy(url) = try XCTUnwrap(vm.rows.first?.track.storageMode) else {
-            return XCTFail("expected managed copy from folder import")
-        }
-        copiedURL = url
-        XCTAssertTrue(FileManager.default.fileExists(atPath: copiedURL.path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: copiedURL.path),
+            "soft source-folder removal retains the managed copy for restore"
+        )
+        XCTAssertEqual(
+            try env.libraryRepository.loadTrack(id: track.id)?.status,
+            .deleted
+        )
     }
 
     func testAnalysisQueuePopoverCountsAndRetry() async throws {
@@ -476,5 +487,39 @@ final class LibraryViewModelTests: XCTestCase {
         let completedJob = try XCTUnwrap(vm.analysisJobs.first { $0.trackID == trackID })
         XCTAssertEqual(completedJob.state, .completed)
         XCTAssertNotNil(vm.rows.first?.analysis)
+    }
+
+    func testDeletedTrackStaysDeletedAfterSourceFolderRescan() async throws {
+        let env = try makeEnvironment()
+        let folder = env.root.appendingPathComponent("Watched", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appendingPathComponent("tone.wav")
+        try FileManager.default.copyItem(
+            at: fixturesDirectory.appendingPathComponent("tone.wav"),
+            to: source
+        )
+        let coordinator = SourceFolderCoordinator(
+            store: env.store,
+            libraryRoot: env.libraryRoot,
+            importer: env.importer
+        )
+        let vm = makeViewModel(environment: env, sourceFolderCoordinator: coordinator)
+        await vm.addSourceFolder(url: folder, mode: .reference)
+        let folderID = try XCTUnwrap(vm.sourceFolders.first?.id)
+        let track = try XCTUnwrap(vm.rows.first?.track)
+
+        vm.selection = [track.id]
+        vm.deleteSelection()
+        vm.confirmDeleteSelection()
+        XCTAssertTrue(vm.visibleRows.isEmpty)
+        XCTAssertEqual(try env.libraryRepository.loadTrack(id: track.id)?.status, .deleted)
+
+        await coordinator.scanNow(id: folderID)
+        vm.refresh()
+
+        XCTAssertTrue(vm.visibleRows.isEmpty, "deleted Track must not pop back from a watched Source Folder")
+        XCTAssertEqual(vm.deletedTrackCount, 1)
+        XCTAssertEqual(try env.libraryRepository.loadTrack(id: track.id)?.status, .deleted)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }
 }

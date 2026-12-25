@@ -7,6 +7,7 @@ struct SharedWaveformPanel: View {
     var placeholderText: String? = nil
     var unavailableMessage: String? = nil
     var onSelectHit: ((WaveformHit) -> Void)? = nil
+    var onSelectionManipulationEnded: ((TimeRange) -> Void)? = nil
 
     var body: some View {
         ZStack {
@@ -45,7 +46,10 @@ struct SharedWaveformPanel: View {
                     ZStack(alignment: .topLeading) {
                         WaveformEditorView(
                             viewModel: editor,
-                            onSelectHit: isInteractive ? onSelectHit : nil
+                            onSelectHit: isInteractive ? onSelectHit : nil,
+                            onSelectionManipulationEnded: isInteractive
+                                ? onSelectionManipulationEnded
+                                : nil
                         )
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipShape(RoundedRectangle(cornerRadius: 8))

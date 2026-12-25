@@ -24,13 +24,45 @@ struct PlaylistCatalogView: View {
                 if let message = viewModel.errorMessage {
                     errorBanner(message)
                 }
+                if let notice = viewModel.addNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(notice)
+                            .font(.caption)
+                        Spacer()
+                        Button("Dismiss") {
+                            viewModel.dismissAddNotice()
+                        }
+                        .buttonStyle(.link)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .background(Color.blue.opacity(0.08))
+                }
                 if viewModel.cards.isEmpty {
                     emptyState(proxy: proxy)
+                } else if viewModel.filteredCards.isEmpty {
+                    noMatchesState
                 } else {
                     catalogGrid(proxy: proxy)
                 }
             }
             .onDisappear { commitInlineEdit() }
+        }
+        .sheet(
+            item: Binding(
+                get: { viewModel.pendingReAdd },
+                set: { if $0 == nil { viewModel.cancelReAdd() } }
+            )
+        ) { request in
+            ReAddCopyPromptView(
+                request: request,
+                onCancel: { viewModel.cancelReAdd() },
+                onConfirm: { selections in
+                    viewModel.confirmReAdd(selections: selections)
+                }
+            )
         }
         .alert(
             Text("Delete “\(viewModel.pendingDeletion?.name ?? "Playlist")”?")
@@ -63,9 +95,31 @@ struct PlaylistCatalogView: View {
             }
             .help("Create an empty Playlist and ask for its name")
             Spacer()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search playlists and track titles", text: $viewModel.searchText)
+                    .textFieldStyle(.plain)
+                    .frame(minWidth: 220)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+
+    private var noMatchesState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
+            Text("No Playlists match “\(viewModel.searchText)”")
+                .font(.headline)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(40)
     }
 
     // MARK: - Grid
@@ -73,7 +127,7 @@ struct PlaylistCatalogView: View {
     private func catalogGrid(proxy: ScrollViewProxy) -> some View {
         ScrollView {
             LazyVGrid(columns: columns, spacing: 18) {
-                ForEach(viewModel.cards) { card in
+                ForEach(viewModel.filteredCards) { card in
                     let isEditing = inlineEdit?.id == card.id
                     PlaylistCardView(
                         card: card,

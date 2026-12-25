@@ -218,6 +218,7 @@ struct LiveTracklistRow: Identifiable, Equatable {
 
 struct LiveCueSheetEntry: Identifiable, Equatable {
     let id: UUID
+    let role: PlaylistEntryRole
     let title: String
     let subtitle: String
     let brief: String
@@ -256,7 +257,9 @@ struct LiveViewState: Equatable {
     let classRemainingText: String
     let currentSourceSeconds: Double
     let currentEffectivePosition: Double
+    let currentEffectiveDuration: Double
     let currentSourceText: String
+    let isScrubUnlocked: Bool
     let autoFollowActive: Bool
     let banner: LiveBannerState
     let isWireless: Bool
@@ -304,6 +307,7 @@ final class LiveViewModel: ObservableObject {
     @Published private(set) var volumeDB: Double = 0
     @Published private(set) var unlockProgress: Double = 0
     @Published private(set) var isUnlocking: Bool = false
+    @Published private(set) var isScrubUnlocked: Bool = false
     @Published private(set) var currentEntryIndex: Int = 0
     @Published private(set) var currentProgramEntryID: UUID?
     @Published private(set) var currentEffectivePosition: Double = 0
@@ -334,6 +338,10 @@ final class LiveViewModel: ObservableObject {
     /// uses it to leave Live; the Live view has no other edit affordances.
     var onUnlock: (() -> Void)?
 
+    /// Fired once per completed Playlist Entry playback (Track ID). Skipped,
+    /// jumped, restarted, and held entries never fire.
+    var onTrackCompleted: ((UUID) -> Void)?
+
     let playlistID: UUID
     @Published private(set) var info: LiveProgramInfo
 
@@ -353,6 +361,7 @@ final class LiveViewModel: ObservableObject {
     private var followResumeAt: Date?
     private var lastPosition: (entryID: UUID, effectivePosition: Double)?
     private var lastEndObservation: (index: Int, position: Double)?
+    private var observedPlayingEntryID: UUID?
 
     init(
         controller: RecoveryController,
@@ -502,6 +511,8 @@ final class LiveViewModel: ObservableObject {
         _ newProgram: PlaybackProgram?,
         info newInfo: LiveProgramInfo? = nil
     ) {
+        lockScrub()
+        observedPlayingEntryID = nil
         let preserved = currentLogicalPosition
             ?? lastPosition.map {
                 LivePosition(entryID: $0.entryID, effectivePosition: $0.effectivePosition)
@@ -586,6 +597,7 @@ final class LiveViewModel: ObservableObject {
     /// session. Idempotent so a complete banner dismissed twice cannot
     /// double-release.
     func deactivate() {
+        lockScrub()
         if activated {
             captureCurrentPosition()
             activated = false
@@ -608,6 +620,7 @@ final class LiveViewModel: ObservableObject {
     // MARK: - Transport
 
     func togglePlayPause() {
+        lockScrub()
         switch state {
         case .playing:
             controller.pause()
@@ -623,6 +636,7 @@ final class LiveViewModel: ObservableObject {
 
     /// The only held -> audio path. A programless hold stays held.
     func resume() {
+        lockScrub()
         engine.duck(false)
         guard case let .heldPaused(_, snapshot) = state else { return }
         guard let program, !program.items.isEmpty else {
@@ -649,6 +663,8 @@ final class LiveViewModel: ObservableObject {
     }
 
     func next() {
+        lockScrub()
+        observedPlayingEntryID = nil
         guard case .playing = state,
               let program,
               !program.items.isEmpty,
@@ -671,6 +687,8 @@ final class LiveViewModel: ObservableObject {
     /// Jumps to the first chunk of a playable entry. Playing keeps playing;
     /// any paused/held state stays paused at the entry start and never plays.
     func jump(to entryID: UUID) {
+        lockScrub()
+        observedPlayingEntryID = nil
         guard canJump(to: entryID),
               let program,
               !program.items.isEmpty,
@@ -703,6 +721,8 @@ final class LiveViewModel: ObservableObject {
     }
 
     func restartCurrent() {
+        lockScrub()
+        observedPlayingEntryID = nil
         guard case .playing = state,
               let program,
               !program.items.isEmpty else { return }
@@ -718,7 +738,8 @@ final class LiveViewModel: ObservableObject {
 
     func setVolume(_ db: Double) {
         guard case .playing = state else { return }
-        let clamped = min(db, 0)
+        guard db.isFinite else { return }
+        let clamped = min(max(db, -40), 0)
         volumeDB = clamped
         (engine as? VolumeControlling)?.setMasterGainDB(clamped)
     }
@@ -736,6 +757,105 @@ final class LiveViewModel: ObservableObject {
         guard !traversal.entries.isEmpty else { return }
         autoFollowActive = false
         followResumeAt = now().addingTimeInterval(Self.followPauseSeconds)
+    }
+
+    // MARK: - Scrub (lock toggle, current entry only)
+
+    func toggleScrubUnlock() {
+        guard state != .complete, currentProgramEntryID != nil else {
+            isScrubUnlocked = false
+            return
+        }
+        isScrubUnlocked.toggle()
+    }
+
+    func lockScrub() {
+        isScrubUnlocked = false
+    }
+
+    /// Seeks within the current Entry's Effective Time (0...1 of its
+    /// Effective Duration). Respects Hard Cut mapping and never changes entry.
+    @discardableResult
+    func scrub(toEffectiveFraction fraction: Double) -> Bool {
+        guard isScrubUnlocked,
+              state != .complete,
+              let program,
+              !program.items.isEmpty,
+              let entryID = currentProgramEntryID,
+              let entry = traversal.entry(forEntryID: entryID),
+              entry.effectiveDuration > 0 else { return false }
+        let clampedFraction = min(max(fraction, 0), 1)
+        let maxEffective = max(entry.effectiveDuration - 0.001, 0)
+        let effective = min(clampedFraction * entry.effectiveDuration, maxEffective)
+        return seekWithinCurrentEntry(
+            effective,
+            entryID: entryID,
+            entry: entry,
+            program: program
+        )
+    }
+
+    /// Seeks from a waveform Source Time, snapping out of Hard Cuts to the
+    /// nearest playable edge. Stays inside the current Entry.
+    @discardableResult
+    func scrub(toSourceTime sourceSeconds: Double) -> Bool {
+        guard isScrubUnlocked,
+              state != .complete,
+              let program,
+              !program.items.isEmpty,
+              let entryID = currentProgramEntryID,
+              let entry = traversal.entry(forEntryID: entryID),
+              entry.effectiveDuration > 0 else { return false }
+        guard let playable = entry.sourceMapping.nearestPlayableSourceTime(
+            to: sourceSeconds
+        ), let effective = entry.sourceMapping.effectiveTime(forSourceTime: playable) else {
+            return false
+        }
+        let maxEffective = max(entry.effectiveDuration - 0.001, 0)
+        return seekWithinCurrentEntry(
+            min(max(effective, 0), maxEffective),
+            entryID: entryID,
+            entry: entry,
+            program: program
+        )
+    }
+
+    private func seekWithinCurrentEntry(
+        _ effective: Double,
+        entryID: UUID,
+        entry: LiveEntry,
+        program: PlaybackProgram
+    ) -> Bool {
+        guard let location = traversal.chunkLocation(
+            entryID: entryID,
+            effectivePosition: effective
+        ), program.items.indices.contains(location.chunkIndex) else { return false }
+
+        switch state {
+        case .playing:
+            lastEndObservation = nil
+            engine.startAt(
+                itemIndex: location.chunkIndex,
+                positionSeconds: location.localPosition
+            )
+            engine.play()
+        case let .heldPaused(_, _):
+            let previousKind = holdKind
+            controller.prepareLive(
+                playlistID: playlistID,
+                program: program.items,
+                startAt: location.chunkIndex,
+                positionSeconds: location.localPosition,
+                reason: nil
+            )
+            requiresRestoreBeforeResume = false
+            syncFromController()
+            holdKind = controller.holdAlarm ? .interruption : previousKind
+        case .complete:
+            return false
+        }
+        refresh()
+        return true
     }
 
     // MARK: - Unlock (hold-to-confirm)
@@ -824,7 +944,22 @@ final class LiveViewModel: ObservableObject {
             return
         }
         refresh()
+        recordEntryTransitionIfNeeded()
         checkForEnd()
+    }
+
+    private func recordEntryTransitionIfNeeded() {
+        guard let currentID = currentProgramEntryID else { return }
+        if let observed = observedPlayingEntryID, observed != currentID {
+            reportCompletion(entryID: observed)
+            lockScrub()
+        }
+        observedPlayingEntryID = currentID
+    }
+
+    private func reportCompletion(entryID: UUID) {
+        guard let trackID = traversal.entry(forEntryID: entryID)?.track?.id else { return }
+        onTrackCompleted?(trackID)
     }
 
     private func startTimer() {
@@ -876,6 +1011,11 @@ final class LiveViewModel: ObservableObject {
         controller.pause()
         engine.pause()
         state = .complete
+        if let completed = currentProgramEntryID {
+            reportCompletion(entryID: completed)
+        }
+        observedPlayingEntryID = nil
+        lockScrub()
         refresh()
     }
 
@@ -1089,15 +1229,14 @@ extension LiveViewState {
         } else {
             nextLineText = nil
         }
-        let heroText: String
-        if let activeCue {
-            heroText = cueText(activeCue)
-        } else if let entry = currentEntry {
-            let trimmedBrief = entry.brief.trimmingCharacters(in: .whitespacesAndNewlines)
-            heroText = trimmedBrief.isEmpty ? entry.title : trimmedBrief
-        } else {
-            heroText = ""
+        // Focused cue: the currently active cue, otherwise the last cue whose
+        // start has passed (even after its range/point ended). Never fall back
+        // to the Track title/brief in the cue hero.
+        let lastStartedCue = currentEntry?.cues.last {
+            $0.startEffectiveSeconds <= effective + 1e-9
         }
+        let focusedCue = activeCue ?? lastStartedCue
+        let heroText = focusedCue.map(cueText) ?? ""
         let skippedCount = viewModel.cautionUnavailableCount
         let cautionText: String?
         if skippedCount > 0 {
@@ -1145,6 +1284,7 @@ extension LiveViewState {
             }
             return LiveCueSheetEntry(
                 id: entry.id,
+                role: entry.role,
                 title: entry.title,
                 subtitle: entry.subtitle,
                 brief: entry.brief,
@@ -1158,7 +1298,7 @@ extension LiveViewState {
                 heroText: rowHero,
                 activeCueText: isCurrent ? activeCue.map(cueText) : nil,
                 activeCueRemainingSeconds: isCurrent ? activeCueRemaining : nil,
-                activeCueTag: isCurrent ? activeCue?.tag : nil,
+                activeCueTag: isCurrent ? focusedCue?.tag : nil,
                 nextCueText: isCurrent ? nextCueText : nil,
                 nextCueInSeconds: isCurrent ? nextCueInSeconds : nil,
                 nextSongTitle: isCurrent ? viewModel.nextSongTitle : nil,
@@ -1225,7 +1365,7 @@ extension LiveViewState {
             currentTitle: viewModel.currentTitle,
             activeCueText: activeCue.map(cueText),
             activeCueRemainingSeconds: activeCueRemaining,
-            activeCueTag: activeCue?.tag,
+            activeCueTag: focusedCue?.tag,
             heroText: heroText,
             nextLineText: nextLineText,
             cautionText: cautionText,
@@ -1234,7 +1374,9 @@ extension LiveViewState {
             classRemainingText: timeText(viewModel.classRemaining),
             currentSourceSeconds: viewModel.currentSourceSeconds,
             currentEffectivePosition: effective,
+            currentEffectiveDuration: currentEntry?.effectiveDuration ?? 0,
             currentSourceText: timeText(viewModel.currentSourceSeconds),
+            isScrubUnlocked: viewModel.isScrubUnlocked,
             autoFollowActive: viewModel.autoFollowActive,
             banner: banner,
             isWireless: viewModel.isWireless,

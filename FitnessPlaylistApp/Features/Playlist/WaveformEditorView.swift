@@ -6,21 +6,29 @@ import Combine
 struct WaveformEditorView: NSViewRepresentable {
     @ObservedObject var viewModel: WaveformEditorViewModel
     var onSelectHit: ((WaveformHit) -> Void)?
+    var onSelectionManipulationEnded: ((TimeRange) -> Void)?
 
-    init(viewModel: WaveformEditorViewModel, onSelectHit: ((WaveformHit) -> Void)? = nil) {
+    init(
+        viewModel: WaveformEditorViewModel,
+        onSelectHit: ((WaveformHit) -> Void)? = nil,
+        onSelectionManipulationEnded: ((TimeRange) -> Void)? = nil
+    ) {
         self.viewModel = viewModel
         self.onSelectHit = onSelectHit
+        self.onSelectionManipulationEnded = onSelectionManipulationEnded
     }
 
     func makeNSView(context: Context) -> WaveformCanvasView {
         let view = WaveformCanvasView()
         view.onSelectHit = onSelectHit
+        view.onSelectionManipulationEnded = onSelectionManipulationEnded
         view.viewModel = viewModel
         return view
     }
 
     func updateNSView(_ nsView: WaveformCanvasView, context: Context) {
         nsView.onSelectHit = onSelectHit
+        nsView.onSelectionManipulationEnded = onSelectionManipulationEnded
         nsView.viewModel = viewModel
         nsView.refreshFromViewModel()
     }
@@ -37,11 +45,13 @@ final class WaveformCanvasView: NSView {
         }
     }
     var onSelectHit: ((WaveformHit) -> Void)?
+    var onSelectionManipulationEnded: ((TimeRange) -> Void)?
 
     private var viewModelCancellable: AnyCancellable?
     private var cachedPeakData: Data?
     private var buckets: [WaveformPeaks.Bucket] = []
     private var didDragDuringPress = false
+    private var hoverTrackingArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -441,11 +451,83 @@ final class WaveformCanvasView: NSView {
         return Double(min(max(raw, 0), 1))
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updateCursor(for: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateCursor(for: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    private func edgeToleranceNormalizedX() -> Double {
+        bounds.width > 0 ? Double(8.0 / bounds.width) : 0
+    }
+
+    private func cursor(for mode: WaveformEditorViewModel.SelectionManipulationMode, dragging: Bool) -> NSCursor {
+        switch mode {
+        case .move:
+            return dragging ? .closedHand : .openHand
+        case .resizeStart, .resizeEnd:
+            return .resizeLeftRight
+        }
+    }
+
+    private func updateCursor(for event: NSEvent) {
+        guard let viewModel, !viewModel.isReadOnly else {
+            NSCursor.arrow.set()
+            return
+        }
+        if let active = viewModel.activeSelectionManipulationMode {
+            cursor(for: active, dragging: true).set()
+            return
+        }
+        guard onSelectionManipulationEnded != nil,
+              let mode = viewModel.hoverSelectionManipulationMode(
+                  atNormalizedX: normalizedX(for: event),
+                  edgeToleranceNormalizedX: edgeToleranceNormalizedX()
+              ) else {
+            NSCursor.arrow.set()
+            return
+        }
+        cursor(for: mode, dragging: false).set()
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let viewModel, !viewModel.isReadOnly else { return }
         window?.makeFirstResponder(self)
         didDragDuringPress = false
-        viewModel.pointerDown(atNormalizedX: normalizedX(for: event))
+        let x = normalizedX(for: event)
+        let tolerance = bounds.width > 0 ? Double(8.0 / bounds.width) : 0
+        if onSelectionManipulationEnded != nil,
+           viewModel.beginSelectionManipulation(
+               atNormalizedX: x,
+               edgeToleranceNormalizedX: tolerance
+           ) {
+            if let mode = viewModel.activeSelectionManipulationMode {
+                cursor(for: mode, dragging: true).set()
+            }
+            return
+        }
+        viewModel.pointerDown(atNormalizedX: x)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -459,12 +541,30 @@ final class WaveformCanvasView: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard let viewModel, !viewModel.isReadOnly else { return }
         didDragDuringPress = true
-        viewModel.pointerMove(toNormalizedX: normalizedX(for: event))
+        let x = normalizedX(for: event)
+        if viewModel.isManipulatingSelection {
+            viewModel.updateSelectionManipulation(toNormalizedX: x)
+            if let mode = viewModel.activeSelectionManipulationMode {
+                cursor(for: mode, dragging: true).set()
+            }
+        } else {
+            viewModel.pointerMove(toNormalizedX: x)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
         guard let viewModel, !viewModel.isReadOnly else { return }
         let x = normalizedX(for: event)
+        if viewModel.isManipulatingSelection {
+            viewModel.updateSelectionManipulation(toNormalizedX: x)
+            let finalRange = viewModel.endSelectionManipulation()
+            didDragDuringPress = false
+            if let finalRange {
+                onSelectionManipulationEnded?(finalRange)
+            }
+            updateCursor(for: event)
+            return
+        }
         viewModel.pointerUp(atNormalizedX: x)
         if !didDragDuringPress, let hit = viewModel.hitTest(at: CGPoint(x: x, y: 0.5)) {
             onSelectHit?(hit)

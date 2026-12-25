@@ -304,4 +304,106 @@ final class WaveformEditorViewModelTests: XCTestCase {
         XCTAssertNil(vm.selection)
         XCTAssertNil(vm.selectionPopover)
     }
+
+    func testScrubOnlyModeDragMovesPlayheadWithoutRangeSelection() {
+        let vm = makeViewModel()
+        vm.allowsRangeSelection = false
+
+        vm.pointerDown(atNormalizedX: 0.2)
+        vm.pointerMove(toNormalizedX: 0.6)
+        XCTAssertNil(vm.selection)
+        XCTAssertNil(vm.selectionPopover)
+        XCTAssertEqual(vm.playheadSourceSeconds, 60, accuracy: 1e-9)
+
+        vm.pointerUp(atNormalizedX: 0.6)
+        XCTAssertNil(vm.selection)
+        XCTAssertNil(vm.selectionPopover)
+        XCTAssertNil(vm.selectionDragCompleted)
+        XCTAssertEqual(vm.playheadSourceSeconds, 60, accuracy: 1e-9)
+    }
+
+    func testSelectionManipulationMovesAndResizesWithoutMovingPlayhead() throws {
+        let vm = makeViewModel()
+        vm.selectSourceRange(TimeRange(start: 20, end: 30))
+        vm.playheadSourceSeconds = 7
+
+        XCTAssertTrue(vm.beginSelectionManipulation(atNormalizedX: 0.25, edgeToleranceNormalizedX: 0.02))
+        XCTAssertTrue(vm.isManipulatingSelection)
+        vm.updateSelectionManipulation(toNormalizedX: 0.35)
+        XCTAssertEqual(vm.selection, TimeRange(start: 30, end: 40))
+        XCTAssertEqual(vm.playheadSourceSeconds, 7, accuracy: 1e-9)
+        let moved = try XCTUnwrap(vm.endSelectionManipulation())
+        XCTAssertEqual(moved, TimeRange(start: 30, end: 40))
+        XCTAssertFalse(vm.isManipulatingSelection)
+
+        // Start edge drag goes from 30 to 35 while end stays 40.
+        XCTAssertTrue(vm.beginSelectionManipulation(atNormalizedX: 0.30, edgeToleranceNormalizedX: 0.02))
+        vm.updateSelectionManipulation(toNormalizedX: 0.35)
+        XCTAssertEqual(vm.selection, TimeRange(start: 35, end: 40))
+        _ = vm.endSelectionManipulation()
+
+        // End edge drag beyond track clamps to duration.
+        XCTAssertTrue(vm.beginSelectionManipulation(atNormalizedX: 0.40, edgeToleranceNormalizedX: 0.02))
+        vm.updateSelectionManipulation(toNormalizedX: 1.5)
+        XCTAssertEqual(vm.selection, TimeRange(start: 35, end: 100))
+        _ = vm.endSelectionManipulation()
+        XCTAssertEqual(vm.playheadSourceSeconds, 7, accuracy: 1e-9)
+    }
+
+    func testPointSelectionMovesAndOutsideClickDoesNotManipulate() throws {
+        let vm = makeViewModel()
+        vm.selectSourceRange(TimeRange(start: 40, end: 40))
+        XCTAssertFalse(vm.beginSelectionManipulation(atNormalizedX: 0.8, edgeToleranceNormalizedX: 0.02))
+        XCTAssertFalse(vm.isManipulatingSelection)
+
+        XCTAssertTrue(vm.beginSelectionManipulation(atNormalizedX: 0.4, edgeToleranceNormalizedX: 0.02))
+        vm.updateSelectionManipulation(toNormalizedX: 0.55)
+        XCTAssertEqual(vm.selection?.start ?? -1, 55, accuracy: 1e-9)
+        XCTAssertEqual(vm.selection?.end ?? -1, 55, accuracy: 1e-9)
+        let moved = try XCTUnwrap(vm.endSelectionManipulation())
+        XCTAssertEqual(moved.start, 55, accuracy: 1e-9)
+        XCTAssertEqual(moved.end, 55, accuracy: 1e-9)
+
+        // A no-op click keeps/returns nil and never reports a change.
+        vm.selectSourceRange(TimeRange(start: 20, end: 30))
+        XCTAssertTrue(vm.beginSelectionManipulation(atNormalizedX: 0.25, edgeToleranceNormalizedX: 0.02))
+        XCTAssertNil(vm.endSelectionManipulation())
+        XCTAssertEqual(vm.selection, TimeRange(start: 20, end: 30))
+    }
+
+    func testHoverCursorModesMatchManipulationHitAreas() {
+        let vm = makeViewModel()
+        vm.selectSourceRange(TimeRange(start: 20, end: 30))
+        XCTAssertEqual(
+            vm.hoverSelectionManipulationMode(atNormalizedX: 0.25, edgeToleranceNormalizedX: 0.02),
+            .move
+        )
+        XCTAssertEqual(
+            vm.hoverSelectionManipulationMode(atNormalizedX: 0.20, edgeToleranceNormalizedX: 0.02),
+            .resizeStart
+        )
+        XCTAssertEqual(
+            vm.hoverSelectionManipulationMode(atNormalizedX: 0.30, edgeToleranceNormalizedX: 0.02),
+            .resizeEnd
+        )
+        XCTAssertNil(
+            vm.hoverSelectionManipulationMode(atNormalizedX: 0.80, edgeToleranceNormalizedX: 0.02)
+        )
+        // Point ranges only show the move cursor on the point itself.
+        vm.selectSourceRange(TimeRange(start: 40, end: 40))
+        XCTAssertEqual(
+            vm.hoverSelectionManipulationMode(atNormalizedX: 0.40, edgeToleranceNormalizedX: 0.02),
+            .move
+        )
+        XCTAssertNil(
+            vm.hoverSelectionManipulationMode(atNormalizedX: 0.45, edgeToleranceNormalizedX: 0.02)
+        )
+        vm.selectSourceRange(TimeRange(start: 20, end: 30))
+        XCTAssertTrue(vm.beginSelectionManipulation(atNormalizedX: 0.20, edgeToleranceNormalizedX: 0.02))
+        XCTAssertEqual(vm.activeSelectionManipulationMode, .resizeStart)
+        vm.isReadOnly = true
+        XCTAssertNil(
+            vm.hoverSelectionManipulationMode(atNormalizedX: 0.25, edgeToleranceNormalizedX: 0.02)
+        )
+    }
 }

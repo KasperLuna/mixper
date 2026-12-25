@@ -23,8 +23,20 @@ A ranged highlight on a Track's waveform, such as a build-up or drop, shared by 
 _Avoid_: Block, cue range, section
 
 **Analysis Queue**:
-The visible queue of background processing needed to make Tracks usable: waveform, BPM, beat grid, and loudness.
+The visible queue of background processing needed to make Tracks usable: waveform, BPM, beat grid, and loudness, plus Downloads progress.
 _Avoid_: Job queue, scanner
+
+**Library Folder**:
+A flat classification label assigned to at most one Library Folder per Track for filtering the Track Library.
+_Avoid_: Tag, playlist folder, directory
+
+**Track Comment**:
+Free-form notes attached to a Track, searchable alongside its metadata.
+_Avoid_: Note (unqualified), lyric
+
+**Play Count**:
+The number of completed Live playbacks of a Track, mutable in the Track Inspector.
+_Avoid_: Plays, last played
 
 ### Playlists and entries
 

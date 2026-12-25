@@ -38,9 +38,44 @@ final class WaveformEditorViewModel: ObservableObject {
     @Published var interactionMode: InteractionMode
     @Published var selectionPopover: SelectionRequest?
     @Published var isReadOnly: Bool
+    /// When false (Live scrub), press/drag only moves the playhead and never
+    /// starts a range selection or popover.
+    var allowsRangeSelection: Bool
 
     private(set) var isPointerActive = false
     private var dragAnchorNormalizedX: Double?
+
+    enum SelectionManipulationMode: Equatable {
+        case move
+        case resizeStart
+        case resizeEnd
+    }
+    private var manipulationMode: SelectionManipulationMode?
+    private var manipulationInitialSelection: TimeRange?
+    private var manipulationAnchorNormalizedX: Double?
+
+    var isManipulatingSelection: Bool { manipulationMode != nil }
+    var activeSelectionManipulationMode: SelectionManipulationMode? { manipulationMode }
+
+    /// Shared hit-testing rule for cursor feedback and drag start.
+    func hoverSelectionManipulationMode(
+        atNormalizedX normalizedX: Double,
+        edgeToleranceNormalizedX: Double
+    ) -> SelectionManipulationMode? {
+        guard canAnnotate, let current = selection, sourceDuration > 0 else { return nil }
+        let x = clampedNormalizedX(normalizedX)
+        let geometry = self.geometry
+        let startX = geometry.normalizedX(forSourceTime: current.start)
+        let endX = geometry.normalizedX(forSourceTime: current.end)
+        let tolerance = max(edgeToleranceNormalizedX.isFinite ? edgeToleranceNormalizedX : 0, 0.004)
+        if current.duration <= 1e-9 {
+            return abs(x - startX) <= tolerance ? .move : nil
+        }
+        if abs(x - startX) <= tolerance { return .resizeStart }
+        if abs(x - endX) <= tolerance { return .resizeEnd }
+        if x > startX, x < endX { return .move }
+        return nil
+    }
 
     init(
         track: Track? = nil,
@@ -52,7 +87,8 @@ final class WaveformEditorViewModel: ObservableObject {
         selection: TimeRange? = nil,
         interactionMode: InteractionMode = .playlist,
         selectionPopover: SelectionRequest? = nil,
-        isReadOnly: Bool = false
+        isReadOnly: Bool = false,
+        allowsRangeSelection: Bool = true
     ) {
         self.track = track
         self.peaks = peaks
@@ -64,6 +100,7 @@ final class WaveformEditorViewModel: ObservableObject {
         self.interactionMode = interactionMode
         self.selectionPopover = selectionPopover
         self.isReadOnly = isReadOnly
+        self.allowsRangeSelection = allowsRangeSelection
     }
 
     var sourceDuration: Double {
@@ -115,7 +152,7 @@ final class WaveformEditorViewModel: ObservableObject {
         guard canAnnotate, let anchorX = dragAnchorNormalizedX else { return }
         let x = clampedNormalizedX(normalizedX)
         let range = geometry.selection(from: anchorX, to: x)
-        if range.duration >= WaveformGeometry.selectionThresholdSeconds {
+        if allowsRangeSelection && range.duration >= WaveformGeometry.selectionThresholdSeconds {
             selection = range
             selectionPopover = nil
         } else {
@@ -142,7 +179,7 @@ final class WaveformEditorViewModel: ObservableObject {
         }
         let range = geometry.selection(from: anchorX, to: x)
         dragAnchorNormalizedX = nil
-        if range.duration >= WaveformGeometry.selectionThresholdSeconds {
+        if allowsRangeSelection && range.duration >= WaveformGeometry.selectionThresholdSeconds {
             selection = range
             let anchor = min(max((anchorX + x) / 2, 0), 1)
             let request = SelectionRequest(range: range, anchorNormalizedX: anchor)
@@ -160,9 +197,79 @@ final class WaveformEditorViewModel: ObservableObject {
         }
     }
 
+    /// Begins Premiere-like manipulation of an existing selected range:
+    /// interior drag moves it, edge drag resizes it, point ranges move.
+    func beginSelectionManipulation(
+        atNormalizedX normalizedX: Double,
+        edgeToleranceNormalizedX: Double
+    ) -> Bool {
+        guard let current = selection,
+              let mode = hoverSelectionManipulationMode(
+                  atNormalizedX: normalizedX,
+                  edgeToleranceNormalizedX: edgeToleranceNormalizedX
+              ) else { return false }
+        let x = clampedNormalizedX(normalizedX)
+        manipulationMode = mode
+        manipulationInitialSelection = current
+        manipulationAnchorNormalizedX = x
+        dragAnchorNormalizedX = nil
+        isPointerActive = false
+        selectionPopover = nil
+        selectionDragCompleted = nil
+        return true
+    }
+
+    func updateSelectionManipulation(toNormalizedX normalizedX: Double) {
+        guard canAnnotate,
+              let mode = manipulationMode,
+              let initial = manipulationInitialSelection,
+              let anchorX = manipulationAnchorNormalizedX else { return }
+        let x = clampedNormalizedX(normalizedX)
+        let duration = sourceDuration
+        guard duration > 0 else { return }
+        let geometry = self.geometry
+        let anchorTime = geometry.sourceTime(atNormalizedX: anchorX)
+        let currentTime = geometry.sourceTime(atNormalizedX: x)
+        let delta = currentTime - anchorTime
+
+        switch mode {
+        case .move:
+            let length = initial.duration
+            let shifted = min(max(initial.start + delta, 0), max(duration - length, 0))
+            selection = TimeRange(start: shifted, end: shifted + length)
+        case .resizeStart:
+            let gap = min(0.01, max(initial.duration, 0))
+            let maxStart = max(initial.end - gap, 0)
+            let newStart = min(max(currentTime, 0), maxStart)
+            selection = TimeRange(start: newStart, end: initial.end)
+        case .resizeEnd:
+            let gap = min(0.01, max(initial.duration, 0))
+            let minEnd = min(initial.start + gap, duration)
+            let newEnd = min(max(currentTime, minEnd), duration)
+            selection = TimeRange(start: initial.start, end: newEnd)
+        }
+    }
+
+    /// Ends manipulation. Returns the final range only when it changed;
+    /// otherwise the original selection is restored/kept and nil is returned.
+    func endSelectionManipulation() -> TimeRange? {
+        defer {
+            manipulationMode = nil
+            manipulationInitialSelection = nil
+            manipulationAnchorNormalizedX = nil
+        }
+        guard let initial = manipulationInitialSelection, let current = selection else { return nil }
+        let changed = abs(current.start - initial.start) > 1e-9
+            || abs(current.end - initial.end) > 1e-9
+        return changed ? current : nil
+    }
+
     func clearSelection() {
         isPointerActive = false
         dragAnchorNormalizedX = nil
+        manipulationMode = nil
+        manipulationInitialSelection = nil
+        manipulationAnchorNormalizedX = nil
         selection = nil
         selectionPopover = nil
         selectionDragCompleted = nil
@@ -183,6 +290,9 @@ final class WaveformEditorViewModel: ObservableObject {
     /// emitting a new drag popover.
     func selectSourceRange(_ range: TimeRange?) {
         dragAnchorNormalizedX = nil
+        manipulationMode = nil
+        manipulationInitialSelection = nil
+        manipulationAnchorNormalizedX = nil
         selection = range
         selectionPopover = nil
         selectionDragCompleted = nil

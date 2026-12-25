@@ -242,6 +242,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         "Saving a Segment updates this track everywhere it is used, including other Playlists."
 
     @Published private(set) var snapshot: PlaylistSnapshot
+    @Published var searchText: String = ""
     @Published var selectedEntryID: UUID?
     @Published var mode: WorkspaceMode = .edit {
         didSet {
@@ -258,6 +259,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
     @Published private(set) var tracksByID: [UUID: Track] = [:]
     @Published private(set) var errorMessage: String?
+    @Published private(set) var pendingReAdd: PendingReAddRequest?
+    @Published private(set) var addNotice: String?
     @Published var waveformPopover: WorkspaceWaveformPopover?
     @Published private(set) var selectedAnnotation: WorkspaceAnnotationSelection?
     @Published private(set) var preflightDialog: PlaylistPreflightDialog?
@@ -295,6 +298,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     private var previewCancellable: AnyCancellable?
     private var waveformPlayheadCancellable: AnyCancellable?
     private var previewSourceCancellable: AnyCancellable?
+    private var previewEntryCancellable: AnyCancellable?
+    private var isFollowingPreviewEntry = false
     private var isSyncingPlayhead = false
     private var livePlanProgram: PlaybackProgram?
     private var livePlanTraversal: LiveTraversal?
@@ -361,6 +366,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         }
         previewSourceCancellable = editPreview.$sourcePosition.sink { [weak self] source in
             self?.previewSourceDidChange(source)
+        }
+        previewEntryCancellable = editPreview.$currentEntryID.sink { [weak self] entryID in
+            self?.previewEntryDidChange(entryID)
         }
         if let analysisMonitor {
             analysisMonitorCancellable = analysisMonitor.objectWillChange.sink { [weak self] _ in
@@ -714,6 +722,13 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         editPreview.pause()
     }
 
+    /// Restores the Edit preview program after another preview surface
+    /// (Track Inspector) temporarily used the shared preview engine.
+    func reloadPreviewAfterExternalEngineUse() {
+        guard mode == .edit else { return }
+        refreshEditPreview()
+    }
+
     private func selectAdjacentEntry(offset: Int) {
         let entries = snapshot.entries
         guard !entries.isEmpty else { return }
@@ -761,6 +776,49 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         waveformEditor.seek(toSourceTime: editPreview.sourcePosition)
     }
 
+    /// Explicit Play: with no selected Entry, selects the first playable Entry
+    /// in canonical order and starts preview. Selection alone never autoplays.
+    func toggleEditPreviewPlayback() {
+        guard mode == .edit else { return }
+        let needsSelection: Bool = {
+            guard let id = selectedEntryID,
+                  let entry = snapshot.entries.first(where: { $0.id == id }) else { return true }
+            return tracksByID[entry.trackID]?.status != .present
+        }()
+        if needsSelection {
+            let ordered = normalizeEntries(snapshot.entries)
+            guard let first = ordered.first(where: {
+                tracksByID[$0.trackID]?.status == .present
+            }) ?? ordered.first else { return }
+            guard first.id != selectedEntryID else {
+                editPreview.togglePlay()
+                return
+            }
+            selectEntry(id: first.id)
+        }
+        editPreview.togglePlay()
+    }
+
+    func setPreviewVolume(_ db: Double) {
+        editPreview.setVolume(db)
+    }
+
+    /// Playback crossing into the next Entry follows the audible Entry in the
+    /// workspace without reloading/restarting the engine.
+    private func previewEntryDidChange(_ entryID: UUID?) {
+        guard !isFollowingPreviewEntry,
+              mode == .edit,
+              editPreview.isPlaying,
+              let entryID,
+              entryID != selectedEntryID,
+              snapshot.entries.contains(where: { $0.id == entryID }) else { return }
+        isFollowingPreviewEntry = true
+        defer { isFollowingPreviewEntry = false }
+        resetWaveformInteraction()
+        selectedEntryID = entryID
+        syncWaveformEditor()
+    }
+
     private func waveformPlayheadDidChange(_ source: Double) {
         guard !isSyncingPlayhead else { return }
         // During a waveform press/drag the pointer updates the visual playhead
@@ -782,36 +840,64 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         waveformEditor.seek(toSourceTime: source)
     }
 
+    /// Full Playlist program for Edit preview so real Joins/transitions are
+    /// audible. Starting at the selected Entry is handled by EditPreviewController.
     private func previewProgram(for entry: PlaylistEntry) -> PlaybackProgram? {
         let program = PlaybackProgramBuilder.build(
             playlist: snapshot.playlist,
-            entries: [entry],
+            entries: snapshot.entries,
             tracks: tracksByID,
             segments: snapshot.segmentsByTrack,
             cues: snapshot.cues,
             edits: snapshot.edits,
             analyses: analysesByTrack,
             beatsByTrack: beatsByTrack,
-            skipUnavailable: false
+            skipUnavailable: true
         )
         guard program.entries.contains(where: { $0.id == entry.id }) else { return nil }
         return program
     }
 
     @discardableResult
-    func addTracks(_ trackIDs: [UUID], role: PlaylistEntryRole = .main) -> Bool {
+    func addTracks(
+        _ trackIDs: [UUID],
+        role: PlaylistEntryRole = .main,
+        copies: [UUID: UUID] = [:]
+    ) -> Bool {
         guard !trackIDs.isEmpty else { return false }
         var next = snapshot
-        let newEntries = trackIDs.map { trackID in
-            PlaylistEntry(
-                id: UUID(),
+        var copiedCues: [PlaylistCue] = []
+        let newEntries = trackIDs.map { trackID -> PlaylistEntry in
+            let entryID = UUID()
+            var subtitle = ""
+            var brief = ""
+            if let sourceEntryID = copies[trackID],
+               let copy = try? playlistRepository.presentationCopy(entryID: sourceEntryID) {
+                subtitle = copy.subtitle
+                brief = copy.brief
+                for cue in copy.cues {
+                    copiedCues.append(
+                        PlaylistCue(
+                            id: UUID(),
+                            playlistID: snapshot.playlist.id,
+                            entryID: entryID,
+                            startSeconds: cue.startSeconds,
+                            endSeconds: cue.endSeconds,
+                            text: cue.text,
+                            tag: cue.tag
+                        )
+                    )
+                }
+            }
+            return PlaylistEntry(
+                id: entryID,
                 playlistID: snapshot.playlist.id,
                 trackID: trackID,
                 role: role,
                 position: 0,
                 titleOverride: nil,
-                subtitle: "",
-                brief: "",
+                subtitle: subtitle,
+                brief: brief,
                 join: .crossfade1s
             )
         }
@@ -832,7 +918,70 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             result[index].position = index
         }
         next.entries = result
+        next.cues.append(contentsOf: copiedCues)
         return apply(next)
+    }
+
+    func requestAddTracks(_ trackIDs: [UUID], role: PlaylistEntryRole = .main) {
+        guard !trackIDs.isEmpty else { return }
+        do {
+            var titles: [UUID: String] = [:]
+            for id in trackIDs {
+                titles[id] = tracksByID[id]?.title
+                    ?? (try? repository.loadTrack(id: id))?.title
+                    ?? ""
+            }
+            let assessment = try ReAddCopyPlanner.assess(
+                trackIDs: trackIDs,
+                playlistID: snapshot.playlist.id,
+                trackTitles: titles,
+                repository: playlistRepository
+            )
+            if let request = ReAddCopyPlanner.pendingRequest(
+                from: assessment,
+                playlistID: snapshot.playlist.id,
+                playlistName: snapshot.playlist.name,
+                trackIDs: trackIDs,
+                role: role
+            ) {
+                pendingReAdd = request
+                return
+            }
+            if addTracks(trackIDs, role: role) {
+                addNotice = ReAddCopyPlanner.duplicateNotice(
+                    for: assessment.alreadyInPlaylistTitles,
+                    playlistName: snapshot.playlist.name
+                )
+            }
+        } catch {
+            errorMessage = "Could not add Tracks to Playlist: \(error.localizedDescription)"
+        }
+    }
+
+    func confirmReAdd(selections: [UUID: UUID]) {
+        guard let request = pendingReAdd else { return }
+        var copies: [UUID: UUID] = [:]
+        for candidate in request.candidates {
+            if let chosen = selections[candidate.trackID],
+               candidate.occurrences.contains(where: { $0.id == chosen }) {
+                copies[candidate.trackID] = chosen
+            }
+        }
+        if addTracks(request.trackIDs, role: request.role, copies: copies) {
+            pendingReAdd = nil
+            addNotice = ReAddCopyPlanner.duplicateNotice(
+                for: request.alreadyInPlaylistTitles,
+                playlistName: request.playlistName
+            )
+        }
+    }
+
+    func cancelReAdd() {
+        pendingReAdd = nil
+    }
+
+    func dismissAddNotice() {
+        addNotice = nil
     }
 
     @discardableResult
@@ -1617,11 +1766,12 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         selectedAnnotation = .cue(id)
         let range = TimeRange(start: cue.startSeconds, end: cue.endSeconds ?? cue.startSeconds)
         waveformPopover = .cueForm(range: range, cueID: id)
-        if let end = cue.endSeconds {
-            waveformEditor.selectSourceRange(TimeRange(start: cue.startSeconds, end: end))
-        } else {
-            waveformEditor.selectSourceRange(nil)
-        }
+        waveformEditor.selectSourceRange(
+            TimeRange(
+                start: cue.startSeconds,
+                end: cue.endSeconds ?? cue.startSeconds
+            )
+        )
         return true
     }
 
@@ -1662,6 +1812,50 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         waveformEditor.selectSourceRange(range)
         waveformPopover = .segmentForm(range: range, segmentID: id)
         return true
+    }
+
+    /// Commits a waveform drag/resize of the selected Cue, Segment, Hard Cut,
+    /// or range Level. Invalid ranges are rejected by existing validation and
+    /// the persisted selection is restored for display.
+    @discardableResult
+    func commitWaveformSelectionManipulation(_ range: TimeRange) -> Bool {
+        guard canAnnotateWaveform, let entryID = selectedEntryID else { return false }
+        switch selectedAnnotation {
+        case let .cue(id):
+            guard var cue = snapshot.cues.first(where: { $0.id == id && $0.entryID == entryID }) else {
+                return false
+            }
+            let wasPoint = cue.endSeconds == nil
+            cue.startSeconds = range.start
+            cue.endSeconds = wasPoint ? nil : range.end
+            let success = updateCue(cue)
+            _ = selectCue(id: id)
+            return success
+        case let .segment(id):
+            guard var segment = segments(for: entryID).first(where: { $0.id == id }) else {
+                return false
+            }
+            segment.startSeconds = range.start
+            segment.endSeconds = range.end
+            let success = updateSegment(segment)
+            _ = selectSegment(id: id)
+            return success
+        case let .edit(id):
+            guard let edit = snapshot.edits.first(where: { $0.id == id && $0.entryID == entryID }) else {
+                return false
+            }
+            let success: Bool
+            switch edit.kind {
+            case .hardCut:
+                success = updateHardCut(id: id, range: range)
+            case .level:
+                success = updateLevel(id: id, range: range, gainDB: edit.gainDB)
+            }
+            _ = selectEdit(id: id)
+            return success
+        case .none:
+            return false
+        }
     }
 
     @discardableResult
@@ -1909,8 +2103,11 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             if lhs.position != rhs.position { return lhs.position < rhs.position }
             return lhs.id.uuidString < rhs.id.uuidString
         }
-        return [PlaylistEntryRole.walkIn, .main, .walkOut].map { role in
-            let rows = ordered.filter { $0.role == role }.map { entry in
+        let searching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return [PlaylistEntryRole.walkIn, .main, .walkOut].compactMap { role in
+            let rows = ordered.filter { entry in
+                entry.role == role && (!searching || entryMatchesSearch(entry))
+            }.map { entry in
                 let track = tracksByID[entry.trackID]
                 let unavailable = track?.status != .present
                 let autoGain: Double? = snapshot.playlist.autoNormalize
@@ -1927,8 +2124,25 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                     autoGainDB: autoGain
                 )
             }
+            if searching, rows.isEmpty { return nil }
             return PlaylistTracklistSection(role: role, title: role.displayName, rows: rows)
         }
+    }
+
+    func entryMatchesSearch(_ entry: PlaylistEntry) -> Bool {
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return true }
+        let title = presentation(for: entry.id)?.title
+            ?? tracksByID[entry.trackID]?.title
+            ?? ""
+        let cueText = snapshot.cues
+            .filter { $0.entryID == entry.id }
+            .map(\.text)
+            .joined(separator: " ")
+        let haystack = [title, entry.subtitle, entry.brief, cueText]
+            .joined(separator: " ")
+            .lowercased()
+        return haystack.contains(needle)
     }
 
     func classClock(for entryID: UUID?, effectivePosition: Double = 0) -> PlaylistClassClock {
@@ -1995,7 +2209,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             coverTrackIDs: coverTrackIDs,
             duration: mainDuration,
             entryCount: snapshot.entries.count,
-            hasUnavailable: !preflight().unavailableEntryIDs.isEmpty
+            hasUnavailable: !preflight().unavailableEntryIDs.isEmpty,
+            trackTitles: ordered.map { tracksByID[$0.trackID]?.title ?? "" }
         )
     }
 
@@ -2164,6 +2379,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             live.onUnlock = { [weak self] in
                 self?.returnToEditFromLive()
             }
+            live.onTrackCompleted = { [weak self] trackID in
+                try? self?.repository.incrementPlayCount(trackID: trackID)
+            }
             liveViewModel = live
         }
         livePlanProgram = plan.program
@@ -2236,6 +2454,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         let live = makeLiveSession(for: plan)
         live.onUnlock = { [weak self] in
             self?.returnToEditFromLive()
+        }
+        live.onTrackCompleted = { [weak self] trackID in
+            try? self?.repository.incrementPlayCount(trackID: trackID)
         }
         liveViewModel = live
         livePlanProgram = plan.program
@@ -2316,6 +2537,30 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     func liveWaveformPeaks(for track: Track) -> WaveformPeaks? {
         guard track.status == .present else { return nil }
         return loadPeaks(for: track)
+    }
+
+    /// Searchable Track candidates for the Edit Mode Add Tracks picker,
+    /// canonically sorted by title then ID.
+    func addableTracks(matching query: String) -> [Track] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return tracksByID.values
+            .filter { track in
+                guard track.status == .present else { return false }
+                guard !needle.isEmpty else { return true }
+                let haystack = [
+                    track.title,
+                    track.artist,
+                    track.album ?? "",
+                    track.genre ?? "",
+                    track.comment
+                ].joined(separator: " ").lowercased()
+                return haystack.contains(needle)
+            }
+            .sorted { lhs, rhs in
+                let comparison = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+                if comparison != .orderedSame { return comparison == .orderedAscending }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
     }
 
     func track(for entryID: UUID) -> Track? {

@@ -5,6 +5,7 @@ import SwiftUI
 /// Stages and indeterminate progress are shown, never fake percentages.
 struct AnalysisQueuePopover: View {
     @ObservedObject var monitor: AnalysisMonitor
+    @ObservedObject var downloadQueue: DownloadQueue
     let titleForTrack: (UUID) -> String
     let onRetry: (UUID) -> Void
 
@@ -12,6 +13,11 @@ struct AnalysisQueuePopover: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Analysis Queue")
                 .font(.headline)
+
+            if !downloadQueue.jobs.isEmpty {
+                downloadsSection
+                Divider()
+            }
 
             HStack(spacing: 14) {
                 countBadge("Active", monitor.snapshot.active, color: .blue)
@@ -44,6 +50,61 @@ struct AnalysisQueuePopover: View {
         }
         .padding(14)
         .frame(width: 420)
+    }
+
+    private var downloadsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Downloads")
+                .font(.subheadline.weight(.semibold))
+            ForEach(downloadQueue.jobs) { job in
+                HStack(alignment: .top, spacing: 8) {
+                    downloadStatusIcon(job.state)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(job.titleText)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                        Text(downloadDetailText(job.state))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(job.titleText), \(downloadDetailText(job.state))")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func downloadStatusIcon(_ state: DownloadJob.State) -> some View {
+        switch state {
+        case .queued:
+            Image(systemName: "clock")
+                .foregroundStyle(.secondary)
+        case .running:
+            ProgressView()
+                .controlSize(.small)
+        case .completed:
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+        }
+    }
+
+    private func downloadDetailText(_ state: DownloadJob.State) -> String {
+        switch state {
+        case .queued:
+            return "Queued · MP3 320 kbps"
+        case .running:
+            return "Downloading MP3 320 kbps…"
+        case .completed:
+            return "Downloaded · will import from Source Folder"
+        case let .failed(message):
+            return message
+        }
     }
 
     private func countBadge(_ label: String, _ count: Int, color: Color) -> some View {

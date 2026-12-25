@@ -7,6 +7,7 @@ struct SourceFoldersPopover: View {
     @ObservedObject var viewModel: LibraryViewModel
     @State private var isReferenceMode = false
     @State private var isAddingFolder = false
+    @State private var pendingRemoval: SourceFolder?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -59,13 +60,32 @@ struct SourceFoldersPopover: View {
                 .frame(maxHeight: 300)
             }
 
-            Text("Removing a Source Folder stops future scans and never deletes Tracks or source files.")
+            Text("Removing a Source Folder deletes its Tracks from the Library. Audio files are kept and Tracks can be restored from Deleted; Playlist entries become unavailable tombstones.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .frame(width: 460)
+        .confirmationDialog(
+            Text("Remove Source Folder “\(pendingRemoval?.path.lastPathComponent ?? "")”?"),
+            isPresented: Binding(
+                get: { pendingRemoval != nil },
+                set: { if !$0 { pendingRemoval = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingRemoval
+        ) { folder in
+            Button("Remove Folder and Tracks", role: .destructive) {
+                viewModel.removeSourceFolder(id: folder.id)
+                pendingRemoval = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRemoval = nil
+            }
+        } message: { _ in
+            Text("Tracks imported from this folder are removed from the Track Library and can be restored from Deleted. Audio files are kept; Playlist entries become unavailable tombstones.")
+        }
     }
 
     private func folderRow(_ folder: SourceFolder) -> some View {
@@ -103,13 +123,13 @@ struct SourceFoldersPopover: View {
             .help("Scan Now")
             .accessibilityLabel("Scan Source Folder Now")
             Button {
-                viewModel.removeSourceFolder(id: folder.id)
+                pendingRemoval = folder
             } label: {
                 Image(systemName: "minus.circle")
             }
             .buttonStyle(.borderless)
-            .help("Remove Source Folder (keeps Tracks)")
-            .accessibilityLabel("Remove Source Folder, keeps Tracks")
+            .help("Remove Source Folder and its Tracks")
+            .accessibilityLabel("Remove Source Folder and its Tracks")
         }
         .accessibilityElement(children: .contain)
     }

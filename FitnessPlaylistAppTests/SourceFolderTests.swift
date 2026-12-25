@@ -212,7 +212,7 @@ final class SourceFolderTests: XCTestCase {
         XCTAssertEqual(collector.latest?.importedTrackIDs.count, 0)
     }
 
-    func testRemovingFolderDoesNotRemoveTracksOrSources() async throws {
+    func testRemovingFolderDeletesTracksAndPreservesSourceFiles() async throws {
         let environment = try makeEnvironment()
         let folder = try makeFolder(environment, name: "Remove")
         let source = folder.appendingPathComponent("a.wav")
@@ -226,12 +226,65 @@ final class SourceFolderTests: XCTestCase {
         try await coordinator.addFolder(url: folder, mode: .reference)
         let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
         XCTAssertEqual(try environment.repository.loadTracks().count, 1)
+        let track = try XCTUnwrap(try environment.repository.loadTracks().first)
 
-        try coordinator.removeFolder(id: folderID)
+        let removed = try coordinator.removeFolder(id: folderID)
 
+        XCTAssertEqual(removed, [track.id])
         XCTAssertTrue(try environment.repository.loadSourceFolders().isEmpty)
-        XCTAssertEqual(try environment.repository.loadTracks().count, 1)
+        XCTAssertTrue(try environment.repository.loadTracks().isEmpty)
+        let deleted = try XCTUnwrap(
+            try environment.repository.loadTracks(includeUnavailable: true).first
+        )
+        XCTAssertEqual(deleted.status, .deleted)
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    func testRemovingCopyFolderKeepsManagedCopyAndTombstonesPlaylistEntry() async throws {
+        let environment = try makeEnvironment()
+        let folder = try makeFolder(environment, name: "RemoveCopy")
+        let source = folder.appendingPathComponent("a.wav")
+        try copyFixture("tone.wav", to: source)
+        let coordinator = SourceFolderCoordinator(
+            store: environment.store,
+            libraryRoot: environment.libraryRoot,
+            importer: environment.importer
+        )
+        try await coordinator.addFolder(url: folder, mode: .copyDefault)
+        let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
+        let track = try XCTUnwrap(try environment.repository.loadTracks().first)
+        guard case let .managedCopy(copiedURL) = track.storageMode else {
+            return XCTFail("expected managed copy")
+        }
+        let playlists = PlaylistRepository(store: environment.store)
+        let playlist = try playlists.createPlaylist(name: "Class")
+        try playlists.appendMainTracks(trackIDs: [track.id], playlistID: playlist.id)
+        let snapshotBefore = try playlists.loadSnapshot(playlistID: playlist.id)
+        XCTAssertEqual(snapshotBefore.entries.map(\.trackID), [track.id])
+
+        let removed = try coordinator.removeFolder(id: folderID)
+
+        XCTAssertEqual(removed, [track.id])
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: copiedURL.path),
+            "soft delete must retain the managed copy for Restore"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(
+            try environment.repository.loadTrack(id: track.id)?.status,
+            .deleted
+        )
+        let snapshotAfter = try playlists.loadSnapshot(playlistID: playlist.id)
+        XCTAssertEqual(snapshotAfter.entries.map(\.trackID), [track.id], "entry becomes a tombstone")
+
+        let catalog = PlaylistCatalogViewModel(
+            store: environment.store,
+            repository: environment.repository,
+            playlistRepository: playlists
+        )
+        let card = try XCTUnwrap(catalog.cards.first { $0.id == playlist.id })
+        XCTAssertEqual(card.entryCount, 1)
+        XCTAssertTrue(card.hasUnavailable)
     }
 
     func testReferenceFolderModeLeavesSourceFilesIntactAndUncopied() async throws {
@@ -445,9 +498,9 @@ final class SourceFolderTests: XCTestCase {
     }
 
 
-    func testRescanRevivesDeletedTrackPreservingMetadataSegmentsCuesAndEdits() async throws {
+    func testRescanDoesNotReviveDeletedTrackAndKeepsTombstoneState() async throws {
         let environment = try makeEnvironment()
-        let folder = try makeFolder(environment, name: "Revive")
+        let folder = try makeFolder(environment, name: "NoRevive")
         try copyFixture("tone.wav", to: folder.appendingPathComponent("a.wav"))
         let queue = AnalysisQueue(
             store: environment.store,
@@ -534,17 +587,19 @@ final class SourceFolderTests: XCTestCase {
 
         XCTAssertEqual(collector.summaries.count, summariesBefore + 1)
         let summary = try XCTUnwrap(collector.latest)
-        XCTAssertEqual(summary.revivedTrackIDs, [track.id])
+        XCTAssertTrue(summary.revivedTrackIDs.isEmpty, "automatic rescan must not revive a deleted Track")
         XCTAssertTrue(summary.importedTrackIDs.isEmpty)
+        XCTAssertTrue(summary.duplicateTrackIDs.isEmpty)
+        XCTAssertTrue(try environment.repository.loadTracks().isEmpty)
 
-        let revived = try XCTUnwrap(try environment.repository.loadTrack(id: track.id))
-        XCTAssertEqual(revived.status, .present)
-        XCTAssertEqual(revived.title, track.title)
-        XCTAssertEqual(revived.contentSHA256, track.contentSHA256)
+        let stillDeleted = try XCTUnwrap(try environment.repository.loadTrack(id: track.id))
+        XCTAssertEqual(stillDeleted.status, .deleted)
+        XCTAssertNotNil(stillDeleted.deletedAt)
         XCTAssertEqual(try environment.repository.loadSegments(trackID: track.id), [segment])
         XCTAssertEqual(
             try playlistRepository.loadSnapshot(playlistID: playlist.id),
-            originalSnapshot
+            originalSnapshot,
+            "Playlist entry stays a tombstone with its metadata, Cues, and Edits"
         )
         let analysisCount = try await environment.store.dbWriter.read { db in
             try Int.fetchOne(
@@ -553,6 +608,35 @@ final class SourceFolderTests: XCTestCase {
                 arguments: [track.contentSHA256]
             ) ?? 0
         }
-        XCTAssertGreaterThan(analysisCount, 0, "revived Track is re-enqueued for analysis")
+        XCTAssertEqual(analysisCount, 0, "suppressed deleted Track must not be re-queued")
+    }
+
+    func testConcurrentFolderScansImportAndEnqueueAnalysisOnce() async throws {
+        let environment = try makeEnvironment()
+        let folder = try makeFolder(environment, name: "ConcurrentDownload")
+        try copyFixture("tone.wav", to: folder.appendingPathComponent("a.wav"))
+        let coordinator = SourceFolderCoordinator(
+            store: environment.store,
+            libraryRoot: environment.libraryRoot,
+            importer: environment.importer
+        )
+        let collector = SummaryCollector()
+        coordinator.onImportSummary = { collector.summaries.append($0) }
+        try await coordinator.addFolder(url: folder, mode: .copyDefault)
+        XCTAssertEqual(try environment.repository.loadTracks().count, 1)
+        let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
+        collector.summaries.removeAll()
+
+        try copyFixture("tone.aiff", to: folder.appendingPathComponent("downloaded.aiff"))
+        async let first: Void = coordinator.scanNow(id: folderID)
+        async let second: Void = coordinator.scanNow(id: folderID)
+        _ = await (first, second)
+
+        let tracks = try environment.repository.loadTracks()
+        XCTAssertEqual(tracks.count, 2)
+        let importedTotal = collector.summaries.reduce(0) {
+            $0 + $1.importedTrackIDs.count
+        }
+        XCTAssertEqual(importedTotal, 1)
     }
 }

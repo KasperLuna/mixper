@@ -11,6 +11,8 @@ struct TrackInspectorView: View {
     @State private var artistDraft = ""
     @State private var genreDraft = ""
     @State private var bpmDraft = ""
+    @State private var commentDraft = ""
+    @State private var playCountDraft = ""
     @State private var segmentDraft: SegmentDraft?
     @State private var renameRequest: RenameRequest?
 
@@ -26,6 +28,8 @@ struct TrackInspectorView: View {
         var name: String
     }
 
+    private static let ticker = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -40,6 +44,7 @@ struct TrackInspectorView: View {
                             sharedHint(hint)
                         }
                         metadataSection
+                        curationSection
                         bpmSection
                         analysisSection
                         waveformSection
@@ -65,6 +70,13 @@ struct TrackInspectorView: View {
         .onChange(of: viewModel.analysis) { _, _ in syncBPMLater() }
         .onReceive(viewModel.waveformEditor.$selectionDragCompleted) { request in
             handleCompletedDrag(request)
+        }
+        .onReceive(Self.ticker) { _ in
+            guard viewModel.isPlaying else { return }
+            viewModel.tickPreview()
+        }
+        .onDisappear {
+            viewModel.stopPreview()
         }
         .alert(
             "Rename Segment",
@@ -200,6 +212,87 @@ struct TrackInspectorView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    // MARK: - Curation
+
+    private var curationSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Curation")
+                .font(.headline)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    Text("Folder")
+                        .foregroundStyle(.secondary)
+                        .gridColumnAlignment(.trailing)
+                    Picker(
+                        "Folder",
+                        selection: Binding<UUID?>(
+                            get: { viewModel.track?.folderID },
+                            set: { viewModel.setFolder($0) }
+                        )
+                    ) {
+                        Text("Unfiled").tag(Optional<UUID>.none)
+                        ForEach(viewModel.folders) { folder in
+                            Text(folder.name).tag(Optional(folder.id))
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(viewModel.track == nil)
+                    .accessibilityLabel("Library folder")
+                }
+                GridRow {
+                    Text("Comments")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextEditor(text: $commentDraft)
+                            .font(.callout)
+                            .frame(minHeight: 64)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                            )
+                            .accessibilityLabel("Track comments")
+                        HStack {
+                            Spacer()
+                            Button("Save Comment") {
+                                viewModel.updateComment(commentDraft)
+                            }
+                            .disabled(viewModel.track == nil)
+                        }
+                    }
+                }
+                GridRow {
+                    Text("Play count")
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("0", text: $playCountDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 80)
+                            .onSubmit(commitPlayCount)
+                            .accessibilityLabel("Play count")
+                        Button("Apply") {
+                            commitPlayCount()
+                        }
+                        Button("Reset") {
+                            playCountDraft = "0"
+                            viewModel.resetPlayCount()
+                        }
+                        .disabled(viewModel.track == nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private func commitPlayCount() {
+        let trimmed = playCountDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int(trimmed) else {
+            playCountDraft = String(viewModel.track?.playCount ?? 0)
+            return
+        }
+        viewModel.setPlayCount(value)
+        playCountDraft = String(viewModel.track?.playCount ?? 0)
     }
 
     // MARK: - BPM
@@ -368,13 +461,36 @@ struct TrackInspectorView: View {
                 .disabled((viewModel.waveformEditor.selection?.duration ?? 0) <= 0)
                 .help("Select a waveform range to add a Segment")
             }
-            WaveformEditorView(viewModel: viewModel.waveformEditor) { hit in
-                if case let .segment(id) = hit {
-                    segmentDraft = nil
-                    viewModel.selectSegment(id: id)
+            WaveformEditorView(
+                viewModel: viewModel.waveformEditor,
+                onSelectHit: { hit in
+                    if case let .segment(id) = hit {
+                        segmentDraft = nil
+                        viewModel.selectSegment(id: id)
+                    }
+                },
+                onSelectionManipulationEnded: { range in
+                    _ = viewModel.commitSegmentManipulation(range)
                 }
-            }
+            )
             .frame(height: 170)
+            .overlay(alignment: .topLeading) {
+                Button {
+                    viewModel.togglePreviewPlayback()
+                } label: {
+                    Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Color.accentColor.opacity(0.9), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(8)
+                .disabled(!viewModel.canPreviewPlayback)
+                .opacity(viewModel.canPreviewPlayback ? 1 : 0.45)
+                .help(viewModel.isPlaying ? "Pause Track preview" : "Play Track preview")
+                .accessibilityLabel(viewModel.isPlaying ? "Pause Track preview" : "Play Track preview")
+            }
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
@@ -533,6 +649,8 @@ struct TrackInspectorView: View {
         titleDraft = viewModel.track?.title ?? ""
         artistDraft = viewModel.track?.artist ?? ""
         genreDraft = viewModel.track?.genre ?? ""
+        commentDraft = viewModel.track?.comment ?? ""
+        playCountDraft = String(viewModel.track?.playCount ?? 0)
         syncBPMLater()
     }
 

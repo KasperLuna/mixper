@@ -123,7 +123,7 @@ struct EditTopBand: View {
                     ? "Pause preview"
                     : "Play preview from the playhead"
             ) {
-                viewModel.editPreview.togglePlay()
+                viewModel.toggleEditPreviewPlayback()
             }
 
             WorkspaceGlyphButton(
@@ -148,6 +148,9 @@ struct EditTopBand: View {
                     onSelectHit: { hit in
                         guard viewModel.canAnnotateWaveform else { return }
                         viewModel.handleWaveformHit(hit)
+                    },
+                    onSelectionManipulationEnded: { range in
+                        _ = viewModel.commitWaveformSelectionManipulation(range)
                     }
                 )
                 .frame(width: proxy.size.width, height: proxy.size.height)
@@ -217,9 +220,38 @@ struct EditTopBand: View {
                 .help("Class time remaining")
                 .accessibilityLabel("Class time remaining \(Self.formatDuration(clampedRemaining))")
             Spacer(minLength: 8)
+            previewVolumeControl
             outputBadge
         }
         .frame(height: 18)
+    }
+
+
+    private var previewVolumeControl: some View {
+        HStack(spacing: 4) {
+            Image(systemName: viewModel.editPreview.volumeDB <= -30 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Slider(
+                value: Binding(
+                    get: { viewModel.editPreview.volumeDB },
+                    set: { viewModel.setPreviewVolume($0) }
+                ),
+                in: -40...0,
+                step: 1
+            )
+            .controlSize(.small)
+            .frame(width: 96)
+            .accessibilityLabel("Preview volume")
+            .accessibilityValue(String(format: "%.0f dB", viewModel.editPreview.volumeDB))
+            Text(String(format: "%.0f dB", viewModel.editPreview.volumeDB))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 42, alignment: .trailing)
+        }
+        .disabled(viewModel.editPreview.duration <= 0)
+        .help("Preview playback volume")
     }
 
     private var outputBadge: some View {

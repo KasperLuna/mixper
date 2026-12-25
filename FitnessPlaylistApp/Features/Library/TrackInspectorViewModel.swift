@@ -16,7 +16,9 @@ final class TrackInspectorViewModel: ObservableObject {
     @Published private(set) var analysis: AudioAnalysis?
     @Published private(set) var segments: [TrackSegment] = []
     @Published private(set) var peaks: WaveformPeaks?
+    @Published private(set) var folders: [LibraryFolder] = []
     @Published private(set) var errorMessage: String?
+    @Published private(set) var isPlaying: Bool = false
     @Published var selectedSegmentID: UUID?
 
     let trackID: UUID
@@ -33,19 +35,25 @@ final class TrackInspectorViewModel: ObservableObject {
     private let repository: LibraryRepository
     private let analysisStore: LibraryAnalysisStore
     private let manualBPMStore: ManualBPMEditStore
+    private let playbackEngine: PlaybackControlling?
+    private var previewLoadedTrackID: UUID?
+    private var waveformPlayheadCancellable: AnyCancellable?
+    private var isSyncingPlayhead = false
 
     init(
         store: LibraryStore,
         repository: LibraryRepository,
         trackID: UUID,
         focus: TrackInspectorFocus = .info,
-        openedFromPlaylist: Bool = false
+        openedFromPlaylist: Bool = false,
+        playbackEngine: PlaybackControlling? = nil
     ) {
         self.store = store
         self.repository = repository
         self.trackID = trackID
         self.focus = focus
         self.openedFromPlaylist = openedFromPlaylist
+        self.playbackEngine = playbackEngine
         let analysisStore = LibraryAnalysisStore(store: store)
         self.analysisStore = analysisStore
         self.manualBPMStore = ManualBPMEditStore(
@@ -53,6 +61,11 @@ final class TrackInspectorViewModel: ObservableObject {
             analysisStore: analysisStore
         )
         self.waveformEditor = WaveformEditorViewModel(interactionMode: .segmentOnly)
+        waveformPlayheadCancellable = waveformEditor.$playheadSourceSeconds
+            .dropFirst()
+            .sink { [weak self] source in
+                self?.waveformPlayheadDidChange(source)
+            }
         reload()
     }
 
@@ -131,6 +144,8 @@ final class TrackInspectorViewModel: ObservableObject {
                 peaks = nil
                 errorMessage = "Track not found."
                 selectedSegmentID = nil
+                stopPreview()
+                loadPreviewEngine()
                 syncWaveform()
                 waveformEditor.clearSelection()
                 return
@@ -138,6 +153,7 @@ final class TrackInspectorViewModel: ObservableObject {
             track = loadedTrack
             analysis = try analysisStore.latestAnalysis(contentSHA256: loadedTrack.contentSHA256)
             segments = try repository.loadSegments(trackID: trackID)
+            folders = try repository.loadFolders()
             peaks = try WaveformPeaks.peaks(
                 for: loadedTrack.contentSHA256,
                 resolvedPeaksPerSecond: WaveformPeaks.defaultPeaksPerSecond,
@@ -149,6 +165,98 @@ final class TrackInspectorViewModel: ObservableObject {
         }
         syncWaveform()
         reconcileSelection()
+        loadPreviewEngineIfNeeded()
+    }
+
+    // MARK: - Preview playback
+
+    var canPreviewPlayback: Bool {
+        playbackEngine != nil && track?.status == .present && durationSeconds > 0
+    }
+
+    func togglePreviewPlayback() {
+        guard let engine = playbackEngine, canPreviewPlayback else { return }
+        if isPlaying {
+            engine.pause()
+            isPlaying = false
+            return
+        }
+        if waveformEditor.playheadSourceSeconds >= durationSeconds - 1e-6 {
+            applyPlayhead(0, engineSeek: true)
+        }
+        engine.play()
+        isPlaying = true
+    }
+
+    /// Driven by the Inspector view timer while playing.
+    func tickPreview() {
+        guard isPlaying, let engine = playbackEngine, durationSeconds > 0 else { return }
+        let position = min(max(engine.currentPositionSeconds, 0), durationSeconds)
+        applyPlayhead(position, engineSeek: false)
+        if position >= durationSeconds - 1e-6 {
+            engine.pause()
+            isPlaying = false
+        }
+    }
+
+    func stopPreview() {
+        guard isPlaying else { return }
+        playbackEngine?.pause()
+        isPlaying = false
+    }
+
+    private func loadPreviewEngineIfNeeded() {
+        guard previewLoadedTrackID != track?.id || previewLoadedTrackID == nil else { return }
+        loadPreviewEngine()
+    }
+
+    private func loadPreviewEngine() {
+        guard let engine = playbackEngine else { return }
+        guard let track, track.status == .present, durationSeconds > 0 else {
+            engine.load(program: [], startAt: 0)
+            previewLoadedTrackID = nil
+            isPlaying = false
+            return
+        }
+        let item = ResolvedItem(
+            sourceItemID: track.id,
+            trackID: track.id,
+            url: TrackFileAccess.location(for: track).url,
+            isSilence: false,
+            durationSeconds: durationSeconds,
+            inFrame: 0,
+            outFrame: track.durationFrames,
+            fadeInSeconds: 0,
+            fadeOutSeconds: 0,
+            transitionOutSeconds: 0,
+            gainDB: 0,
+            segmentID: nil
+        )
+        engine.load(program: [item], startAt: 0)
+        previewLoadedTrackID = track.id
+        isPlaying = false
+    }
+
+    private func applyPlayhead(_ seconds: Double, engineSeek: Bool) {
+        let wasSyncing = isSyncingPlayhead
+        isSyncingPlayhead = true
+        _ = waveformEditor.seek(toSourceTime: seconds)
+        isSyncingPlayhead = wasSyncing
+        if engineSeek, let engine = playbackEngine, canPreviewPlayback {
+            engine.startAt(itemIndex: 0, positionSeconds: seconds)
+            if isPlaying { engine.play() }
+        }
+    }
+
+    private func waveformPlayheadDidChange(_ source: Double) {
+        guard !isSyncingPlayhead,
+              canPreviewPlayback,
+              !waveformEditor.isPointerActive else { return }
+        let wasPlaying = isPlaying
+        playbackEngine?.startAt(itemIndex: 0, positionSeconds: source)
+        if wasPlaying {
+            playbackEngine?.play()
+        }
     }
 
     /// Keeps the waveform highlight/UUID aligned with the currently persisted
@@ -197,6 +305,42 @@ final class TrackInspectorViewModel: ObservableObject {
             onTracksChanged?()
         } catch {
             errorMessage = "Could not save metadata: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Curation
+
+    func updateComment(_ comment: String) {
+        do {
+            try repository.updateComment(trackID: trackID, comment: comment)
+            reload()
+            onTracksChanged?()
+        } catch {
+            errorMessage = "Could not save comment: \(error.localizedDescription)"
+        }
+    }
+
+    func setPlayCount(_ count: Int) {
+        do {
+            try repository.setPlayCount(trackID: trackID, count: count)
+            reload()
+            onTracksChanged?()
+        } catch {
+            errorMessage = "Could not update play count: \(error.localizedDescription)"
+        }
+    }
+
+    func resetPlayCount() {
+        setPlayCount(0)
+    }
+
+    func setFolder(_ folderID: UUID?) {
+        do {
+            try repository.assignFolder(trackIDs: [trackID], folderID: folderID)
+            reload()
+            onTracksChanged?()
+        } catch {
+            errorMessage = "Could not update folder: \(error.localizedDescription)"
         }
     }
 
@@ -260,6 +404,35 @@ final class TrackInspectorViewModel: ObservableObject {
             return true
         } catch {
             errorMessage = "Could not add Segment: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    func commitSegmentManipulation(_ range: TimeRange) -> Bool {
+        guard let id = selectedSegmentID,
+              var segment = segments.first(where: { $0.id == id }),
+              range.duration > 0 else { return false }
+        segment.startSeconds = range.start
+        segment.endSeconds = range.end
+        do {
+            let duration = durationSeconds
+            let existing = try repository.loadSegments(trackID: trackID)
+            let remaining = existing.filter { $0.id != id }
+            let merged = try AnnotationRules.insertingSegment(
+                segment,
+                into: remaining,
+                trackDuration: duration
+            )
+            try repository.saveSegments(trackID: trackID, segments: merged)
+            reload()
+            onSegmentsChanged?(trackID, segments)
+            onTracksChanged?()
+            selectSegment(id: id)
+            return true
+        } catch {
+            errorMessage = "Could not update Segment: \(error.localizedDescription)"
+            selectSegment(id: id)
             return false
         }
     }

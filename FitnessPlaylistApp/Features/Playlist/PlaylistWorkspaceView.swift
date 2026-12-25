@@ -26,13 +26,28 @@ struct PlaylistWorkspaceView: View {
                     layout: layout,
                     loadPeaks: { [weak viewModel] track in
                         viewModel?.liveWaveformPeaks(for: track)
-                    }
+                    },
+                    onBack: onBack
                 )
             } else {
                 editWorkspace
             }
         }
         .frame(minWidth: 1040, minHeight: 620)
+        .sheet(
+            item: Binding(
+                get: { viewModel.pendingReAdd },
+                set: { if $0 == nil { viewModel.cancelReAdd() } }
+            )
+        ) { request in
+            ReAddCopyPromptView(
+                request: request,
+                onCancel: { viewModel.cancelReAdd() },
+                onConfirm: { selections in
+                    viewModel.confirmReAdd(selections: selections)
+                }
+            )
+        }
         .sheet(
             isPresented: Binding(
                 get: { viewModel.preflightDialog != nil },
@@ -62,6 +77,22 @@ struct PlaylistWorkspaceView: View {
             Divider()
             if let message = viewModel.errorMessage {
                 errorBanner(message)
+            }
+            if let notice = viewModel.addNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.blue)
+                    Text(notice)
+                        .font(.caption)
+                    Spacer()
+                    Button("Dismiss") {
+                        viewModel.dismissAddNotice()
+                    }
+                    .buttonStyle(.link)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.blue.opacity(0.08))
             }
             HStack(spacing: 0) {
                 PlaylistTracklistView(
@@ -97,7 +128,7 @@ struct PlaylistWorkspaceView: View {
             case .seekForward:
                 return viewModel.seekEdit(bySourceSeconds: 5)
             case .togglePlayPause:
-                viewModel.editPreview.togglePlay()
+                viewModel.toggleEditPreviewPlayback()
                 return true
             }
         })

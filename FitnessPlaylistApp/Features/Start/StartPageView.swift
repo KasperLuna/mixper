@@ -11,6 +11,19 @@ struct StartPageView: View {
     @ObservedObject var library: LibraryViewModel
     @ObservedObject var catalog: PlaylistCatalogViewModel
     @Binding var tab: StartTab
+    @AppStorage(AppAppearance.storageKey)
+    private var appearanceRaw = AppAppearance.defaultAppearance.rawValue
+
+    private var appearanceSelection: Binding<String> {
+        Binding(
+            get: { AppAppearance.resolved(rawValue: appearanceRaw).rawValue },
+            set: { appearanceRaw = AppAppearance.resolved(rawValue: $0).rawValue }
+        )
+    }
+
+    private var appearanceName: String {
+        AppAppearance.resolved(rawValue: appearanceRaw).displayName
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,6 +37,19 @@ struct StartPageView: View {
                 .frame(width: 280)
                 .accessibilityLabel("Start Page")
                 Spacer()
+                Text("Appearance: \(appearanceName)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Picker("Appearance", selection: appearanceSelection) {
+                    ForEach(AppAppearance.allCases) { appearance in
+                        Text(appearance.displayName).tag(appearance.rawValue)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 130)
+                .accessibilityLabel("Appearance")
+                .accessibilityValue(appearanceName)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)

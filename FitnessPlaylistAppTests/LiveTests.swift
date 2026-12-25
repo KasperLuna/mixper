@@ -238,6 +238,7 @@ final class LiveTests: XCTestCase {
     private func buildProgram(
         entries: [PlaylistEntry],
         tracks: [Track],
+        cues: [PlaylistCue] = [],
         edits: [PlaylistEdit] = [],
         analyses: [UUID: AudioAnalysis] = [:],
         skipUnavailable: Bool = false
@@ -247,7 +248,7 @@ final class LiveTests: XCTestCase {
             entries: entries,
             tracks: Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) }),
             segments: [:],
-            cues: [],
+            cues: cues,
             edits: edits,
             analyses: analyses,
             skipUnavailable: skipUnavailable
@@ -824,6 +825,27 @@ final class LiveTests: XCTestCase {
         XCTAssertFalse(unlock.advance(to: t0.addingTimeInterval(2.0), duration: 1.2))
         unlock.end()
         XCTAssertFalse(unlock.hasFired)
+    }
+
+    func testLiveWaveformModelForwardsUserScrubAndSuppressesPlaybackSync() {
+        let playlistID = UUID()
+        let track = makeTrack(title: "Scrub", durationSeconds: 20)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let liveEntry = makeLiveEntry(entry: entry, track: track, isTombstone: false)
+        let model = LiveWaveformModel(loadPeaks: { _ in nil })
+        var forwarded: [Double] = []
+        model.onPlayheadScrubbed = { forwarded.append($0) }
+
+        model.update(entry: liveEntry, sourceSeconds: 2)
+        XCTAssertTrue(forwarded.isEmpty, "engine-to-editor sync must not scrub")
+
+        model.editor.playheadSourceSeconds = 7.5
+        XCTAssertEqual(forwarded.count, 1)
+        XCTAssertEqual(forwarded.last ?? -1, 7.5, accuracy: 1e-9)
+
+        model.update(entry: liveEntry, sourceSeconds: 9)
+        XCTAssertEqual(forwarded.count, 1, "playback sync must stay suppressed")
+        XCTAssertEqual(model.editor.playheadSourceSeconds, 9, accuracy: 1e-9)
     }
 
     func testLiveWaveformModelReloadsSameEntryChangesAndRetriesPeaks() {
@@ -1412,5 +1434,279 @@ final class LiveTests: XCTestCase {
             skipUnavailable: true
         )
         XCTAssertNil(offTraversal.entries.first?.autoGainDB)
+    }
+
+    // MARK: - Live scrub
+
+    func testScrubRequiresUnlockedToggleAndStaysInCurrentEntry() throws {
+        let engine = FakeEngine()
+        let clock = TestClock()
+        let trackA = makeTrack(title: "A", durationSeconds: 20)
+        let trackB = makeTrack(title: "B", durationSeconds: 20)
+        let entryA = makeEntry(playlistID: playlistID, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(playlistID: playlistID, trackID: trackB.id, position: 1)
+        let program = buildProgram(entries: [entryA, entryB], tracks: [trackA, trackB])
+        let vm = makeViewModel(program: program, engine: engine, clock: clock)
+        vm.beginLive()
+        vm.resume()
+        XCTAssertEqual(vm.state, .playing)
+        XCTAssertFalse(vm.isScrubUnlocked)
+
+        let startAtCount = engine.startAtCalls.count
+        XCTAssertFalse(vm.scrub(toEffectiveFraction: 0.5))
+        XCTAssertEqual(engine.startAtCalls.count, startAtCount)
+
+        vm.toggleScrubUnlock()
+        XCTAssertTrue(vm.isScrubUnlocked)
+        XCTAssertTrue(vm.scrub(toEffectiveFraction: 0.5))
+        XCTAssertEqual(vm.currentProgramEntryID, entryA.id)
+        XCTAssertEqual(vm.currentEffectivePosition, 10, accuracy: 0.01)
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 0)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 10, accuracy: 0.01)
+        XCTAssertEqual(vm.state, .playing)
+        XCTAssertEqual(engine.startAtCalls.count, startAtCount + 1)
+
+        vm.toggleScrubUnlock()
+        XCTAssertFalse(vm.isScrubUnlocked)
+        XCTAssertFalse(vm.scrub(toEffectiveFraction: 0.25))
+    }
+
+    func testScrubSourceTimeRespectsHardCutMapping() throws {
+        let engine = FakeEngine()
+        let clock = TestClock()
+        let track = makeTrack(durationSeconds: 10)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let cut = makeCut(playlistID: playlistID, entryID: entry.id, start: 2, end: 4)
+        let program = buildProgram(entries: [entry], tracks: [track], edits: [cut])
+        let vm = makeViewModel(program: program, engine: engine, clock: clock)
+        vm.beginLive()
+        vm.resume()
+        vm.toggleScrubUnlock()
+
+        XCTAssertTrue(vm.scrub(toSourceTime: 1.0))
+        XCTAssertEqual(vm.currentEffectivePosition, 1, accuracy: 0.01)
+        XCTAssertEqual(vm.currentSourceSeconds, 1, accuracy: 0.02)
+
+        // Source 3.0 lies in the 2..4 Hard Cut; snap forward to 4.0 = effective 2.0.
+        XCTAssertTrue(vm.scrub(toSourceTime: 3.0))
+        XCTAssertEqual(vm.currentEffectivePosition, 2, accuracy: 0.01)
+        XCTAssertEqual(vm.currentSourceSeconds, 4, accuracy: 0.05)
+        XCTAssertEqual(vm.currentProgramEntryID, entry.id)
+
+        XCTAssertTrue(vm.scrub(toEffectiveFraction: 0.25))
+        XCTAssertEqual(vm.currentEffectivePosition, 2, accuracy: 0.01)
+        XCTAssertEqual(vm.currentSourceSeconds, 4, accuracy: 0.05)
+    }
+
+    func testScrubWhileHeldPausedNeverStartsPlayback() throws {
+        let engine = FakeEngine()
+        let clock = TestClock()
+        let track = makeTrack(durationSeconds: 20)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let vm = makeViewModel(program: program, engine: engine, clock: clock)
+        vm.beginLive()
+        XCTAssertEqual(engine.playCount, 0)
+
+        vm.toggleScrubUnlock()
+        XCTAssertTrue(vm.scrub(toEffectiveFraction: 0.5))
+        XCTAssertEqual(engine.playCount, 0)
+        XCTAssertFalse(vm.state == .playing)
+        XCTAssertEqual(vm.currentEffectivePosition, 10, accuracy: 0.01)
+    }
+
+    func testScrubNotUnlockableAtCompleteAndLocksOnNavigation() throws {
+        let engine = FakeEngine()
+        let clock = TestClock()
+        let trackA = makeTrack(title: "A", durationSeconds: 10)
+        let trackB = makeTrack(title: "B", durationSeconds: 10)
+        let entryA = makeEntry(playlistID: playlistID, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(
+            playlistID: playlistID,
+            trackID: trackB.id,
+            position: 1,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let program = buildProgram(entries: [entryA, entryB], tracks: [trackA, trackB])
+        let vm = makeViewModel(program: program, engine: engine, clock: clock)
+        vm.beginLive()
+        vm.resume()
+        vm.tick()
+
+        vm.toggleScrubUnlock()
+        XCTAssertTrue(vm.isScrubUnlocked)
+        vm.togglePlayPause()
+        XCTAssertFalse(vm.isScrubUnlocked)
+        vm.resume()
+        vm.toggleScrubUnlock()
+        XCTAssertTrue(vm.isScrubUnlocked)
+        vm.next()
+        XCTAssertFalse(vm.isScrubUnlocked)
+
+        engine.currentItemIndex = program.items.count - 1
+        engine.currentPositionSeconds = program.items.last?.durationSeconds ?? 0
+        engine.isPlaying = false
+        vm.tick()
+        XCTAssertTrue(vm.isComplete)
+        vm.toggleScrubUnlock()
+        XCTAssertFalse(vm.isScrubUnlocked)
+        XCTAssertFalse(vm.scrub(toEffectiveFraction: 0.5))
+    }
+
+    // MARK: - Play count completion
+
+    func testCompletedEntriesReportOnceAndSkippedEntriesDoNot() throws {
+        let engine = FakeEngine()
+        let trackA = makeTrack(title: "A", durationSeconds: 10)
+        let trackB = makeTrack(title: "B", durationSeconds: 10)
+        let entryA = makeEntry(playlistID: playlistID, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(
+            playlistID: playlistID,
+            trackID: trackB.id,
+            position: 1,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let program = buildProgram(entries: [entryA, entryB], tracks: [trackA, trackB])
+        let vm = makeViewModel(program: program, engine: engine)
+        var completed: [UUID] = []
+        vm.onTrackCompleted = { completed.append($0) }
+
+        vm.beginLive()
+        vm.resume()
+        vm.tick()
+        XCTAssertTrue(completed.isEmpty)
+
+        engine.currentItemIndex = program.items.count - 1
+        engine.currentPositionSeconds = 0
+        engine.isPlaying = true
+        vm.tick()
+        XCTAssertEqual(completed, [trackA.id])
+
+        engine.currentPositionSeconds = program.items.last?.durationSeconds ?? 0
+        engine.isPlaying = false
+        vm.tick()
+        XCTAssertEqual(completed, [trackA.id, trackB.id])
+        vm.tick()
+        XCTAssertEqual(completed, [trackA.id, trackB.id], "completion fires once")
+    }
+
+    func testNextAndJumpDoNotReportCompletion() throws {
+        let engine = FakeEngine()
+        let trackA = makeTrack(title: "A", durationSeconds: 10)
+        let trackB = makeTrack(title: "B", durationSeconds: 10)
+        let entryA = makeEntry(playlistID: playlistID, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(
+            playlistID: playlistID,
+            trackID: trackB.id,
+            position: 1,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let program = buildProgram(entries: [entryA, entryB], tracks: [trackA, trackB])
+        let vm = makeViewModel(program: program, engine: engine)
+        var completed: [UUID] = []
+        vm.onTrackCompleted = { completed.append($0) }
+
+        vm.beginLive()
+        vm.resume()
+        vm.tick()
+        vm.next()
+        vm.tick()
+        XCTAssertTrue(completed.isEmpty)
+
+        vm.restartCurrent()
+        engine.currentItemIndex = program.items.count - 1
+        engine.currentPositionSeconds = program.items.last?.durationSeconds ?? 0
+        engine.isPlaying = false
+        vm.tick()
+        XCTAssertEqual(completed, [trackB.id])
+    }
+
+    func testHeldPauseResumeDoesNotDuplicateCompletion() throws {
+        let engine = FakeEngine()
+        let track = makeTrack(title: "A", durationSeconds: 10)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let vm = makeViewModel(program: program, engine: engine)
+        var completed: [UUID] = []
+        vm.onTrackCompleted = { completed.append($0) }
+
+        vm.beginLive()
+        vm.resume()
+        vm.tick()
+        vm.togglePlayPause()
+        XCTAssertNotEqual(vm.state, .playing)
+        vm.resume()
+        vm.tick()
+        XCTAssertTrue(completed.isEmpty)
+        engine.currentItemIndex = program.items.count - 1
+        engine.currentPositionSeconds = program.items.last?.durationSeconds ?? 0
+        engine.isPlaying = false
+        vm.tick()
+        XCTAssertEqual(completed, [track.id])
+    }
+
+    func testLiveVolumeClampsToSliderRangeAndForwardsWhilePlaying() throws {
+        let engine = FakeEngine()
+        let clock = TestClock()
+        let track = makeTrack(durationSeconds: 20)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let vm = makeViewModel(program: program, engine: engine, clock: clock)
+        vm.beginLive()
+        vm.resume()
+        XCTAssertTrue(vm.canChangeVolume)
+
+        vm.setVolume(-7)
+        XCTAssertEqual(vm.volumeDB, -7, accuracy: 1e-9)
+        vm.setVolume(4)
+        XCTAssertEqual(vm.volumeDB, 0, accuracy: 1e-9)
+        vm.setVolume(-100)
+        XCTAssertEqual(vm.volumeDB, -40, accuracy: 1e-9)
+        XCTAssertEqual(engine.masterGainCalls.suffix(3), [-7, 0, -40])
+    }
+
+    func testLiveCueFocusFallsBackToLastStartedCueAndNeverTrackTitle() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let track = makeTrack(title: "Track Title", durationSeconds: 60)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let first = PlaylistCue(
+            id: UUID(), playlistID: playlistID, entryID: entry.id,
+            startSeconds: 5, endSeconds: 8, text: "First cue", tag: .steady
+        )
+        let second = PlaylistCue(
+            id: UUID(), playlistID: playlistID, entryID: entry.id,
+            startSeconds: 12, endSeconds: 14, text: "Second cue", tag: .build
+        )
+        let program = buildProgram(
+            entries: [entry],
+            tracks: [track],
+            cues: [first, second]
+        )
+        let viewModel = makeViewModel(program: program, engine: engine, journal: journal)
+
+        viewModel.beginLive(seed: LivePosition(entryID: entry.id, effectivePosition: 0))
+        var state = viewModel.viewState
+        XCTAssertEqual(state.heroText, "", "no active/last cue must not fall back to Track title")
+        XCTAssertNil(state.activeCueTag)
+
+        viewModel.beginLive(seed: LivePosition(entryID: entry.id, effectivePosition: 6))
+        state = viewModel.viewState
+        XCTAssertEqual(state.heroText, "First cue")
+        XCTAssertEqual(state.activeCueTag, .steady)
+        XCTAssertNotNil(state.activeCueRemainingSeconds)
+
+        // Between cues: no active range, but the last used cue stays focused.
+        viewModel.beginLive(seed: LivePosition(entryID: entry.id, effectivePosition: 10))
+        state = viewModel.viewState
+        XCTAssertEqual(state.heroText, "First cue")
+        XCTAssertEqual(state.activeCueTag, .steady)
+        XCTAssertNil(state.activeCueRemainingSeconds)
+        XCTAssertNil(state.activeCueText)
+
+        viewModel.beginLive(seed: LivePosition(entryID: entry.id, effectivePosition: 15))
+        state = viewModel.viewState
+        XCTAssertEqual(state.heroText, "Second cue")
+        XCTAssertEqual(state.activeCueTag, .build)
     }
 }
