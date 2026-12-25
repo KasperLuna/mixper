@@ -2382,12 +2382,17 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
 
     func confirmLiveExitConfirmation() {
         guard let action = pendingLiveExitConfirmation else { return }
+        confirmLiveExit(action)
+    }
+
+    func confirmLiveExit(_ action: LiveExitAction) {
         pendingLiveExitConfirmation = nil
         executeLiveExit(action)
     }
 
     func cancelLiveExitConfirmation() {
         pendingLiveExitConfirmation = nil
+        liveViewModel?.cancelUnlockHold()
     }
 
     private func executeLiveExit(_ action: LiveExitAction) {

@@ -597,6 +597,7 @@ final class LiveViewModel: ObservableObject {
     /// session. Idempotent so a complete banner dismissed twice cannot
     /// double-release.
     func deactivate() {
+        cancelUnlockHold()
         lockScrub()
         if activated {
             captureCurrentPosition()

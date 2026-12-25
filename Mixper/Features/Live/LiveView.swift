@@ -639,7 +639,8 @@ struct LiveView: View {
     private func tracklistRow(_ row: LiveTracklistRow) -> some View {
         LiveHoldToJumpRow(
             canJump: viewModel.canJump(to: row.id),
-            onJump: { viewModel.jump(to: row.id) }
+            onJump: { viewModel.jump(to: row.id) },
+            showsHoldLabel: !row.isCurrent
         ) {
             tracklistRowContent(row)
         }
@@ -1049,6 +1050,7 @@ private struct LiveHoldMicroLabel: View {
 private struct LiveHoldToJumpRow<Content: View>: View {
     let canJump: Bool
     let onJump: () -> Void
+    var showsHoldLabel: Bool = true
     @ViewBuilder let content: () -> Content
 
     @State private var gesture = LiveHoldGestureState()
@@ -1093,7 +1095,7 @@ private struct LiveHoldToJumpRow<Content: View>: View {
     private var rowBody: some View {
         content()
             .overlay(alignment: .bottomTrailing) {
-                if canJump && gesture.progress <= 0 {
+                if canJump && showsHoldLabel && gesture.progress <= 0 {
                     Text("Hold to jump")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(LivePalette.muted)

@@ -81,9 +81,9 @@ struct PlaylistWorkspaceView: View {
             ),
             titleVisibility: .visible,
             presenting: viewModel.pendingLiveExitConfirmation
-        ) { _ in
+        ) { action in
             Button("Exit Live", role: .destructive) {
-                viewModel.confirmLiveExitConfirmation()
+                viewModel.confirmLiveExit(action)
             }
             Button("Stay in Live", role: .cancel) {
                 viewModel.cancelLiveExitConfirmation()

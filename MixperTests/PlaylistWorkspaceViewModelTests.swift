@@ -39,6 +39,17 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         func currentOutput() -> LiveOutputInfo { info }
     }
 
+    private final class RecoveryFakeClock: RecoveryClock {
+        var now = Date(timeIntervalSinceReferenceDate: 0)
+        func startTicking(every interval: TimeInterval, _ tick: @escaping () -> Void) {}
+        func stopTicking() {}
+    }
+
+    private final class SilentSleep: LiveSleepAsserting {
+        func begin() {}
+        func end() {}
+    }
+
     private struct Environment {
         let store: LibraryStore
         let importer: Importer
@@ -155,6 +166,7 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         environment: Environment,
         engine: PlaybackControlling? = nil,
         analysisMonitor: AnalysisMonitor? = nil,
+        liveSessionFactory: LiveSessionFactory? = nil,
         outputProvider: LiveOutputProviding = SystemOutputDeviceProvider()
     ) -> PlaylistWorkspaceViewModel {
         PlaylistWorkspaceViewModel(
@@ -164,13 +176,15 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
             playlistRepository: environment.playlistRepository,
             analysisMonitor: analysisMonitor,
             playbackEngine: engine ?? PlaybackEngine(),
+            liveSessionFactory: liveSessionFactory,
             outputProvider: outputProvider
         )
     }
 
     private func makeSingleEntryLiveWorkspace(
         in environment: Environment,
-        engine: WorkspaceFakeEngine = WorkspaceFakeEngine()
+        engine: WorkspaceFakeEngine = WorkspaceFakeEngine(),
+        liveSessionFactory: LiveSessionFactory? = nil
     ) throws -> (
         vm: PlaylistWorkspaceViewModel,
         entry: PlaylistEntry,
@@ -188,7 +202,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         let vm = makeViewModel(
             playlistID: playlist.id,
             environment: environment,
-            engine: engine
+            engine: engine,
+            liveSessionFactory: liveSessionFactory
         )
         return (vm, entry, engine)
     }
@@ -1231,6 +1246,10 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         live.resume()
         XCTAssertEqual(live.state, .playing)
         XCTAssertEqual(engine.playCount, 1)
+        live.noteManualScroll()
+        live.toggleScrubUnlock()
+        XCTAssertFalse(live.autoFollowActive)
+        XCTAssertTrue(live.isScrubUnlocked)
         let pauseCount = engine.pauseCount
 
         vm.requestLiveExit(.returnToEdit)
@@ -1240,6 +1259,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(live.state, .playing, "a pending confirmation must not stop playback")
         XCTAssertEqual(engine.playCount, 1)
         XCTAssertEqual(engine.pauseCount, pauseCount)
+        XCTAssertFalse(live.autoFollowActive)
+        XCTAssertTrue(live.isScrubUnlocked)
 
         vm.cancelLiveExitConfirmation()
 
@@ -1248,6 +1269,63 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(live.state, .playing, "cancel leaves playback running")
         XCTAssertEqual(engine.playCount, 1)
         XCTAssertEqual(engine.pauseCount, pauseCount)
+        XCTAssertFalse(live.autoFollowActive, "cancel must not deactivate the Live session")
+        XCTAssertTrue(live.isScrubUnlocked, "cancel must not deactivate the Live session")
+    }
+
+    func testCancelLiveExitRestoresIdleUnlockProgressWithoutChangingPlayback() throws {
+        let env = try makeEnvironment()
+        let engine = WorkspaceFakeEngine()
+        let clock = RecoveryFakeClock()
+        let journal = PlaybackJournal(store: env.store, assertOnError: false)
+        let output = FakeOutputProvider(info: LiveOutputInfo(name: "Test", kind: .wired))
+        let factory: LiveSessionFactory = { plan in
+            let controller = RecoveryController(
+                engine: engine,
+                journal: journal,
+                clock: clock,
+                outputName: { output.currentOutput().name }
+            )
+            return LiveViewModel(
+                controller: controller,
+                engine: engine,
+                playlistID: plan.playlistID,
+                program: plan.program,
+                info: plan.info,
+                outputProvider: output,
+                sleep: SilentSleep(),
+                now: { clock.now }
+            )
+        }
+        let fixture = try makeSingleEntryLiveWorkspace(
+            in: env,
+            engine: engine,
+            liveSessionFactory: factory
+        )
+        let vm = fixture.vm
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+        XCTAssertEqual(live.state, .playing)
+        let pauseCount = engine.pauseCount
+        let playCount = engine.playCount
+
+        live.beginUnlockHold()
+        clock.now = clock.now.addingTimeInterval(1.3)
+        XCTAssertTrue(live.continueUnlockHold())
+        XCTAssertEqual(live.unlockProgress, 1)
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .returnToEdit)
+        XCTAssertEqual(live.state, .playing)
+
+        vm.cancelLiveExitConfirmation()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(live.unlockProgress, 0)
+        XCTAssertFalse(live.isUnlocking)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
+        XCTAssertEqual(engine.pauseCount, pauseCount)
+        XCTAssertEqual(engine.playCount, playCount)
     }
 
     func testConfirmingReturnToEditWhilePlayingReturnsToEdit() throws {
@@ -1309,6 +1387,53 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
 
         XCTAssertNil(vm.pendingLiveExitConfirmation)
         XCTAssertEqual(vm.mode, .edit)
+    }
+
+    func testReadyPausedCloseWorkspaceExitsWithoutConfirmation() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        var closeCount = 0
+        vm.onRequestCloseWorkspace = { closeCount += 1 }
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        XCTAssertEqual(live.viewState.banner.kind, .readyPaused)
+        let pauseCount = fixture.engine.pauseCount
+        let playCount = fixture.engine.playCount
+
+        vm.requestLiveExit(.closeWorkspace)
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(closeCount, 1)
+        XCTAssertEqual(fixture.engine.pauseCount, pauseCount)
+        XCTAssertEqual(fixture.engine.playCount, playCount)
+    }
+
+    func testPreflightDismissAndContinueClearPendingLiveExit() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+
+        vm.requestLiveExit(.returnToEdit)
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .returnToEdit)
+
+        vm.dismissPreflightDialog()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
+
+        vm.requestLiveExit(.closeWorkspace)
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .closeWorkspace)
+
+        vm.continueWithoutUnavailable()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
     }
 
     func testCompleteSessionExitsWithoutConfirmation() throws {

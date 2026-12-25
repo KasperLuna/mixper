@@ -1120,6 +1120,40 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(viewModel.state, .playing)
     }
 
+    func testDeactivateResetsUnlockHoldProgressWithoutChangingPlayback() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let clock = TestClock()
+        let track = makeTrack(durationSeconds: 60)
+        let entry = makeEntry(playlistID: playlistID, trackID: track.id, position: 0)
+        let program = buildProgram(entries: [entry], tracks: [track])
+        let viewModel = makeViewModel(
+            program: program,
+            engine: engine,
+            journal: journal,
+            clock: clock
+        )
+        viewModel.beginLive()
+        viewModel.resume()
+        XCTAssertEqual(viewModel.state, .playing)
+        let playCount = engine.playCount
+        let pauseCount = engine.pauseCount
+
+        viewModel.beginUnlockHold()
+        clock.now = clock.now.addingTimeInterval(1.3)
+        XCTAssertTrue(viewModel.continueUnlockHold())
+        XCTAssertEqual(viewModel.unlockProgress, 1)
+        XCTAssertFalse(viewModel.isUnlocking)
+
+        viewModel.deactivate()
+
+        XCTAssertEqual(viewModel.unlockProgress, 0)
+        XCTAssertFalse(viewModel.isUnlocking)
+        XCTAssertEqual(viewModel.state, .playing)
+        XCTAssertEqual(engine.playCount, playCount)
+        XCTAssertEqual(engine.pauseCount, pauseCount)
+    }
+
     func testCompleteStaysTerminalAcrossDeactivateAndReentry() throws {
         let engine = FakeEngine()
         let journal = try makeJournal()
