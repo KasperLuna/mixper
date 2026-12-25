@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 
 // MARK: - Errors
 
@@ -50,7 +51,8 @@ enum GainPolicy {
 
 // MARK: - Analyzer
 
-/// Streaming ITU-R BS.1770-5 loudness + true-peak measurement in pure Swift.
+/// Streaming ITU-R BS.1770-5 loudness + true-peak measurement in Swift,
+/// with Accelerate vDSP for the true-peak convolution.
 ///
 /// ## Loudness
 /// - **K-weighting:** a high-shelf pre-filter followed by an RLB high-pass. The
@@ -76,9 +78,9 @@ enum GainPolicy {
 /// margin absorbs.
 ///
 /// ## Streaming
-/// State is bounded: per-channel biquads, a 33-float true-peak delay line per
-/// channel, four rolling hop-segment energies, and one `Double` per gated block
-/// (10/s). No per-track PCM is retained.
+/// State is bounded: per-channel biquads, the last 32 zero-stuffed true-peak
+/// samples per channel, four rolling hop-segment energies, and one `Double`
+/// per gated block (10/s). No per-track PCM is retained.
 ///
 /// ## Silence / short input
 /// A track with no block above the absolute gate (digital silence, or shorter
@@ -111,6 +113,9 @@ final class LoudnessAnalyzer: LoudnessMeasuring {
         }
         return taps
     }()
+    private static let truePeakTapsReversed: [Float] = {
+        Array(LoudnessAnalyzer.truePeakTaps.reversed())
+    }()
 
     private var sampleRate: Double = 0
     private var channelCount = 0
@@ -126,8 +131,7 @@ final class LoudnessAnalyzer: LoudnessMeasuring {
     private var recentSegments: [Double] = []
     private var gatedBlockEnergies: [Double] = []
 
-    private var truePeakDelay: [Float] = []
-    private var truePeakPointer: [Int] = []
+    private var truePeakHistory: [[Float]] = []
     private var maxTruePeak: Float = 0
 
     init() {}
@@ -152,13 +156,17 @@ final class LoudnessAnalyzer: LoudnessMeasuring {
         let frames = Int(pcm.frameLength)
         guard frames > 0 else { return }
 
+        for channel in 0..<channelCount {
+            let samples = UnsafeBufferPointer(start: channelData[channel], count: frames)
+            processTruePeak(samples: samples, channel: channel)
+        }
+
         for frame in 0..<frames {
             var energy = 0.0
             for channel in 0..<channelCount {
                 let raw = Double(channelData[channel][frame])
                 let weighted = highPassFilters[channel].process(shelfFilters[channel].process(raw))
                 energy += weighted * weighted
-                pushTruePeakSample(Float(raw), channel: channel)
             }
             currentSegmentEnergy += energy
             framesInSegment += 1
@@ -214,9 +222,11 @@ final class LoudnessAnalyzer: LoudnessMeasuring {
             repeating: Biquad(coefficients: coefficients.highPass),
             count: channelCount
         )
-        let taps = Self.truePeakTaps.count
-        truePeakDelay = [Float](repeating: 0, count: channelCount * taps)
-        truePeakPointer = [Int](repeating: 0, count: channelCount)
+        let historyCount = Self.truePeakTaps.count - 1
+        truePeakHistory = Array(
+            repeating: [Float](repeating: 0, count: historyCount),
+            count: channelCount
+        )
     }
 
     // MARK: - Block accumulation
@@ -243,45 +253,69 @@ final class LoudnessAnalyzer: LoudnessMeasuring {
 
     // MARK: - True peak
 
-    /// Zero-stuff by the interpolation factor: one real sample followed by
-    /// `L−1` zeros, as the windowed-sinc low-pass expects.
-    /// honey: full-tap FIR per upsampled phase (costlier than polyphase), fine
-    /// for offline ingest; switch to polyphase branches if analysis time matters.
-    private func pushTruePeakSample(_ value: Float, channel: Int) {
-        pushTruePeak(value, channel: channel)
-        for _ in 1..<Self.interpolationFactor {
-            pushTruePeak(0, channel: channel)
+    /// Zero-stuff by the interpolation factor (one real sample followed by
+    /// `L−1` zeros), convolve with the windowed-sinc kernel using Accelerate,
+    /// and retain the last kernel-length zero-stuffed samples so chunk
+    /// boundaries produce the same result as one continuous pass.
+    private func processTruePeak(samples: [Float], channel: Int) {
+        let frames = samples.count
+        guard frames > 0 else { return }
+        let zeroCount = frames * Self.interpolationFactor
+        var zeroStuffed = [Float](repeating: 0, count: zeroCount)
+        for frame in 0..<frames {
+            zeroStuffed[frame * Self.interpolationFactor] = samples[frame]
         }
+        processZeroStuffed(&zeroStuffed, channel: channel)
     }
 
-    private func pushTruePeak(_ value: Float, channel: Int) {
-        let taps = Self.truePeakTaps
-        let count = taps.count
-        let base = channel * count
-        let pointer = truePeakPointer[channel]
-        truePeakDelay[base + pointer] = value
-
-        var accumulated: Float = 0
-        var index = pointer
-        for tap in taps {
-            accumulated += truePeakDelay[base + index] * tap
-            index -= 1
-            if index < 0 { index += count }
+    private func processTruePeak(samples: UnsafeBufferPointer<Float>, channel: Int) {
+        let frames = samples.count
+        guard frames > 0 else { return }
+        let zeroCount = frames * Self.interpolationFactor
+        var zeroStuffed = [Float](repeating: 0, count: zeroCount)
+        for frame in 0..<frames {
+            zeroStuffed[frame * Self.interpolationFactor] = samples[frame]
         }
-        let magnitude = abs(accumulated)
-        if magnitude > maxTruePeak { maxTruePeak = magnitude }
+        processZeroStuffed(&zeroStuffed, channel: channel)
+    }
 
-        var next = pointer + 1
-        if next >= count { next = 0 }
-        truePeakPointer[channel] = next
+    private func processZeroStuffed(_ zeroStuffed: inout [Float], channel: Int) {
+        let tapsCount = Self.truePeakTaps.count
+        let historyCount = tapsCount - 1
+        let outputCount = zeroStuffed.count
+        guard outputCount > 0 else { return }
+
+        var extended = [Float]()
+        extended.reserveCapacity(historyCount + outputCount)
+        extended.append(contentsOf: truePeakHistory[channel])
+        extended.append(contentsOf: zeroStuffed)
+
+        var output = [Float](repeating: 0, count: outputCount)
+        let taps = Self.truePeakTapsReversed
+        vDSP_conv(
+            extended,
+            1,
+            taps,
+            1,
+            &output,
+            1,
+            vDSP_Length(outputCount),
+            vDSP_Length(tapsCount)
+        )
+        var chunkMax: Float = 0
+        vDSP_maxmgv(output, 1, &chunkMax, vDSP_Length(outputCount))
+        if chunkMax > maxTruePeak { maxTruePeak = chunkMax }
+
+        let suffixStart = extended.count - historyCount
+        truePeakHistory[channel] = Array(extended[suffixStart...])
     }
 
     private func flushTruePeak() {
-        let taps = Self.truePeakTaps.count
-        for _ in 0..<taps {
-            for channel in 0..<channelCount {
-                pushTruePeak(0, channel: channel)
-            }
+        let zeroFrames = (Self.truePeakTaps.count + Self.interpolationFactor - 1)
+            / Self.interpolationFactor
+        let zeros = [Float](repeating: 0, count: zeroFrames)
+        for channel in 0..<channelCount {
+            processTruePeak(samples: zeros, channel: channel)
         }
     }
 

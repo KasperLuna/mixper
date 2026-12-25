@@ -32,16 +32,16 @@ macOS 14+, arm64, bundle id `com.kasperluna.FitnessPlaylistApp`.
 
 ## Acceptance status
 
-**Not yet achieved.** The automated suite (330 tests) is green via `swift test`
-and `xcodebuild test` on macOS 27.0.1 / Xcode 27.3 (2026-12-25). The manual
-redesign UX/audio checklist in `docs/acceptance-checklist.md` has **not** been
-executed; no manual visual, gesture, or audible verification is claimed. Still
-pending: that manual pass, the two instructor calibration sessions (BPM ground
-truth, live rehearsal), the ONNX Runtime / BeatThis! wiring spike, and the
-Sparkle-vs-custom-updater spike. The runbooks, session record tables, and the
-BPM measurement script (`docs/acceptance/measure-bpm.js`) are in
-`docs/acceptance-checklist.md`. **No class-critical use before every box there
-passes.**
+**Not yet achieved.** The automated suite is green via `swift test` and
+`xcodebuild test` on macOS 27.0.1 / Xcode 27.3 (2026-12-25); ONNX Runtime 1.24.2
+with bundled BeatThis! `small0`/`final0` models is wired. The manual redesign
+UX/audio checklist in `docs/acceptance-checklist.md` has **not** been executed;
+no manual visual, gesture, or audible verification is claimed. Still pending:
+that manual pass, the two instructor calibration sessions (BPM ground truth,
+live rehearsal), and the Sparkle-vs-custom-updater spike. The runbooks, session
+record tables, and the BPM measurement script (`docs/acceptance/measure-bpm.js`)
+are in `docs/acceptance-checklist.md`. **No class-critical use before every box
+there passes.**
 
 ## Pinned versions
 
@@ -51,13 +51,18 @@ passes.**
 | Swift | Apple Swift 6.4.4 (`swiftlang-6.4.4.3.6`); app/tests build in Swift 5 language mode |
 | GRDB | 7.12.1 (revision `ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d`; `Package.resolved` committed) |
 | SQLite | macOS 27.3 SDK libsqlite3 3.54.0 (≥ 3.51.3, WAL-reset fix present) |
-| ONNX Runtime | **not vendored** — arm64 wiring at Mac step (Task 6 spike) |
-| BeatThis! models | `small0` / `final0` — weights **not vendored**; wired at Mac step |
-| Loudness | pure-Swift BS.1770 (`bs1770-swift-v1`); libebur128 **not vendored** (revisit only if true-peak parity fails at Mac step) |
+| ONNX Runtime | 1.24.2 via `w20labs/onnxruntime-swift-package-manager` (exact pin; revision `9366a7c8120c9db8d03c645d0737a28cc138d466`) |
+| BeatThis! models | `small0` / `final0` + fixed `logmel`, bundled in `FitnessPlaylistApp/Resources/Models`; MIT (CPJKU BeatThis!, converted by `nilsbc/beat-this-onnx`); hashes in `Resources/Models/SHA256SUMS` |
+| Loudness | BS.1770 Swift (`bs1770-swift-v1`) with Accelerate vDSP true-peak convolution; libebur128 **not vendored** (revisit only if true-peak parity fails at Mac step) |
+
+Model file SHA-256 pins:
+- `beat_this_small0.onnx`: `53fda6e96afae7f44d898fa5f020272eda967a92839306bf7a3d0898fb8a0d9a`
+- `beat_this_final0.onnx`: `a7e2c68b27f9db6a73416017f784ea8551a01373f4955a98db018827760c4a14`
+- `logmel.onnx`: `f5afa499f5a42b05ea89a214561170cd4b76f92d67d3227f7c9833e8d79bbb43`
 
 Analyzer version tokens are recorded per analysis row exactly as the code emits
-them: `beatthis-small0-ort-TBD-at-Mac-step` (runtime token is filled at the Mac
-step) and `bs1770-swift-v1`. No invented exact versions.
+them: `beatthis-small0+final0-ort-1.24.2+bs1770-swift-v1` (queue composition)
+and `bs1770-swift-v1`.
 
 ## Persistence
 

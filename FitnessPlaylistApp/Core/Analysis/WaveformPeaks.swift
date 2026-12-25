@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 import GRDB
 
 /// Waveform peak cache helpers.
@@ -106,24 +107,44 @@ extension WaveformPeaks {
             guard frameLength > 0 else { return }
             let channelCount = max(Int(buffer.format.channelCount), 1)
 
-            for frame in 0..<frameLength {
-                let bucket = bucketIndex(forFrame: totalFrames + Int64(frame))
+            var mono = Array(UnsafeBufferPointer(start: channels[0], count: frameLength))
+            if channelCount > 1 {
+                let count = vDSP_Length(frameLength)
+                for channel in 1..<channelCount {
+                    vDSP_vadd(mono, 1, channels[channel], 1, &mono, 1, count)
+                }
+                var scale = 1 / Float(channelCount)
+                vDSP_vsmul(mono, 1, &scale, &mono, 1, count)
+            }
+
+            var offset = 0
+            while offset < frameLength {
+                let globalFrame = totalFrames + Int64(offset)
+                let bucket = bucketIndex(forFrame: globalFrame)
                 advance(to: bucket)
 
-                var sum: Float = 0
-                for channel in 0..<channelCount {
-                    sum += channels[channel][frame]
-                }
-                let value = sum / Float(channelCount)
+                let nextBucketFrame = Int64(
+                    (Double(bucket + 1) * sampleRate / Double(resolvedPeaksPerSecond)).rounded(.up)
+                )
+                let remainingInBucket = max(1, Int(nextBucketFrame - globalFrame))
+                let count = min(frameLength - offset, remainingInBucket)
 
+                var chunkMinimum: Float = 0
+                var chunkMaximum: Float = 0
+                mono.withUnsafeBufferPointer { buffer in
+                    guard let base = buffer.baseAddress else { return }
+                    vDSP_minv(base + offset, 1, &chunkMinimum, vDSP_Length(count))
+                    vDSP_maxv(base + offset, 1, &chunkMaximum, vDSP_Length(count))
+                }
                 if currentBucketHasSamples {
-                    currentMinimum = min(currentMinimum, value)
-                    currentMaximum = max(currentMaximum, value)
+                    currentMinimum = min(currentMinimum, chunkMinimum)
+                    currentMaximum = max(currentMaximum, chunkMaximum)
                 } else {
-                    currentMinimum = value
-                    currentMaximum = value
+                    currentMinimum = chunkMinimum
+                    currentMaximum = chunkMaximum
                     currentBucketHasSamples = true
                 }
+                offset += count
             }
             totalFrames += Int64(frameLength)
         }

@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 
 // MARK: - Inference seam
 
@@ -24,10 +25,13 @@ protocol BeatInferenceEngine {
 }
 
 enum BeatInferenceError: Error, Equatable {
-    /// The ONNX Runtime engine is not wired into this build yet (see
-    /// `BeatThisONNXEngine`). Named so the queue reports a precise cause and
-    /// never a fabricated analysis.
-    case unavailableOnThisBuild
+    /// A bundled ONNX model resource could not be found.
+    case modelUnavailable(String)
+    /// Input audio could not be prepared for inference.
+    case invalidInput(reason: String)
+    /// ONNX Runtime failed while running a model.
+    case inferenceFailed(String)
+    /// The model returned an unexpected or invalid tensor.
     case invalidModelOutput(reason: String)
 }
 
@@ -50,10 +54,11 @@ enum BPMDetectorError: Error, Equatable {
 /// of audio (~53 MB for a 5-minute track). The queue decodes one track at a
 /// time, so this is bounded per track and released when the detector is.
 final class BeatThisBPMDetector: BPMDetecting {
-    /// Pinned model identity. The runtime token stays `TBD-at-Mac-step` until
-    /// the ONNX Runtime build is vendored and its version recorded; the queue
-    /// persists this per result row so a later model/runtime pin reanalyzes.
-    var analyzerVersion: String { "beatthis-small0-ort-TBD-at-Mac-step" }
+    /// Pinned model identity. The ONNX Runtime version is part of the cache
+    /// key so a runtime/model change invalidates prior analysis.
+    var analyzerVersion: String {
+        "beatthis-small0+final0-ort-\(BeatThisONNXEngine.runtimeVersion)"
+    }
 
     private let engine: BeatInferenceEngine
     private let usesFinalOnLowConfidence: Bool
@@ -140,20 +145,14 @@ final class BeatThisBPMDetector: BPMDetecting {
         let frames = Int(buffer.frameLength)
         guard frames > 0 else { return [] }
         let channelCount = max(Int(buffer.format.channelCount), 1)
-        if channelCount == 1 {
-            return Array(UnsafeBufferPointer(start: channels[0], count: frames))
+        var mono = Array(UnsafeBufferPointer(start: channels[0], count: frames))
+        guard channelCount > 1 else { return mono }
+        let count = vDSP_Length(frames)
+        for channel in 1..<channelCount {
+            vDSP_vadd(mono, 1, channels[channel], 1, &mono, 1, count)
         }
-        var mono = [Float](repeating: 0, count: frames)
-        for channel in 0..<channelCount {
-            let source = channels[channel]
-            for frame in 0..<frames {
-                mono[frame] += source[frame]
-            }
-        }
-        let scale = 1 / Float(channelCount)
-        for frame in 0..<frames {
-            mono[frame] *= scale
-        }
+        var scale = 1 / Float(channelCount)
+        vDSP_vsmul(mono, 1, &scale, &mono, 1, count)
         return mono
     }
 }
@@ -292,13 +291,14 @@ enum OctaveAmbiguity {
         let frameCount = samples.count / hop
         guard frameCount >= 2 else { return [] }
         var energy = [Float](repeating: 0, count: frameCount)
-        for frame in 0..<frameCount {
-            var sum: Float = 0
-            let start = frame * hop
-            for index in start..<(start + hop) {
-                sum += samples[index] * samples[index]
+        let hopCount = vDSP_Length(hop)
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for frame in 0..<frameCount {
+                var sum: Float = 0
+                vDSP_svesq(base + frame * hop, 1, &sum, hopCount)
+                energy[frame] = sum
             }
-            energy[frame] = sum
         }
         var onset = [Float](repeating: 0, count: frameCount)
         for frame in 1..<frameCount {

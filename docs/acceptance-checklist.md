@@ -1,13 +1,14 @@
 # Acceptance checklist — Fitness Playlist App redesign
 
 **Status: AUTOMATED SUITE GREEN; MANUAL REDESIGN PASS, INSTRUCTOR SESSIONS, AND
-MAC SPIKES NOT YET EXECUTED.** Automated verification ran on macOS 27.0.1 /
-Xcode 27.3 on 2026-12-25: `swift test` and
+REMAINING MAC SPIKES NOT YET EXECUTED.** Automated verification ran on macOS
+27.0.1 / Xcode 27.3 on 2026-12-25: `swift test` and
 `xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`
-→ 330 tests, 0 failures. No manual visual, gesture, or audible verification of
-the redesign has been performed. The two instructor calibration sessions below
-have never happened. **Do not claim acceptance until every box on this page is
-checked on the Mac and both sessions are recorded.**
+→ 334 tests, 0 failures. ONNX Runtime 1.24.2 + BeatThis! `small0`/`final0` are
+wired. No manual visual, gesture, or audible verification of the redesign has
+been performed. The two instructor calibration sessions below have never
+happened. **Do not claim acceptance until every box on this page is checked on
+the Mac and both sessions are recorded.**
 
 An acceptance "pass" requires all three parts:
 
@@ -233,10 +234,13 @@ Signed: ____________________  Date: __________  Mac/OS: __________  PA/room: ___
 Tick each after verifying on the Mac. These are named doubts carried from the
 task reviews; none are proven by automated tests alone.
 
-- ☐ Full test run: whole `FitnessPlaylistAppTests` suite green on Mac under both
-  `swift test` and `xcodebuild test`.
-- ☐ ONNX Runtime wiring spike: vendor runtime/model, confirm `small0`/`final0`
-  shapes/IO, and record model parity on synthetic clicks + her tracks.
+- ☑ Full test run: whole `FitnessPlaylistAppTests` suite green on Mac under both
+  `swift test` and `xcodebuild test` (334 tests, 0 failures each, 2026-12-25).
+- ☑ ONNX Runtime wiring spike: ONNX Runtime 1.24.2 (arm64) + bundled
+  `small0`/`final0`/`logmel` models (hashes in
+  `FitnessPlaylistApp/Resources/Models/SHA256SUMS`); synthetic 120 BPM clicks
+  pass both models, and a real 2:48 stereo FLAC (`Jetta`) analyzed to 115.38 BPM
+  high confidence, −10.20 LUFS, −0.04 dBTP in ~13 s on Debug.
 - ☐ Sparkle spike decision: signature continuity under ad-hoc signing, quarantine
   behavior of app-delivered updates, rollback swap; record keep-custom vs switch.
 - ☐ Pure-Swift true-peak parity spot-check against known reference files, if

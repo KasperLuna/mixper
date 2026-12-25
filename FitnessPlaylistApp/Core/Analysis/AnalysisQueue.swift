@@ -187,7 +187,7 @@ final class AnalysisQueue {
 
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
-        queue.qualityOfService = .background
+        queue.qualityOfService = .userInitiated
         queue.name = "FitnessPlaylist.AnalysisQueue"
         self.operationQueue = queue
     }

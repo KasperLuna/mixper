@@ -300,14 +300,79 @@ final class BPMTests: XCTestCase {
         XCTAssertEqual(stored.bpmState, .measured(confidence: .high))
     }
 
-    func testUnavailableEngineSurfacesNamedError() {
-        let detector = BeatThisBPMDetector(engine: BeatThisONNXEngine())
-        let buffers = (try? synthesizeClicks(at: [], duration: 1.0)) ?? []
+    func testMissingModelResourcesSurfaceNamedError() throws {
+        let missingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("missing-beat-models-\(UUID().uuidString)", isDirectory: true)
+        let detector = BeatThisBPMDetector(
+            engine: BeatThisONNXEngine(modelDirectory: missingDirectory)
+        )
+        let buffers = try synthesizeClicks(at: [], duration: 1.0)
         for buffer in buffers {
             XCTAssertNoThrow(try detector.consume(pcm: buffer, sampleRate: sampleRate))
         }
         XCTAssertThrowsError(try detector.finish()) { error in
-            XCTAssertEqual(error as? BeatInferenceError, .unavailableOnThisBuild)
+            guard case .modelUnavailable? = error as? BeatInferenceError else {
+                XCTFail("expected modelUnavailable, got \(error)")
+                return
+            }
         }
+    }
+
+    func testAnalyzerVersionPinsModelsAndRuntime() {
+        let detector = BeatThisBPMDetector(engine: FixedGridEngine(small: []))
+        XCTAssertEqual(
+            detector.analyzerVersion,
+            "beatthis-small0+final0-ort-1.24.2"
+        )
+    }
+
+    func testONNXEngineReturnsBeatsForSmallAndFinalModels() throws {
+        let grid = clickGrid(bpm: 120, beats: 12, firstTime: 0.5)
+        let buffers = try synthesizeClicks(
+            at: grid.map(\.timeSeconds),
+            duration: 8.0
+        )
+        let samples = try XCTUnwrap(monoSamples(from: buffers))
+        let engine = BeatThisONNXEngine()
+
+        for model in [BeatModel.small0, .final0] {
+            let beats = try engine.infer(
+                BeatInferenceRequest(samples: samples, sampleRate: sampleRate, model: model)
+            )
+            XCTAssertGreaterThanOrEqual(beats.count, 8, "\(model) should emit a beat grid")
+            XCTAssertEqual(
+                BeatGrid.medianBPM(beats: beats),
+                120,
+                accuracy: 2.0,
+                "\(model) should track the 120 BPM click grid"
+            )
+        }
+    }
+
+    func testONNXEngineFeedsRealDetectorEndToEnd() throws {
+        let grid = clickGrid(bpm: 120, beats: 12, firstTime: 0.5)
+        let buffers = try synthesizeClicks(
+            at: grid.map(\.timeSeconds),
+            duration: 8.0
+        )
+        let detector = BeatThisBPMDetector(
+            engine: BeatThisONNXEngine(),
+            usesFinalOnLowConfidence: false
+        )
+
+        let result = try run(detector, buffers: buffers, sampleRate: sampleRate)
+
+        XCTAssertEqual(result.bpmDetected, 120, accuracy: 2.0)
+        XCTAssertGreaterThanOrEqual(result.beats.count, 8)
+    }
+
+    private func monoSamples(from buffers: [AVAudioPCMBuffer]) -> [Float]? {
+        var samples: [Float] = []
+        for buffer in buffers {
+            guard let channel = buffer.floatChannelData?[0] else { return nil }
+            let count = Int(buffer.frameLength)
+            samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: count))
+        }
+        return samples
     }
 }

@@ -123,6 +123,31 @@ final class LoudnessTests: XCTestCase {
         XCTAssertEqual(result.truePeakDBTP, expectedTruePeakDBTP, accuracy: 0.5)
     }
 
+    func testTruePeakConsistentAcrossChunkBoundaries() throws {
+        let sampleRate = 48_000.0
+        let sample: (Int) -> Float = { frame in
+            let t = Double(frame) / sampleRate
+            return Float(0.4 * sin(2 * .pi * 997 * t) + 0.2 * sin(2 * .pi * 8_000 * t))
+        }
+        var results: [LoudnessResult] = []
+        for chunkFrames in [AVAudioFrameCount(4_096), AVAudioFrameCount(257)] {
+            let analyzer = LoudnessAnalyzer()
+            let buffers = try monoBuffers(
+                sampleRate: sampleRate,
+                seconds: 0.75,
+                chunkFrames: chunkFrames,
+                sample: sample
+            )
+            for buffer in buffers {
+                try analyzer.consume(pcm: buffer, sampleRate: sampleRate)
+            }
+            results.append(try analyzer.finish())
+        }
+
+        XCTAssertEqual(results[0].truePeakDBTP, results[1].truePeakDBTP, accuracy: 1e-6)
+        XCTAssertEqual(results[0].integratedLUFS, results[1].integratedLUFS, accuracy: 1e-6)
+    }
+
     // MARK: - Queue wiring: silence persists unity gain, never NaN
 
     func testSilentTrackPersistsUnityGainWithoutNaN() throws {
