@@ -329,7 +329,7 @@ final class UpdaterTests: XCTestCase {
             downloader: FakeDownloader(fileURL: archiveURL),
             extractor: extractor,
             relauncher: FakeRelauncher(),
-            publicKeyBase64: nil
+            publicKeyBase64: AppUpdater.placeholderPublicKey
         )
 
         do {
@@ -341,7 +341,8 @@ final class UpdaterTests: XCTestCase {
 
         XCTAssertEqual(try marker(in: appURL), "current-1.0")
         XCTAssertEqual(extractor.callCount, 0)
-        XCTAssertEqual(AppUpdater.productionPublicKey, "REPLACE_AT_MAC_STEP")
+        XCTAssertNotEqual(AppUpdater.productionPublicKey, AppUpdater.placeholderPublicKey)
+        XCTAssertEqual(Data(base64Encoded: AppUpdater.productionPublicKey)?.count, 32)
     }
 
     func testPreviousVersionCollisionIsANamedErrorAndDoesNotOverwrite() async throws {

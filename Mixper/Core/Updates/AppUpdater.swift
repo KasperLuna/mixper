@@ -61,10 +61,10 @@ protocol UpdateRelaunching {
 
 // MARK: - Production seams
 
-/// PLACEHOLDER values: fill these at Mac release setup. Never guess a real repo.
+/// GitHub Releases feed for the public app repository.
 final class GitHubReleaseFeedProvider: ReleaseFeedProviding {
-    static let owner = "PLACEHOLDER_OWNER"
-    static let repo = "PLACEHOLDER_REPO"
+    static let owner = "KasperLuna"
+    static let repo = "mixper"
     static let appcastAssetName = "appcast.json"
 
     private struct GitHubRelease: Decodable {
@@ -191,9 +191,11 @@ final class AppUpdater {
     /// manual check still proceeds.
     static let freezeDefaultsKey = "Mixper.updatesFrozen"
 
-    /// REPLACE_AT_MAC_STEP with the base64 raw Ed25519 public key generated at
-    /// release setup. The placeholder (or any non-32-byte key) fails closed.
-    static let productionPublicKey = "REPLACE_AT_MAC_STEP"
+    /// Base64 raw Ed25519 public key for the release signing key held outside
+    /// the repository (`~/.config/mixper/release-ed25519.key`). A placeholder
+    /// or any non-32-byte key fails closed.
+    static let placeholderPublicKey = "REPLACE_AT_MAC_STEP"
+    static let productionPublicKey = "ipPyqMGf7vn2VWFWqb/dlN8NGejCEFE0W04Vr/mv6l4="
 
     static let previousVersionsDirectoryName = "PreviousVersions"
     static let relaunchTerminateDelay: TimeInterval = 0.5
@@ -364,7 +366,7 @@ final class AppUpdater {
         feed: ReleaseFeed,
         publicKeyBase64: String
     ) throws {
-        guard publicKeyBase64 != productionPublicKey,
+        guard publicKeyBase64 != AppUpdater.placeholderPublicKey,
               let keyData = Data(base64Encoded: publicKeyBase64),
               keyData.count == 32 else {
             throw AppUpdaterError.unconfiguredKey
