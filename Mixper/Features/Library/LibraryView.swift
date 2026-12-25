@@ -68,9 +68,11 @@ struct LibraryTrackDragPayload: Codable, Equatable, Transferable {
 /// right-click actions.
 struct LibraryView: View {
     @ObservedObject var viewModel: LibraryViewModel
+    let onImportAudio: () -> Void
 
     @State private var showingSourceFolders = false
     @State private var showingDownloadSheet = false
+    @State private var showingDownloadFolderPrerequisite = false
     @State private var autoUpdateTools = false
     @State private var showingAnalysisQueue = false
     @State private var isDropTargeted = false
@@ -104,12 +106,15 @@ struct LibraryView: View {
                 Group {
                     if viewModel.rows.isEmpty {
                         emptyState
-                    } else if viewModel.visibleRows.isEmpty,
-                              viewModel.folderFilter == .deleted {
-                        deletedEmptyState
-                    } else if viewModel.visibleRows.isEmpty,
-                              viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        activeEmptyState
+                    } else if viewModel.visibleRows.isEmpty {
+                        if viewModel.folderFilter == .deleted,
+                           viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            deletedEmptyState
+                        } else if viewModel.hasActiveTrackFilters {
+                            noResultsState
+                        } else {
+                            activeEmptyState
+                        }
                     } else {
                         trackTable
                     }
@@ -170,6 +175,14 @@ struct LibraryView: View {
             }
         } message: {
             Text("Tracks stay in the Track Library and become Unfiled.")
+        }
+        .alert("Add a Source Folder to download", isPresented: $showingDownloadFolderPrerequisite) {
+            Button("Add a Folder of Music…") {
+                showingSourceFolders = true
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Download Audio saves downloads into a Source Folder. Add a folder first, then download.")
         }
         .sheet(isPresented: $showingDownloadSheet, onDismiss: { autoUpdateTools = false }) {
             DownloadSheet(viewModel: viewModel, autoUpdate: autoUpdateTools)
@@ -305,11 +318,10 @@ struct LibraryView: View {
             }
 
             Button {
-                showingDownloadSheet = true
+                requestDownloadAudio()
             } label: {
                 Label("Download Audio…", systemImage: "arrow.down.circle")
             }
-            .disabled(viewModel.sourceFolders.isEmpty)
             .help(
                 viewModel.sourceFolders.isEmpty
                     ? "Add a Source Folder before downloading audio"
@@ -502,22 +514,39 @@ struct LibraryView: View {
         .background(palette.surface.color)
     }
 
+    private func requestDownloadAudio() {
+        if viewModel.needsSourceFolderForDownload {
+            showingDownloadFolderPrerequisite = true
+        } else {
+            showingDownloadSheet = true
+        }
+    }
+
     private var emptyState: some View {
         VStack(spacing: 10) {
             Image(systemName: "music.note")
                 .font(.system(size: 34))
                 .foregroundStyle(.secondary)
-            Text("Track Library is empty")
+            Text("Start Your Track Library")
                 .font(.headline)
-            Text("Drop audio files here, import from the File menu, or add a Source Folder.")
+            Text("Import audio files, add a Source Folder to scan and watch for music, or drop audio files into this window. Mixper analyzes waveform, BPM, and loudness automatically.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Source Folders…") {
-                showingSourceFolders.toggle()
-            }
-            .popover(isPresented: $showingSourceFolders, arrowEdge: .bottom) {
-                SourceFoldersPopover(viewModel: viewModel)
+            HStack(spacing: 8) {
+                Button("Add a Folder of Music…") {
+                    showingSourceFolders.toggle()
+                }
+                .buttonStyle(.borderedProminent)
+                .popover(isPresented: $showingSourceFolders, arrowEdge: .bottom) {
+                    SourceFoldersPopover(viewModel: viewModel)
+                }
+                Button("Import Audio Files…") {
+                    onImportAudio()
+                }
+                Button("Download Audio…") {
+                    requestDownloadAudio()
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -531,14 +560,23 @@ struct LibraryView: View {
                 .foregroundStyle(.secondary)
             Text("No Active Tracks")
                 .font(.headline)
-            Text("Restore deleted Tracks from the Deleted filter, or import audio.")
+            Text("Restore deleted Tracks from the Deleted filter, or import audio files.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             if viewModel.deletedTrackCount > 0 {
-                Button("Show Deleted") {
+                Button("Show Deleted Tracks") {
                     viewModel.folderFilter = .deleted
                 }
+                .buttonStyle(.borderedProminent)
+                Button("Import Audio Files…") {
+                    onImportAudio()
+                }
+            } else {
+                Button("Import Audio Files…") {
+                    onImportAudio()
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -552,10 +590,31 @@ struct LibraryView: View {
                 .foregroundStyle(.secondary)
             Text("No Deleted Tracks")
                 .font(.headline)
-            Text("Deleted Tracks stay here with their metadata, Segments, Cues, Edits, and Playlist tombstones until restored.")
+            Text("Deleted Tracks stay here with their metadata, Segments, Cues, Cuts & Volume (Edits), and unavailable Playlist entries until restored.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(40)
+    }
+
+    private var noResultsState: some View {
+        let query = viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            Text(query.isEmpty ? "No Tracks in This View" : "No Tracks match “\(query)”")
+                .font(.headline)
+            Text("Try another search or clear the filters.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Clear Search and Filters") {
+                viewModel.clearTrackFilters()
+            }
+            .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)

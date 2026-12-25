@@ -11,6 +11,7 @@ struct StartPageView: View {
     @ObservedObject var library: LibraryViewModel
     @ObservedObject var catalog: PlaylistCatalogViewModel
     @Binding var tab: StartTab
+    let onImportAudio: () -> Void
     @AppStorage(AppAppearance.storageKey)
     private var appearanceRaw = AppAppearance.defaultAppearance.rawValue
 
@@ -63,7 +64,7 @@ struct StartPageView: View {
 
             switch tab {
             case .library:
-                LibraryView(viewModel: library)
+                LibraryView(viewModel: library, onImportAudio: onImportAudio)
             case .playlists:
                 PlaylistCatalogView(viewModel: catalog)
             }

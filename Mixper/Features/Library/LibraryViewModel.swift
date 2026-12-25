@@ -474,6 +474,10 @@ final class LibraryViewModel: ObservableObject {
 
     // MARK: - Downloads
 
+    var needsSourceFolderForDownload: Bool {
+        sourceFolders.isEmpty
+    }
+
     func validateDownload(
         urlsText: String,
         folderID: UUID
@@ -653,6 +657,22 @@ final class LibraryViewModel: ObservableObject {
 
     var deletedTrackCount: Int {
         rows.filter(\.isDeleted).count
+    }
+
+    var hasAvailableTracks: Bool {
+        rows.contains { $0.track.status == .present }
+    }
+
+    var hasActiveTrackFilters: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || bpmFilter != nil
+            || folderFilter != .all
+    }
+
+    func clearTrackFilters() {
+        searchText = ""
+        bpmFilter = nil
+        folderFilter = .all
     }
 
     var visibleRows: [LibraryRow] {

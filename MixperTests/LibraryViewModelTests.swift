@@ -522,4 +522,73 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertEqual(try env.libraryRepository.loadTrack(id: track.id)?.status, .deleted)
         XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }
+
+    func testHasAvailableTracksReflectsPresentRows() async throws {
+        let env = try makeEnvironment()
+        let vm = makeViewModel(environment: env)
+        XCTAssertFalse(vm.hasAvailableTracks)
+
+        let source = try sourceFixture("tone.wav", into: env)
+        let track = try env.importer.importFile(at: source, mode: .reference)
+        vm.refresh()
+        XCTAssertTrue(vm.hasAvailableTracks)
+
+        try env.libraryRepository.markTrackDeleted(id: track.id)
+        vm.refresh()
+        XCTAssertFalse(vm.hasAvailableTracks, "deleted-only rows are not available tracks")
+    }
+
+    func testHasActiveTrackFiltersReactsToEachFilter() throws {
+        let env = try makeEnvironment()
+        let vm = makeViewModel(environment: env)
+        XCTAssertFalse(vm.hasActiveTrackFilters)
+
+        vm.searchText = "   "
+        XCTAssertFalse(vm.hasActiveTrackFilters, "whitespace-only search is not an active filter")
+
+        vm.searchText = "  house  "
+        XCTAssertTrue(vm.hasActiveTrackFilters)
+        vm.searchText = ""
+
+        vm.bpmFilter = BPMFilter(targetBPM: 128, tolerance: 2)
+        XCTAssertTrue(vm.hasActiveTrackFilters)
+        vm.bpmFilter = nil
+
+        vm.folderFilter = .deleted
+        XCTAssertTrue(vm.hasActiveTrackFilters)
+        vm.folderFilter = .unfiled
+        XCTAssertTrue(vm.hasActiveTrackFilters)
+        vm.folderFilter = .folder(UUID())
+        XCTAssertTrue(vm.hasActiveTrackFilters)
+        vm.folderFilter = .all
+        XCTAssertFalse(vm.hasActiveTrackFilters)
+    }
+
+    func testClearTrackFiltersResetsSearchBPMAndFolder() throws {
+        let env = try makeEnvironment()
+        let vm = makeViewModel(environment: env)
+        vm.searchText = "house"
+        vm.bpmFilter = BPMFilter(targetBPM: 128, tolerance: 2)
+        vm.folderFilter = .deleted
+
+        vm.clearTrackFilters()
+
+        XCTAssertEqual(vm.searchText, "")
+        XCTAssertNil(vm.bpmFilter)
+        XCTAssertEqual(vm.folderFilter, .all)
+        XCTAssertFalse(vm.hasActiveTrackFilters)
+    }
+
+    func testNeedsSourceFolderForDownloadReflectsSourceFolders() throws {
+        let env = try makeEnvironment()
+        let vm = makeViewModel(environment: env)
+        XCTAssertTrue(vm.needsSourceFolderForDownload)
+
+        let folder = env.root.appendingPathComponent("Incoming", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        _ = try env.libraryRepository.addSourceFolder(url: folder, mode: .reference)
+        vm.refresh()
+
+        XCTAssertFalse(vm.needsSourceFolderForDownload)
+    }
 }
