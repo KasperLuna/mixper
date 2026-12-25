@@ -66,6 +66,7 @@
 		6DA544ED71334239F4371B11 /* DownloadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34362A23765D6108C5694559 /* DownloadQueue.swift */; };
 		6F2100B0B22B01357144C477 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3808DD8C1515A4C76773D1DC /* LibraryView.swift */; };
 		6F4FECA7040226D35A824FAF /* SourceFolderCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2236A25AB951759597BA23F7 /* SourceFolderCoordinator.swift */; };
+		70129EAB4F9A6CF57106202D /* ToolManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2A3D1F1EE157D4F4B6ACCA7 /* ToolManifest.swift */; };
 		73C89CBE8B33F61216AC271A /* TagChip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29E5ED9BEF9ED1B1398C55E0 /* TagChip.swift */; };
 		74C44A41E12F1FE94A52CCC8 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = 0A0CF4E440ECA381E8219868 /* GRDB */; };
 		7BFDEB2421BA4E950C0F6A2D /* SourceFoldersPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D5439D2CFD62DF2A71501EF /* SourceFoldersPopover.swift */; };
@@ -112,6 +113,7 @@
 		DC793CC8E3D1C75069E78EDC /* PlaylistCatalogViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7B505B4A61D8DF91E8D3F0F /* PlaylistCatalogViewModel.swift */; };
 		DD17BEC4CD0783841CF363A4 /* BrandAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A13DF2AA373C51A6274EC2C /* BrandAssets.swift */; };
 		DFD2E990953FBECA3A5CCC2A /* WorkspaceHotkeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = A94FF42AE4B1A6B109FF12AC /* WorkspaceHotkeys.swift */; };
+		EA58B88D7AE3BFD7F4EEAB70 /* ToolManifestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07D3651E0CFB6DDA121B85B6 /* ToolManifestTests.swift */; };
 		EBA7F1178F1C031EE24D9EA7 /* StorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D67891B16C4FA5BF1678E77E /* StorageTests.swift */; };
 		EC765F10958AA888BAF60F92 /* TrackRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78E3049992BD6036F3E7F64F /* TrackRestoreTests.swift */; };
 		EC79EA5054FF273068AB6361 /* LoudnessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1242AB92558240639D64BA1 /* LoudnessTests.swift */; };
@@ -142,6 +144,7 @@
 		04367289E92AAA466B996CC4 /* LibraryCurationViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryCurationViewModelTests.swift; sourceTree = "<group>"; };
 		058429142B512620F2F2BE4A /* BPMDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BPMDetector.swift; sourceTree = "<group>"; };
 		05D501A964FD12409F688C30 /* SHA256SUMS */ = {isa = PBXFileReference; path = SHA256SUMS; sourceTree = "<group>"; };
+		07D3651E0CFB6DDA121B85B6 /* ToolManifestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolManifestTests.swift; sourceTree = "<group>"; };
 		091BA96741032836E04341EE /* PlaylistTimingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistTimingTests.swift; sourceTree = "<group>"; };
 		092734BB808818091E3FE560 /* LoudnessAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoudnessAnalyzer.swift; sourceTree = "<group>"; };
 		0D5439D2CFD62DF2A71501EF /* SourceFoldersPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceFoldersPopover.swift; sourceTree = "<group>"; };
@@ -219,6 +222,7 @@
 		B6018159AABA8CE28BB6AC59 /* LICENSE-beat-this.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-beat-this.txt"; sourceTree = "<group>"; };
 		BC147AD931A628B3DA53FE84 /* DownloadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadTests.swift; sourceTree = "<group>"; };
 		C1F5260E3A6EAD3D21F7F5E9 /* TrackSegment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackSegment.swift; sourceTree = "<group>"; };
+		C2A3D1F1EE157D4F4B6ACCA7 /* ToolManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolManifest.swift; sourceTree = "<group>"; };
 		C2DBF9281EBE00BA856F75FD /* PlaylistRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistRepository.swift; sourceTree = "<group>"; };
 		C38A4370FAB75B2BD72F797D /* WaveformEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformEditorView.swift; sourceTree = "<group>"; };
 		C3EE0579612C85DDFF4CD340 /* BPMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BPMTests.swift; sourceTree = "<group>"; };
@@ -433,6 +437,7 @@
 			children = (
 				34362A23765D6108C5694559 /* DownloadQueue.swift */,
 				4213D5AC0453033FD1908020 /* DownloadService.swift */,
+				C2A3D1F1EE157D4F4B6ACCA7 /* ToolManifest.swift */,
 			);
 			path = Downloads;
 			sourceTree = "<group>";
@@ -534,6 +539,7 @@
 				52F7B942CA28B413A3EA1492 /* RecoveryTests.swift */,
 				292F06BDBE020FDB293BB414 /* SourceFolderTests.swift */,
 				D67891B16C4FA5BF1678E77E /* StorageTests.swift */,
+				07D3651E0CFB6DDA121B85B6 /* ToolManifestTests.swift */,
 				6254193538302D18339E90D5 /* TrackFileAccessTests.swift */,
 				667D2B63DC2E17E9ABF610A2 /* TrackInspectorCurationTests.swift */,
 				AB2045389A44958243E6D87B /* TrackInspectorViewModelTests.swift */,
@@ -742,6 +748,7 @@
 				7BFDEB2421BA4E950C0F6A2D /* SourceFoldersPopover.swift in Sources */,
 				F485E29B397FDA288A2A02AE /* StartPageView.swift in Sources */,
 				73C89CBE8B33F61216AC271A /* TagChip.swift in Sources */,
+				70129EAB4F9A6CF57106202D /* ToolManifest.swift in Sources */,
 				6BA921512ED370CA133F5C47 /* TrackFileAccess.swift in Sources */,
 				31FC57065B1A075B37118380 /* TrackInspectorView.swift in Sources */,
 				91E73F1205EA9A686B69D01B /* TrackInspectorViewModel.swift in Sources */,
@@ -791,6 +798,7 @@
 				F70141948ED10B7A869E4DDA /* RecoveryTests.swift in Sources */,
 				42EB0936EF72BB0908ACFFCA /* SourceFolderTests.swift in Sources */,
 				EBA7F1178F1C031EE24D9EA7 /* StorageTests.swift in Sources */,
+				EA58B88D7AE3BFD7F4EEAB70 /* ToolManifestTests.swift in Sources */,
 				87DED3AB55BAC4F8DAF70DCA /* TrackFileAccessTests.swift in Sources */,
 				B5060FF1CF6A326FCA2796A1 /* TrackInspectorCurationTests.swift in Sources */,
 				8D820F87D5D309C82F7B14FE /* TrackInspectorViewModelTests.swift in Sources */,
