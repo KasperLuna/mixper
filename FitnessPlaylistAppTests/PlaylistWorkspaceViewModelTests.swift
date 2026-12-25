@@ -676,6 +676,27 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         try assertPersisted(vm.snapshot, environment: env)
     }
 
+    func testMoveEntryBeforeOrAfterTargetWithinAndAcrossRoles() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 4, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let mainA = makeEntry(playlistID: playlist.id, trackID: track.id, role: .main, position: 0)
+        let mainB = makeEntry(playlistID: playlist.id, trackID: track.id, role: .main, position: 1)
+        let mainC = makeEntry(playlistID: playlist.id, trackID: track.id, role: .main, position: 2)
+        let walkOut = makeEntry(playlistID: playlist.id, trackID: track.id, role: .walkOut, position: 3)
+        try save(playlist: playlist, entries: [mainA, mainB, mainC, walkOut], into: env)
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+
+        XCTAssertTrue(vm.moveEntry(id: mainC.id, beforeOrAfter: mainA.id, after: false))
+        XCTAssertEqual(vm.snapshot.entries.map(\.id), [mainC.id, mainA.id, mainB.id, walkOut.id])
+        XCTAssertTrue(vm.moveEntry(id: mainA.id, beforeOrAfter: mainB.id, after: true))
+        XCTAssertEqual(vm.snapshot.entries.map(\.id), [mainC.id, mainB.id, mainA.id, walkOut.id])
+        XCTAssertTrue(vm.moveEntry(id: mainB.id, beforeOrAfter: walkOut.id, after: true))
+        XCTAssertEqual(vm.snapshot.entries.map(\.id), [mainC.id, mainA.id, walkOut.id, mainB.id])
+        XCTAssertEqual(vm.snapshot.entries.map(\.role), [.main, .main, .walkOut, .walkOut])
+        XCTAssertFalse(vm.moveEntry(id: mainA.id, beforeOrAfter: mainA.id, after: true))
+    }
+
     func testRemoveEntryDoesNotDeleteTrack() throws {
         let env = try makeEnvironment()
         let trackA = try importTrack(seconds: 4, frequency: 220, into: env)

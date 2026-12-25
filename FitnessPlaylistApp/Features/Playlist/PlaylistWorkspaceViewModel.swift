@@ -868,6 +868,24 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     @discardableResult
+    func moveEntry(id: UUID, beforeOrAfter targetID: UUID, after: Bool) -> Bool {
+        guard id != targetID,
+              snapshot.entries.contains(where: { $0.id == id }),
+              let target = snapshot.entries.first(where: { $0.id == targetID }) else {
+            return false
+        }
+        let remaining = snapshot.entries.filter {
+            $0.role == target.role && $0.id != id
+        }
+        let targetIndex = remaining.firstIndex(where: { $0.id == targetID }) ?? remaining.count
+        return moveEntry(
+            id: id,
+            toRole: target.role,
+            index: targetIndex + (after ? 1 : 0)
+        )
+    }
+
+    @discardableResult
     func setPresentation(
         entryID: UUID,
         title: String?,

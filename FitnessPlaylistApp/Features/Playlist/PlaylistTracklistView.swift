@@ -148,6 +148,11 @@ private struct TracklistSectionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .dropDestination(for: PlaylistEntryDragPayload.self) { payloads, _ in
+                        handleEntryDrop(payloads)
+                    } isTargeted: { targeted in
+                        isEntryDropTargeted = targeted
+                    }
             } else {
                 ForEach(section.rows) { row in
                     TracklistRowView(
@@ -169,11 +174,6 @@ private struct TracklistSectionView: View {
             RoundedRectangle(cornerRadius: 10)
                 .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
         )
-        .dropDestination(for: PlaylistEntryDragPayload.self) { payloads, _ in
-            handleEntryDrop(payloads)
-        } isTargeted: { targeted in
-            isEntryDropTargeted = targeted
-        }
         .dropDestination(for: LibraryTrackDragPayload.self) { payloads, _ in
             let trackIDs = payloads.flatMap(\.trackIDs)
             guard !trackIDs.isEmpty else { return false }
@@ -204,33 +204,63 @@ private struct TracklistRowView: View {
     let onLocateTrack: ((UUID) -> Void)?
     let onShowTrackInfo: ((UUID) -> Void)?
 
-    @State private var isDropTargeted = false
+    @State private var dropEdge: TracklistRowDropEdge?
+    @State private var rowHeight: CGFloat = 44
 
     var body: some View {
-        Button {
-            viewModel.selectEntry(id: row.id)
-        } label: {
-            rowContent
-        }
-        .buttonStyle(.plain)
-        .draggable(PlaylistEntryDragPayload(entryIDs: [row.id]))
-        .dropDestination(for: PlaylistEntryDragPayload.self) { payloads, _ in
-            handleEntryDrop(payloads)
-        } isTargeted: { targeted in
-            isDropTargeted = targeted
-        }
-        .contextMenu {
-            contextMenuContent
-        }
-        .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [5]))
-                    .allowsHitTesting(false)
+        rowContent
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .onTapGesture {
+                viewModel.selectEntry(id: row.id)
             }
-        }
-        .accessibilityLabel(accessibilityText)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .draggable(PlaylistEntryDragPayload(entryIDs: [row.id]))
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: TracklistRowHeightKey.self,
+                        value: proxy.size.height
+                    )
+                }
+            )
+            .onPreferenceChange(TracklistRowHeightKey.self) { height in
+                if height > 0 {
+                    rowHeight = height
+                }
+            }
+            .onDrop(
+                of: [UTType.playlistEntryID],
+                delegate: TracklistRowDropDelegate(
+                    targetID: row.id,
+                    rowHeight: rowHeight,
+                    viewModel: viewModel,
+                    dropEdge: $dropEdge
+                )
+            )
+            .contextMenu {
+                contextMenuContent
+            }
+            .overlay(alignment: .top) {
+                if dropEdge == .before {
+                    insertionLine
+                        .offset(y: -3)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if dropEdge == .after {
+                    insertionLine
+                        .offset(y: 3)
+                }
+            }
+            .accessibilityLabel(accessibilityText)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var insertionLine: some View {
+        Rectangle()
+            .fill(Color.accentColor)
+            .frame(height: 2)
+            .padding(.horizontal, 2)
+            .allowsHitTesting(false)
     }
 
     private var rowContent: some View {
@@ -348,18 +378,59 @@ private struct TracklistRowView: View {
         }
         _ = viewModel.moveEntry(id: row.id, toRole: role, index: remaining.count)
     }
+}
 
-    private func handleEntryDrop(_ payloads: [PlaylistEntryDragPayload]) -> Bool {
-        guard let sourceID = payloads.first?.entryIDs.first,
-              sourceID != row.id,
-              viewModel.snapshot.entries.contains(where: { $0.id == sourceID }) else {
+private enum TracklistRowDropEdge: Equatable {
+    case before
+    case after
+}
+
+private struct TracklistRowHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 44
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct TracklistRowDropDelegate: DropDelegate {
+    let targetID: UUID
+    let rowHeight: CGFloat
+    let viewModel: PlaylistWorkspaceViewModel
+    @Binding var dropEdge: TracklistRowDropEdge?
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        let providers = info.itemProviders(for: [UTType.playlistEntryID])
+        guard !providers.isEmpty else {
+            dropEdge = nil
+            return nil
+        }
+        let edge: TracklistRowDropEdge = info.location.y < rowHeight / 2 ? .before : .after
+        if dropEdge != edge {
+            dropEdge = edge
+        }
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        dropEdge = nil
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let provider = info.itemProviders(for: [UTType.playlistEntryID]).first else {
+            dropEdge = nil
             return false
         }
-        let remaining = viewModel.snapshot.entries.filter {
-            $0.role == row.entry.role && $0.id != sourceID
+        let after = (dropEdge ?? (info.location.y >= rowHeight / 2 ? .after : .before)) == .after
+        let targetID = self.targetID
+        let viewModel = self.viewModel
+        dropEdge = nil
+        provider.loadTransferable(type: PlaylistEntryDragPayload.self) { result in
+            guard case let .success(payload) = result,
+                  let sourceID = payload.entryIDs.first else { return }
+            Task { @MainActor in
+                _ = viewModel.moveEntry(id: sourceID, beforeOrAfter: targetID, after: after)
+            }
         }
-        let index = remaining.firstIndex(where: { $0.id == row.id }) ?? remaining.count
-        _ = viewModel.moveEntry(id: sourceID, toRole: row.entry.role, index: index)
         return true
     }
 }
