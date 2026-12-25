@@ -259,4 +259,131 @@ final class DownloadToolsModelTests: XCTestCase {
         XCTAssertFalse(model.isBusy)
         XCTAssertTrue(model.isReady)
     }
+
+    func testPrepareForDownloadFromCheckingRefreshesBeforeInstalling() async {
+        let locator = FakeLocator()
+        let systemSet = InstalledToolSet(source: .system, versions: [:])
+        locator.set = systemSet
+        let installer = FakeInstaller()
+        let model = DownloadToolsModel(locator: locator, installer: installer)
+        XCTAssertEqual(model.state, .checking)
+
+        let ready = await model.prepareForDownload()
+
+        XCTAssertTrue(ready)
+        XCTAssertEqual(model.state, .ready(systemSet))
+        XCTAssertTrue(installer.installedSpecCalls.isEmpty)
+        XCTAssertEqual(locator.locateCount, 1)
+
+        let missingLocator = FakeLocator()
+        let missingInstaller = FakeInstaller()
+        missingInstaller.installHandler = { _, _ in
+            missingLocator.set = systemSet
+            return ToolInstallResult(installedToolIDs: ["yt-dlp", "ffmpeg"])
+        }
+        let missingModel = DownloadToolsModel(
+            locator: missingLocator,
+            installer: missingInstaller
+        )
+        XCTAssertEqual(missingModel.state, .checking)
+
+        let installed = await missingModel.prepareForDownload()
+
+        XCTAssertTrue(installed)
+        XCTAssertEqual(missingModel.state, .ready(systemSet))
+        XCTAssertEqual(missingInstaller.installedSpecCalls, [ToolManifest.all])
+    }
+
+    func testRefreshDoesNotOverwriteInstallingState() async {
+        let locator = FakeLocator()
+        let installer = FakeInstaller()
+        let started = Gate()
+        let release = Gate()
+        installer.installHandler = { _, _ in
+            await MainActor.run { started.open() }
+            await release.wait()
+            locator.set = self.managedSet
+            return ToolInstallResult(installedToolIDs: ["yt-dlp", "ffmpeg"])
+        }
+        let model = DownloadToolsModel(locator: locator, installer: installer)
+        model.refresh()
+        XCTAssertEqual(model.state, .needsInstall)
+
+        let task = Task { await model.prepareForDownload() }
+        await started.wait()
+        XCTAssertTrue(model.isBusy)
+
+        let other = InstalledToolSet(source: .system, versions: ["yt-dlp": "system"])
+        locator.set = other
+        model.refresh()
+
+        XCTAssertTrue(model.isBusy)
+        guard case .installing = model.state else {
+            XCTFail("Expected installing state, got \(model.state)")
+            return
+        }
+
+        release.open()
+        let ready = await task.value
+
+        XCTAssertTrue(ready)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertEqual(model.state, .ready(managedSet))
+    }
+
+    func testPrepareForDownloadClearsStaleNotice() async {
+        let locator = FakeLocator()
+        locator.set = managedSet
+        let installer = FakeInstaller()
+        installer.result = ToolInstallResult(installedToolIDs: [])
+        let model = DownloadToolsModel(locator: locator, installer: installer)
+        model.refresh()
+        await model.updateTools()
+        XCTAssertEqual(model.notice, "Tools are up to date.")
+        let installCount = installer.installedSpecCalls.count
+
+        let ready = await model.prepareForDownload()
+
+        XCTAssertTrue(ready)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(installer.installedSpecCalls.count, installCount)
+    }
+
+    func testLateCompletionAfterCancelDoesNotClobberNewerState() async {
+        let locator = FakeLocator()
+        locator.set = managedSet
+        let installer = FakeInstaller()
+        let started = Gate()
+        let release = Gate()
+        installer.installHandler = { _, _ in
+            await MainActor.run { started.open() }
+            await release.wait()
+            return ToolInstallResult(installedToolIDs: ["yt-dlp", "ffmpeg"])
+        }
+        let model = DownloadToolsModel(locator: locator, installer: installer)
+        model.refresh()
+
+        let task = Task { await model.updateTools() }
+        await started.wait()
+        XCTAssertTrue(model.isBusy)
+
+        model.cancel()
+        XCTAssertEqual(model.state, .ready(managedSet))
+        XCTAssertNil(model.notice)
+
+        let newer = InstalledToolSet(
+            source: .system,
+            versions: ["yt-dlp": "system"]
+        )
+        locator.set = newer
+        model.refresh()
+        XCTAssertEqual(model.state, .ready(newer))
+
+        release.open()
+        await task.value
+
+        XCTAssertEqual(model.state, .ready(newer))
+        XCTAssertNil(model.notice)
+        XCTAssertFalse(model.isBusy)
+    }
 }

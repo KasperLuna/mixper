@@ -352,7 +352,11 @@ struct LibraryAnalysisStore {
     }
 }
 
-extension String: Error {}
+struct DownloadValidationError: Error, Equatable, LocalizedError {
+    let message: String
+
+    var errorDescription: String? { message }
+}
 
 struct DownloadInput: Equatable {
     let urls: [URL]
@@ -428,7 +432,7 @@ final class LibraryViewModel: ObservableObject {
         self.sourceFolderCoordinator = sourceFolderCoordinator
         let resolvedDownloadQueue = downloadQueue ?? DownloadQueue()
         self.downloadQueue = resolvedDownloadQueue
-        self.downloadTools = downloadTools ?? DownloadToolsModel(
+        let resolvedDownloadTools = downloadTools ?? DownloadToolsModel(
             locator: InstalledToolSetLocator(
                 toolsDirectory: ToolPaths.defaultToolsDirectory()
             ),
@@ -438,6 +442,10 @@ final class LibraryViewModel: ObservableObject {
                 extractor: DittoToolArchiveExtractor()
             )
         )
+        self.downloadTools = resolvedDownloadTools
+        if case .checking = resolvedDownloadTools.state {
+            resolvedDownloadTools.refresh()
+        }
         let analysisStore = LibraryAnalysisStore(store: store)
         self.analysisStore = analysisStore
         self.manualBPMStore = ManualBPMEditStore(
@@ -466,38 +474,45 @@ final class LibraryViewModel: ObservableObject {
 
     // MARK: - Downloads
 
-    func validateDownload(urlsText: String, folderID: UUID) -> Result<DownloadInput, String> {
+    func validateDownload(
+        urlsText: String,
+        folderID: UUID
+    ) -> Result<DownloadInput, DownloadValidationError> {
         let lines = urlsText
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !lines.isEmpty else {
-            let message = "Enter at least one URL."
-            errorMessage = message
-            return .failure(message)
+            let error = DownloadValidationError(message: "Enter at least one URL.")
+            errorMessage = error.message
+            return .failure(error)
         }
         var urls: [URL] = []
         for line in lines {
             guard let url = URL(string: line) else {
-                let message = DownloadError.invalidURL.localizedDescription
-                errorMessage = message
-                return .failure(message)
+                let error = DownloadValidationError(
+                    message: DownloadError.invalidURL.localizedDescription
+                )
+                errorMessage = error.message
+                return .failure(error)
             }
             do {
                 try DownloadSourceValidator.validate(url)
             } catch {
-                let message = error.localizedDescription
-                errorMessage = message
-                return .failure(message)
+                let validationError = DownloadValidationError(
+                    message: error.localizedDescription
+                )
+                errorMessage = validationError.message
+                return .failure(validationError)
             }
             urls.append(url)
         }
         let folder = sourceFolders.first(where: { $0.id == folderID })
             ?? (try? repository.loadSourceFolder(id: folderID))
         guard let folder else {
-            let message = "Choose a Source Folder."
-            errorMessage = message
-            return .failure(message)
+            let error = DownloadValidationError(message: "Choose a Source Folder.")
+            errorMessage = error.message
+            return .failure(error)
         }
         return .success(
             DownloadInput(urls: urls, destinationFolder: folder.path)
@@ -517,8 +532,8 @@ final class LibraryViewModel: ObservableObject {
         case let .success(input):
             enqueueDownload(input)
             return nil
-        case let .failure(message):
-            return message
+        case let .failure(error):
+            return error.message
         }
     }
 
@@ -530,8 +545,8 @@ final class LibraryViewModel: ObservableObject {
         switch validateDownload(urlsText: urlsText, folderID: folderID) {
         case let .success(value):
             input = value
-        case let .failure(message):
-            return .failed(message)
+        case let .failure(error):
+            return .failed(error.message)
         }
         let ready = await downloadTools.prepareForDownload()
         if ready {

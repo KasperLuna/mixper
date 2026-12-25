@@ -433,13 +433,54 @@ final class DownloadTests: XCTestCase {
             urlsText: "http://example.com/audio",
             folderID: folder.id
         )
-        guard case let .failure(message) = rejected else {
+        guard case let .failure(error) = rejected else {
             XCTFail("Expected failure, got \(rejected)")
             return
         }
-        XCTAssertEqual(message, "Enter a valid https URL.")
-        XCTAssertEqual(vm.errorMessage, message)
+        XCTAssertEqual(error, DownloadValidationError(message: "Enter a valid https URL."))
+        XCTAssertEqual(error.message, "Enter a valid https URL.")
+        XCTAssertEqual(error.localizedDescription, "Enter a valid https URL.")
+        XCTAssertEqual(vm.errorMessage, error.message)
         XCTAssertEqual(vm.downloadQueue.jobs.count, 1)
+    }
+
+    func testValidateDownloadFailureTypeIsLocalizedError() throws {
+        let (vm, folder) = try makeDownloadEnvironment()
+
+        let empty = vm.validateDownload(urlsText: "  \n ", folderID: folder.id)
+        guard case let .failure(emptyError) = empty else {
+            XCTFail("Expected failure, got \(empty)")
+            return
+        }
+        XCTAssertEqual(emptyError.message, "Enter at least one URL.")
+        XCTAssertEqual(emptyError.localizedDescription, "Enter at least one URL.")
+
+        let missingFolder = vm.validateDownload(
+            urlsText: "https://youtu.be/abc",
+            folderID: UUID()
+        )
+        guard case let .failure(folderError) = missingFolder else {
+            XCTFail("Expected failure, got \(missingFolder)")
+            return
+        }
+        XCTAssertEqual(folderError.message, "Choose a Source Folder.")
+        XCTAssertEqual(folderError.localizedDescription, "Choose a Source Folder.")
+    }
+
+    func testLibraryViewModelRefreshesCheckingDownloadTools() throws {
+        let locator = FakeToolSetLocator()
+        let set = InstalledToolSet(
+            source: .system,
+            versions: ["yt-dlp": "2026.01.01"]
+        )
+        locator.set = set
+        let model = DownloadToolsModel(locator: locator, installer: FakeToolInstaller())
+        XCTAssertEqual(model.state, .checking)
+
+        let (vm, _) = try makeDownloadEnvironment(downloadTools: model)
+
+        XCTAssertEqual(vm.downloadTools.state, .ready(set))
+        XCTAssertEqual(locator.locateCount, 1)
     }
 
     func testStartDownloadStillValidatesAndEnqueues() throws {

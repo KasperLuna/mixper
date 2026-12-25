@@ -48,6 +48,7 @@ final class DownloadToolsModel: ObservableObject {
     }
 
     func refresh() {
+        guard activeInstallID == nil else { return }
         if let set = locator.locateSet() {
             state = .ready(set)
         } else {
@@ -56,8 +57,15 @@ final class DownloadToolsModel: ObservableObject {
     }
 
     func prepareForDownload() async -> Bool {
-        if isReady { return true }
+        if case .checking = state {
+            refresh()
+        }
+        if isReady {
+            notice = nil
+            return true
+        }
         guard !isBusy else { return false }
+        notice = nil
         let previous = currentReadySet
         let outcome = await runInstall(previous: previous)
         switch outcome {
@@ -65,7 +73,6 @@ final class DownloadToolsModel: ObservableObject {
             refresh()
             return isReady
         case .cancelled:
-            restore(previous)
             return isReady
         case let .failure(message):
             state = .failed(message: message)
@@ -85,8 +92,7 @@ final class DownloadToolsModel: ObservableObject {
                 ? "Tools are up to date."
                 : "Download tools updated."
         case .cancelled:
-            restore(previous)
-            notice = nil
+            break
         case let .failure(message):
             state = .failed(message: message)
         }
@@ -142,6 +148,7 @@ final class DownloadToolsModel: ObservableObject {
             if task.isCancelled
                 || error is CancellationError
                 || (error as? ToolInstallError) == .cancelled {
+                restore(previous)
                 return .cancelled
             }
             return .failure(error.localizedDescription)
