@@ -40,16 +40,116 @@ final class DownloadTests: XCTestCase {
         return url
     }
 
+    private func makeExecutable(named name: String, in directory: URL) throws {
+        let url = directory.appendingPathComponent(name)
+        try Data("#!/bin/sh\n".utf8).write(to: url)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: url.path
+        )
+    }
+
+    private func makeManifest(in directory: URL, versions: [String: String]) throws {
+        try InstalledToolManifest(
+            versions: versions,
+            hashes: [:],
+            installedAt: Date(timeIntervalSince1970: 0)
+        ).write(to: directory.appendingPathComponent("manifest.json"))
+    }
+
     func testSourceValidationAllowsYouTubeAndSoundCloudAndRejectsSpotify() throws {
         XCTAssertNoThrow(try DownloadSourceValidator.validate(URL(string: "https://www.youtube.com/watch?v=abc")!))
         XCTAssertNoThrow(try DownloadSourceValidator.validate(URL(string: "https://youtu.be/abc")!))
         XCTAssertNoThrow(try DownloadSourceValidator.validate(URL(string: "https://soundcloud.com/artist/track")!))
+        XCTAssertNoThrow(try DownloadSourceValidator.validate(URL(string: "https://example.com/audio")!))
         XCTAssertThrowsError(try DownloadSourceValidator.validate(URL(string: "https://open.spotify.com/track/abc")!)) { error in
             XCTAssertEqual(error as? DownloadError, .spotifyUnsupported)
         }
-        XCTAssertThrowsError(try DownloadSourceValidator.validate(URL(string: "https://example.com/audio")!)) { error in
-            XCTAssertEqual(error as? DownloadError, .unsupportedSource("example.com"))
+        XCTAssertThrowsError(try DownloadSourceValidator.validate(URL(string: "http://example.com/audio")!)) { error in
+            XCTAssertEqual(error as? DownloadError, .invalidURL)
         }
+    }
+
+    func testInstalledToolSetLocatorPrefersManagedManifest() throws {
+        let toolsDirectory = try makeTempDir()
+        for name in ["yt-dlp", "ffmpeg", "ffprobe"] {
+            try makeExecutable(named: name, in: toolsDirectory)
+        }
+        let versions = ["yt-dlp": "2026.12.12", "ffmpeg": "9.1"]
+        try makeManifest(in: toolsDirectory, versions: versions)
+        let fallback = FakeLocator(tools: [
+            "yt-dlp": URL(fileURLWithPath: "/opt/homebrew/bin/yt-dlp"),
+            "ffmpeg": URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        ])
+
+        let locator = InstalledToolSetLocator(toolsDirectory: toolsDirectory, fallback: fallback)
+
+        XCTAssertEqual(
+            locator.locateSet(),
+            InstalledToolSet(source: .managed, versions: versions)
+        )
+    }
+
+    func testInstalledToolSetLocatorFallsBackToSystemTools() throws {
+        let emptyToolsDirectory = try makeTempDir()
+        let fallback = FakeLocator(tools: [
+            "yt-dlp": URL(fileURLWithPath: "/opt/homebrew/bin/yt-dlp"),
+            "ffmpeg": URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        ])
+        let locator = InstalledToolSetLocator(
+            toolsDirectory: emptyToolsDirectory,
+            fallback: fallback
+        )
+
+        XCTAssertEqual(
+            locator.locateSet(),
+            InstalledToolSet(source: .system, versions: [:])
+        )
+
+        let incompleteFallback = FakeLocator(tools: [
+            "yt-dlp": URL(fileURLWithPath: "/opt/homebrew/bin/yt-dlp")
+        ])
+        let incompleteLocator = InstalledToolSetLocator(
+            toolsDirectory: emptyToolsDirectory,
+            fallback: incompleteFallback
+        )
+        XCTAssertNil(incompleteLocator.locateSet())
+    }
+
+    func testInstalledToolLocatorPrefersManagedBinaries() throws {
+        let toolsDirectory = try makeTempDir()
+        try makeExecutable(named: "yt-dlp", in: toolsDirectory)
+        let fallbackYtDlp = URL(fileURLWithPath: "/opt/homebrew/bin/yt-dlp")
+        let fallbackFFmpeg = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        let fallback = FakeLocator(tools: [
+            "yt-dlp": fallbackYtDlp,
+            "ffmpeg": fallbackFFmpeg
+        ])
+        let locator = InstalledToolLocator(toolsDirectory: toolsDirectory, fallback: fallback)
+
+        XCTAssertEqual(
+            locator.locate("yt-dlp"),
+            toolsDirectory.appendingPathComponent("yt-dlp")
+        )
+        XCTAssertEqual(locator.locate("ffmpeg"), fallbackFFmpeg)
+        XCTAssertNil(locator.locate("ffprobe"))
+    }
+
+    func testMissingToolMessageHasNoHomebrewInstructions() {
+        let message = DownloadError.missingTool("yt-dlp").localizedDescription
+        XCTAssertFalse(message.contains("brew"))
+        XCTAssertFalse(message.contains("Homebrew"))
+        XCTAssertEqual(
+            message,
+            "Download tools are not installed. Open Download Audio and choose Update Tools."
+        )
+        XCTAssertEqual(DownloadError.invalidURL.localizedDescription, "Enter a valid https URL.")
+        XCTAssertTrue(DownloadError.processFailed("x").offersToolUpdate)
+        XCTAssertTrue(DownloadError.missingTool("yt-dlp").offersToolUpdate)
+        XCTAssertFalse(DownloadError.spotifyUnsupported.offersToolUpdate)
+        XCTAssertFalse(DownloadError.invalidURL.offersToolUpdate)
+        XCTAssertFalse(DownloadError.outputMissing.offersToolUpdate)
+        XCTAssertFalse(DownloadError.unsupportedSource("example.com").offersToolUpdate)
     }
 
     func testMediaDownloadServiceRunsYtDlpWith320kMP3AndDestination() async throws {
@@ -146,7 +246,7 @@ final class DownloadTests: XCTestCase {
         vm.refresh()
 
         XCTAssertEqual(vm.startDownload(urlsText: "   ", folderID: folder.id), "Enter at least one URL.")
-        XCTAssertEqual(vm.startDownload(urlsText: "not a url", folderID: folder.id), "Enter a valid http(s) URL.")
+        XCTAssertEqual(vm.startDownload(urlsText: "not a url", folderID: folder.id), "Enter a valid https URL.")
         let spotifyError = vm.startDownload(
             urlsText: "https://open.spotify.com/track/x",
             folderID: folder.id

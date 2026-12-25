@@ -11,39 +11,39 @@ enum DownloadError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Enter a valid http(s) URL."
+            return "Enter a valid https URL."
         case let .unsupportedSource(host):
             return "Unsupported source: \(host). Use a YouTube or SoundCloud URL."
         case .spotifyUnsupported:
             return "Spotify audio is DRM-protected and cannot be downloaded. Use a YouTube or SoundCloud URL."
-        case let .missingTool(name):
-            return "\(name) is required for downloads. Install it (for example with Homebrew: brew install \(name))."
+        case .missingTool:
+            return "Download tools are not installed. Open Download Audio and choose Update Tools."
         case let .processFailed(reason):
             return "Download failed: \(reason)"
         case .outputMissing:
             return "Download finished but no audio file was produced."
         }
     }
+
+    var offersToolUpdate: Bool {
+        switch self {
+        case .processFailed, .missingTool:
+            return true
+        case .invalidURL, .unsupportedSource, .spotifyUnsupported, .outputMissing:
+            return false
+        }
+    }
 }
 
 enum DownloadSourceValidator {
     static func validate(_ url: URL) throws {
-        guard let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
+        guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
               !host.isEmpty else {
             throw DownloadError.invalidURL
         }
         if host == "spotify.com" || host.hasSuffix(".spotify.com") {
             throw DownloadError.spotifyUnsupported
-        }
-        let allowed = host == "youtu.be"
-            || host == "youtube.com"
-            || host.hasSuffix(".youtube.com")
-            || host == "soundcloud.com"
-            || host.hasSuffix(".soundcloud.com")
-        guard allowed else {
-            throw DownloadError.unsupportedSource(host)
         }
     }
 }
@@ -86,6 +86,67 @@ struct PathToolLocator: DownloadToolLocating {
             }
         }
         return nil
+    }
+}
+
+enum ToolSource: Equatable {
+    case managed
+    case system
+}
+
+struct InstalledToolSet: Equatable {
+    let source: ToolSource
+    let versions: [String: String]
+}
+
+protocol DownloadToolSetLocating {
+    func locateSet() -> InstalledToolSet?
+}
+
+struct InstalledToolSetLocator: DownloadToolSetLocating {
+    private let toolsDirectory: URL
+    private let fallback: DownloadToolLocating
+
+    init(toolsDirectory: URL, fallback: DownloadToolLocating = PathToolLocator()) {
+        self.toolsDirectory = toolsDirectory
+        self.fallback = fallback
+    }
+
+    func locateSet() -> InstalledToolSet? {
+        let manifestURL = toolsDirectory.appendingPathComponent("manifest.json")
+        if let manifest = InstalledToolManifest.load(from: manifestURL),
+           ToolManifest.all.allSatisfy({ spec in
+               spec.installedFiles.allSatisfy { name in
+                   FileManager.default.isExecutableFile(
+                       atPath: toolsDirectory.appendingPathComponent(name).path
+                   )
+               }
+           }) {
+            return InstalledToolSet(source: .managed, versions: manifest.versions)
+        }
+        guard fallback.locate("yt-dlp") != nil,
+              fallback.locate("ffmpeg") != nil else {
+            return nil
+        }
+        return InstalledToolSet(source: .system, versions: [:])
+    }
+}
+
+struct InstalledToolLocator: DownloadToolLocating {
+    private let toolsDirectory: URL
+    private let fallback: DownloadToolLocating
+
+    init(toolsDirectory: URL, fallback: DownloadToolLocating = PathToolLocator()) {
+        self.toolsDirectory = toolsDirectory
+        self.fallback = fallback
+    }
+
+    func locate(_ name: String) -> URL? {
+        let managed = toolsDirectory.appendingPathComponent(name)
+        if FileManager.default.isExecutableFile(atPath: managed.path) {
+            return managed
+        }
+        return fallback.locate(name)
     }
 }
 
@@ -134,7 +195,9 @@ struct MediaDownloadService: DownloadService {
     private let runner: DownloadToolRunning
 
     init(
-        locator: DownloadToolLocating = PathToolLocator(),
+        locator: DownloadToolLocating = InstalledToolLocator(
+            toolsDirectory: ToolPaths.defaultToolsDirectory()
+        ),
         runner: DownloadToolRunning = ProcessToolRunner()
     ) {
         self.locator = locator
