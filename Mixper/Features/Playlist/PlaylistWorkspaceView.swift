@@ -10,7 +10,7 @@ struct PlaylistWorkspaceView: View {
     var onLocateTrack: ((UUID) -> Void)? = nil
     var onShowTrackInfo: ((UUID) -> Void)? = nil
     var onImportAudio: (() -> Void)? = nil
-    var onboarding: OnboardingStore? = nil
+    @ObservedObject var onboarding: OnboardingStore
     var onTogglePlayPause: (() -> Void)? = nil
     var onPrevious: (() -> Void)? = nil
     var onNext: (() -> Void)? = nil
@@ -29,7 +29,8 @@ struct PlaylistWorkspaceView: View {
                     loadPeaks: { [weak viewModel] track in
                         viewModel?.liveWaveformPeaks(for: track)
                     },
-                    onBack: onBack
+                    onboarding: onboarding,
+                    onBack: { viewModel.requestLiveExit(.closeWorkspace) }
                 )
             } else {
                 editWorkspace
@@ -69,6 +70,37 @@ struct PlaylistWorkspaceView: View {
                     onContinue: { viewModel.continueWithoutUnavailable() }
                 )
             }
+        }
+        .confirmationDialog(
+            Text(exitConfirmationTitle),
+            isPresented: Binding(
+                get: { viewModel.pendingLiveExitConfirmation != nil },
+                set: { presented in
+                    if !presented { viewModel.cancelLiveExitConfirmation() }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: viewModel.pendingLiveExitConfirmation
+        ) { _ in
+            Button("Exit Live", role: .destructive) {
+                viewModel.confirmLiveExitConfirmation()
+            }
+            Button("Stay in Live", role: .cancel) {
+                viewModel.cancelLiveExitConfirmation()
+            }
+        } message: { _ in
+            Text("Playback stops. Your Playlist and Edits stay saved.")
+        }
+    }
+
+    private var exitConfirmationTitle: String {
+        switch viewModel.pendingLiveExitConfirmation {
+        case .returnToEdit:
+            return "Exit Live and edit this Playlist?"
+        case .closeWorkspace:
+            return "Exit Live and return to Playlists?"
+        case nil:
+            return ""
         }
     }
 

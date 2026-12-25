@@ -220,19 +220,23 @@ struct UserScrollMonitor: NSViewRepresentable {
 struct LiveView: View {
     @ObservedObject var viewModel: LiveViewModel
     @ObservedObject var layout: WorkspaceLayoutStore
+    @ObservedObject var onboarding: OnboardingStore
     let loadPeaks: (Track) -> WaveformPeaks?
     var onBack: (() -> Void)? = nil
 
     @StateObject private var waveform: LiveWaveformModel
+    @State private var showsFirstLiveHint = false
 
     init(
         viewModel: LiveViewModel,
         layout: WorkspaceLayoutStore,
         loadPeaks: @escaping (Track) -> WaveformPeaks?,
+        onboarding: OnboardingStore,
         onBack: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.layout = layout
+        self.onboarding = onboarding
         self.loadPeaks = loadPeaks
         self.onBack = onBack
         _waveform = StateObject(wrappedValue: LiveWaveformModel(loadPeaks: loadPeaks))
@@ -243,6 +247,9 @@ struct LiveView: View {
         VStack(spacing: 0) {
             topBand(state: state)
             bannerRegion(state: state)
+            if showsFirstLiveHint {
+                firstLiveHintStrip
+            }
             Rectangle()
                 .fill(LivePalette.divider)
                 .frame(height: 1)
@@ -263,6 +270,10 @@ struct LiveView: View {
         .foregroundStyle(LivePalette.text)
         .preferredColorScheme(.dark)
         .onAppear {
+            if !onboarding.hasSeenLiveHint {
+                showsFirstLiveHint = true
+                onboarding.markLiveHintSeen()
+            }
             waveform.onPlayheadScrubbed = { [weak viewModel] newValue in
                 guard let viewModel,
                       viewModel.isScrubUnlocked,
@@ -411,6 +422,47 @@ struct LiveView: View {
         .accessibilityLabel(state.isWireless
             ? "Wireless output warning, \(state.outputName), \(state.outputLatencyClass)"
             : "Output \(state.outputName), \(state.outputLatencyClass)")
+    }
+
+    // MARK: First-Live hint
+
+    private var firstLiveHintStrip: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(MixperColors.info.foreground.color)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("First time in Live?")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(MixperColors.info.foreground.color)
+                Text("Playback starts paused. Hold Restart/Next. Hold Duck to lower the music while you talk. Hold the lock to edit. Unlock the waveform before scrubbing.")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MixperColors.info.foreground.color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("Got it") {
+                showsFirstLiveHint = false
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12, weight: .bold))
+            .foregroundStyle(MixperColors.info.foreground.color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .help("Dismiss the Live quick guide")
+            .accessibilityLabel("Got it")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(MixperColors.info.surface.color)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(MixperColors.info.foreground.color.opacity(0.25))
+                .frame(height: 1)
+        }
+        .accessibilityElement(children: .contain)
     }
 
     // MARK: Banners
@@ -618,15 +670,27 @@ struct LiveView: View {
                 Text(row.subtitle)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(2)
-                    .opacity(0.74)
+                    .foregroundStyle(
+                        row.isCurrent
+                            ? MixperColors.liveCurrentRowSecondaryText.color
+                            : LivePalette.text.opacity(0.74)
+                    )
             }
             HStack(spacing: 6) {
                 Text(row.roleLabel)
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(LivePalette.muted)
+                    .foregroundStyle(
+                        row.isCurrent
+                            ? MixperColors.liveCurrentRowSecondaryText.color
+                            : LivePalette.muted
+                    )
                 Text(row.effectiveDurationText)
                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(LivePalette.muted)
+                    .foregroundStyle(
+                        row.isCurrent
+                            ? MixperColors.liveCurrentRowSecondaryText.color
+                            : LivePalette.muted
+                    )
                 if row.isCurrent {
                     Text("Now playing")
                         .font(.system(size: 10, weight: .bold))
@@ -638,26 +702,39 @@ struct LiveView: View {
             if let gain = row.autoGainDB {
                 Text("Auto \(String(format: "%+.1f", gain)) dB")
                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(LivePalette.muted)
+                    .foregroundStyle(
+                        row.isCurrent
+                            ? MixperColors.liveCurrentRowSecondaryText.color
+                            : LivePalette.muted
+                    )
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .foregroundStyle(row.isCurrent ? Color.white : LivePalette.text)
+        .foregroundStyle(
+            row.isCurrent
+                ? MixperColors.liveCurrentRowText.color
+                : LivePalette.text
+        )
         .background(
             row.isCurrent
-                ? LivePalette.accent.opacity(0.9)
+                ? MixperColors.liveCurrentRowBackground.color
                 : (row.isUnavailable ? LivePalette.caution.opacity(0.14) : Color.clear),
             in: RoundedRectangle(cornerRadius: 8)
         )
+        .overlay(alignment: .leading) {
+            if row.isCurrent {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(MixperColors.liveCurrentRowStripe.color)
+                    .frame(width: 3)
+                    .padding(.vertical, 6)
+            }
+        }
         .overlay {
-            if row.isCurrent || row.isUnavailable {
+            if row.isUnavailable && !row.isCurrent {
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(
-                        row.isCurrent ? Color.white.opacity(0.4) : LivePalette.caution.opacity(0.55),
-                        lineWidth: 1
-                    )
+                    .strokeBorder(LivePalette.caution.opacity(0.55), lineWidth: 1)
             }
         }
         .opacity(row.isUnavailable && !row.isCurrent ? 0.92 : 1)
@@ -955,6 +1032,20 @@ private enum LivePalette {
     static let divider = Color.white.opacity(0.12)
 }
 
+private struct LiveHoldMicroLabel: View {
+    var body: some View {
+        Text("HOLD")
+            .font(.system(size: 9, weight: .heavy))
+            .tracking(0.4)
+            .foregroundStyle(Color.white.opacity(0.9))
+            .padding(.horizontal, 3)
+            .padding(.vertical, 1)
+            .background(Color.black.opacity(0.55), in: Capsule())
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 private struct LiveHoldToJumpRow<Content: View>: View {
     let canJump: Bool
     let onJump: () -> Void
@@ -1001,6 +1092,20 @@ private struct LiveHoldToJumpRow<Content: View>: View {
 
     private var rowBody: some View {
         content()
+            .overlay(alignment: .bottomTrailing) {
+                if canJump && gesture.progress <= 0 {
+                    Text("Hold to jump")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(LivePalette.muted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                        .padding(.trailing, 8)
+                        .padding(.bottom, 6)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .overlay {
                 if gesture.progress > 0 {
                     RoundedRectangle(cornerRadius: 8)
@@ -1247,6 +1352,11 @@ private struct LiveDuckButton: View {
         Image(systemName: isHeld ? "speaker.slash.fill" : "speaker.wave.2.fill")
             .font(.system(size: 18, weight: .semibold))
             .frame(minWidth: 44, minHeight: 44)
+            .overlay(alignment: .bottomTrailing) {
+                if isEnabled {
+                    LiveHoldMicroLabel()
+                }
+            }
             .contentShape(Rectangle())
             .background(
                 isHeld ? Color.white.opacity(0.24) : Color.clear,
@@ -1305,6 +1415,11 @@ private struct LiveHoldGlyphButton: View {
                 .frame(minWidth: 44, minHeight: 44)
         }
         .frame(width: 44, height: 44)
+        .overlay(alignment: .bottomTrailing) {
+            if !isDisabled {
+                LiveHoldMicroLabel()
+            }
+        }
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .opacity(isDisabled ? 0.35 : 1)
         .gesture(

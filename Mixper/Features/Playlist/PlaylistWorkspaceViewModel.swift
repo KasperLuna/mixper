@@ -339,6 +339,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     @Published var waveformPopover: WorkspaceWaveformPopover?
     @Published private(set) var selectedAnnotation: WorkspaceAnnotationSelection?
     @Published private(set) var preflightDialog: PlaylistPreflightDialog?
+    @Published private(set) var pendingLiveExitConfirmation: LiveExitAction?
     @Published var isAddTracksPickerPresented = false
     @Published private(set) var liveViewModel: LiveViewModel?
     @Published private(set) var output: LiveOutputInfo = LiveOutputInfo()
@@ -352,6 +353,8 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     /// Fired on Edit↔Live transitions so the owning shell can coordinate
     /// engines, analysis pause, and Source Folder imports.
     var onModeChanged: ((WorkspaceMode) -> Void)?
+    /// Set by the owning shell so a confirmed Live Back closes the workspace.
+    var onRequestCloseWorkspace: (() -> Void)?
 
     var canUndo: Bool { history.canUndo }
     var canRedo: Bool { history.canRedo }
@@ -2363,6 +2366,39 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
 
     // MARK: - Edit / Live mode switch
 
+    func requestLiveExit(_ action: LiveExitAction) {
+        guard mode == .live, let live = liveViewModel else { return }
+        let needsConfirmation = LiveExitPolicy.requiresConfirmation(
+            currentEntryID: live.currentProgramEntryID,
+            bannerKind: live.viewState.banner.kind
+        )
+        guard needsConfirmation else {
+            pendingLiveExitConfirmation = nil
+            executeLiveExit(action)
+            return
+        }
+        pendingLiveExitConfirmation = action
+    }
+
+    func confirmLiveExitConfirmation() {
+        guard let action = pendingLiveExitConfirmation else { return }
+        pendingLiveExitConfirmation = nil
+        executeLiveExit(action)
+    }
+
+    func cancelLiveExitConfirmation() {
+        pendingLiveExitConfirmation = nil
+    }
+
+    private func executeLiveExit(_ action: LiveExitAction) {
+        switch action {
+        case .returnToEdit:
+            returnToEditFromLive()
+        case .closeWorkspace:
+            onRequestCloseWorkspace?()
+        }
+    }
+
     /// Single UI entry point for switching modes. Entering Live always runs
     /// preflight; partial unavailable lists wait for explicit continue, and
     /// all-unavailable blocks Live without silently skipping tombstones.
@@ -2388,6 +2424,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     func continueWithoutUnavailable() {
+        pendingLiveExitConfirmation = nil
         guard let dialog = preflightDialog, dialog.canContinueWithoutUnavailable else { return }
         preflightDialog = nil
         if pendingRestoreHold {
@@ -2399,6 +2436,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     func dismissPreflightDialog() {
+        pendingLiveExitConfirmation = nil
         preflightDialog = nil
         pendingRestoreHold = false
     }
@@ -2410,14 +2448,18 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     func requestEditMode() {
         preflightDialog = nil
         pendingRestoreHold = false
-        guard mode == .live else { return }
-        returnToEditFromLive()
+        guard mode == .live else {
+            pendingLiveExitConfirmation = nil
+            return
+        }
+        requestLiveExit(.returnToEdit)
     }
 
     /// Hold-to-edit completion path. Pauses/deactivates Live, then returns to
     /// Edit with the current logical entry selected and the Edit preview and
     /// waveform playhead at the current Source Time, paused.
     func returnToEditFromLive() {
+        pendingLiveExitConfirmation = nil
         preflightDialog = nil
         guard let live = liveViewModel else {
             mode = .edit
@@ -2472,6 +2514,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     private func enterLive(skipUnavailable: Bool) {
+        pendingLiveExitConfirmation = nil
         editPreview.pause()
         let plan = liveLaunchPlan(skipUnavailable: skipUnavailable)
         guard !plan.program.items.isEmpty,
@@ -2497,7 +2540,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         } else {
             live = makeLiveSession(for: plan)
             live.onUnlock = { [weak self] in
-                self?.returnToEditFromLive()
+                self?.requestLiveExit(.returnToEdit)
             }
             live.onTrackCompleted = { [weak self] trackID in
                 try? self?.repository.incrementPlayCount(trackID: trackID)
@@ -2573,7 +2616,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
               !plan.traversal.playableEntries.isEmpty else { return false }
         let live = makeLiveSession(for: plan)
         live.onUnlock = { [weak self] in
-            self?.returnToEditFromLive()
+            self?.requestLiveExit(.returnToEdit)
         }
         live.onTrackCompleted = { [weak self] trackID in
             try? self?.repository.incrementPlayCount(trackID: trackID)

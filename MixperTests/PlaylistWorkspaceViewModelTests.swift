@@ -168,6 +168,31 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         )
     }
 
+    private func makeSingleEntryLiveWorkspace(
+        in environment: Environment,
+        engine: WorkspaceFakeEngine = WorkspaceFakeEngine()
+    ) throws -> (
+        vm: PlaylistWorkspaceViewModel,
+        entry: PlaylistEntry,
+        engine: WorkspaceFakeEngine
+    ) {
+        let track = try importTrack(seconds: 20, frequency: 440, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(
+            playlistID: playlist.id,
+            trackID: track.id,
+            position: 0,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        try save(playlist: playlist, entries: [entry], into: environment)
+        let vm = makeViewModel(
+            playlistID: playlist.id,
+            environment: environment,
+            engine: engine
+        )
+        return (vm, entry, engine)
+    }
+
     private func save(
         playlist: Playlist,
         entries: [PlaylistEntry],
@@ -1152,8 +1177,14 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
             LivePosition(entryID: entry.id, effectivePosition: 12)
         )
 
-        // Hold-to-edit unlock returns to Edit at the preserved live position.
+        // Hold-to-edit unlock asks first while playback is active; confirming
+        // returns to Edit at the preserved live position.
         live.onUnlock?()
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .returnToEdit)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
+        vm.confirmLiveExitConfirmation()
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
 
         XCTAssertEqual(vm.mode, .edit)
         XCTAssertEqual(vm.selectedEntryID, entry.id)
@@ -1188,6 +1219,175 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(live.currentProgramEntryID, entry.id)
         XCTAssertEqual(live.currentEffectivePosition, 12, accuracy: 0.01)
         XCTAssertEqual(live.currentSourceSeconds, 20, accuracy: 0.01)
+    }
+
+    func testRequestLiveExitWhilePlayingWaitsForConfirmationAndCancelPreservesPlayback() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        let engine = fixture.engine
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+        XCTAssertEqual(live.state, .playing)
+        XCTAssertEqual(engine.playCount, 1)
+        let pauseCount = engine.pauseCount
+
+        vm.requestLiveExit(.returnToEdit)
+
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .returnToEdit)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing, "a pending confirmation must not stop playback")
+        XCTAssertEqual(engine.playCount, 1)
+        XCTAssertEqual(engine.pauseCount, pauseCount)
+
+        vm.cancelLiveExitConfirmation()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing, "cancel leaves playback running")
+        XCTAssertEqual(engine.playCount, 1)
+        XCTAssertEqual(engine.pauseCount, pauseCount)
+    }
+
+    func testConfirmingReturnToEditWhilePlayingReturnsToEdit() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        let engine = fixture.engine
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+        let pauseBefore = engine.pauseCount
+
+        vm.requestLiveExit(.returnToEdit)
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .returnToEdit)
+        vm.confirmLiveExitConfirmation()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(vm.mode, .edit)
+        XCTAssertNotEqual(live.state, .playing)
+        XCTAssertGreaterThan(engine.pauseCount, pauseBefore)
+        XCTAssertEqual(vm.selectedEntryID, fixture.entry.id)
+        XCTAssertFalse(vm.editPreview.isPlaying)
+    }
+
+    func testConfirmingCloseWorkspaceInvokesInjectedCallback() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        var closeCount = 0
+        vm.onRequestCloseWorkspace = { closeCount += 1 }
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+
+        vm.requestLiveExit(.closeWorkspace)
+
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .closeWorkspace)
+        XCTAssertEqual(closeCount, 0)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
+
+        vm.confirmLiveExitConfirmation()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(closeCount, 1)
+        XCTAssertEqual(vm.mode, .live, "the close callback owns teardown")
+        XCTAssertEqual(live.state, .playing)
+    }
+
+    func testReadyPausedSessionExitsWithoutConfirmation() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        XCTAssertEqual(live.viewState.banner.kind, .readyPaused)
+
+        vm.requestLiveExit(.returnToEdit)
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(vm.mode, .edit)
+    }
+
+    func testCompleteSessionExitsWithoutConfirmation() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        let engine = fixture.engine
+        var closeCount = 0
+        vm.onRequestCloseWorkspace = { closeCount += 1 }
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+        engine.currentItemIndex = 0
+        engine.currentPositionSeconds = 20
+        live.tick()
+        live.tick()
+        XCTAssertEqual(live.state, .complete)
+        XCTAssertEqual(live.viewState.banner.kind, .complete)
+
+        vm.requestLiveExit(.closeWorkspace)
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(closeCount, 1)
+    }
+
+    func testRequestEditModeWhilePlayingWaitsForConfirmation() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+
+        vm.requestEditMode()
+
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .returnToEdit)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
+
+        vm.confirmLiveExitConfirmation()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(vm.mode, .edit)
+    }
+
+    func testRequestLiveExitIsNoOpOutsideLive() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        var closeCount = 0
+        vm.onRequestCloseWorkspace = { closeCount += 1 }
+
+        vm.requestLiveExit(.returnToEdit)
+        vm.requestLiveExit(.closeWorkspace)
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(closeCount, 0)
+        XCTAssertEqual(vm.mode, .edit)
+    }
+
+    func testUnlockHoldWhilePlayingRoutesThroughConfirmation() throws {
+        let env = try makeEnvironment()
+        let fixture = try makeSingleEntryLiveWorkspace(in: env)
+        let vm = fixture.vm
+        vm.requestLiveMode()
+        let live = try XCTUnwrap(vm.liveViewModel)
+        live.resume()
+
+        live.onUnlock?()
+
+        XCTAssertEqual(vm.pendingLiveExitConfirmation, .returnToEdit)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
+
+        vm.cancelLiveExitConfirmation()
+
+        XCTAssertNil(vm.pendingLiveExitConfirmation)
+        XCTAssertEqual(vm.mode, .live)
+        XCTAssertEqual(live.state, .playing)
     }
 
     func testLiveReentryRebuildsPlanWhenSecondTrackBecomesUnavailable() throws {

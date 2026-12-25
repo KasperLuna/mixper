@@ -295,6 +295,34 @@ final class AppShellIntegrationTests: XCTestCase {
         XCTAssertTrue(environment.onboarding.hasEnteredLive)
     }
 
+    func testLiveBackConfirmationRoutesThroughAppShellCloseWorkspace() throws {
+        let environment = try makeEnvironment()
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, _) = try makePlaylist(
+            name: "Live Back",
+            trackID: track.id,
+            in: environment
+        )
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        defer { environment.shell.closeWorkspace() }
+        workspace.requestMode(.live)
+        let live = try XCTUnwrap(workspace.liveViewModel)
+        live.resume()
+        XCTAssertEqual(live.state, .playing)
+
+        workspace.requestLiveExit(.closeWorkspace)
+        XCTAssertEqual(workspace.pendingLiveExitConfirmation, .closeWorkspace)
+        XCTAssertNotNil(environment.shell.workspace)
+        XCTAssertTrue(environment.shell.isLiveActive)
+
+        workspace.confirmLiveExitConfirmation()
+        XCTAssertNil(environment.shell.workspace)
+        XCTAssertFalse(environment.shell.isLiveActive)
+        XCTAssertNil(workspace.onRequestCloseWorkspace)
+        XCTAssertGreaterThanOrEqual(environment.liveEngine.pauseCount, 1)
+    }
+
     func testImportMenuDisabledWhileLiveActive() async throws {
         let environment = try makeEnvironment()
         let track = try importFixture("tone.wav", into: environment)

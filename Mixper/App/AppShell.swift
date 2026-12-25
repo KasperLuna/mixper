@@ -285,6 +285,7 @@ final class AppShell: ObservableObject {
         if let workspace {
             workspace.onModeChanged = nil
             workspace.onSegmentsChanged = nil
+            workspace.onRequestCloseWorkspace = nil
             if let live = workspace.liveViewModel {
                 if case .playing = live.state {
                     live.togglePlayPause()
@@ -326,6 +327,9 @@ final class AppShell: ObservableObject {
         }
         workspace.onModeChanged = { [weak self] mode in
             self?.workspaceModeDidChange(mode)
+        }
+        workspace.onRequestCloseWorkspace = { [weak self] in
+            self?.closeWorkspace()
         }
         return workspace
     }
