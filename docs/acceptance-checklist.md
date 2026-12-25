@@ -4,7 +4,8 @@
 REMAINING MAC SPIKES NOT YET EXECUTED.** Automated verification ran on macOS
 27.0.1 / Xcode 27.3 on 2026-12-25: `swift test` and
 `xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`
-→ 334 tests, 0 failures. ONNX Runtime 1.24.2 + BeatThis! `small0`/`final0` are
+→ 553 tests, 0 failures (re-run 2026-12-25 for the onboarding/accessibility
+acceptance pass). ONNX Runtime 1.24.2 + BeatThis! `small0`/`final0` are
 wired. No manual visual, gesture, or audible verification of the redesign has
 been performed. The two instructor calibration sessions below have never
 happened. **Do not claim acceptance until every box on this page is checked on
@@ -126,6 +127,100 @@ These boxes are intentionally unchecked; no agent manual verification is claimed
   clock, output badge, and tracklist are legible; complete/ready/paused/restored
   banners render correctly.
 
+### Manual onboarding & accessibility checklist — NOT YET EXECUTED
+
+Automated verification for this pass (2026-12-25): `xcodegen generate`; `swift test`
+→ 553 tests, 0 failures (exit 0); `xcodebuild test -project Mixper.xcodeproj
+-scheme Mixper -destination 'platform=macOS'` → 553 tests, 0 failures (exit 0);
+`xcodebuild build -project Mixper.xcodeproj -scheme Mixper -destination
+'platform=macOS'` → BUILD SUCCEEDED (exit 0). Automated tests cover pure
+copy/state logic and color ratios only. **None of the eleven manual GUI/gesture/
+visual items below were performed; all remain unchecked.** Also verified by
+scope check: no download-owned files or `README.md` changed; no Playlist,
+catalog, or workspace copy advertises Library drag; fixed semantic
+`.orange/.red/.blue/.green` text remains only in download-owned UI and
+legitimate warnings (wireless output, in-cut Cues/Edits, Live alarm), while
+analysis status text uses adaptive `MixperColors`.
+
+- ☐ **Empty Track Library / import / download prerequisite**: Empty Library
+  shows primary `Add a Folder of Music…` plus `Import Audio Files…` and
+  `Download Audio…`; with no Source Folder, Download Audio shows the prerequisite
+  alert `Add a Source Folder to download` whose Add action opens Source Folders;
+  after adding a folder, Download Audio opens the download-plan sheet (unchanged);
+  the automatic analysis sentence is visible; scan summaries render for success,
+  duplicate, mixed success/failure, and scan-found-nothing.
+- ☐ **Source Folders**: Folder is chosen before the copy/reference mode;
+  `Copy files into Mixper (recommended)` and `Use files where they are` outcome
+  explanations are visible; removal confirmation says audio files are kept and
+  Playlist entries become unavailable; `Rescan` is visible with an adequate hit
+  area; sidebar heading reads `Library Folders`.
+- ☐ **Library plus filters**: Search/folder/BPM filters with no results show a
+  contextual message and `Clear Search and Filters`; the Deleted filter empty
+  message names `Cuts & Volume (Edits)` and `unavailable Playlist entries`;
+  Library→Library Folder drag still assigns folders and shows tooltip
+  `Click and drag to a Library Folder`; no Playlist/catalog/workspace UI
+  advertises Library drag.
+- ☐ **Add Tracks**: `Add Tracks` is primary when the Playlist is empty and
+  secondary bordered when non-empty; role picker offers Walk-in/Main/Walk-out
+  with the one-line class-time explanation; adding to each role works; direct
+  context menu offers `Move to Walk-in/Main/Walk-out`; the empty-Library picker
+  offers `Import Audio Files…`; catalog cards show visible `Open` and `⋯`;
+  Playlists empty copy does not mention drag; internal row reorder,
+  empty-section role drop, and Join drops still work.
+- ☐ **Go Live hierarchy / preflight**: Edit top band shows `Edit Mode` state plus
+  `Go Live` (prominent with tracks, bordered when empty); clicking Go Live on an
+  empty Playlist opens `Add Tracks to Go Live` with prominent `Add Tracks` and
+  secondary Back, never `Unavailable Tracks`; all-unavailable shows `Tracks Are
+  Unavailable` with Back primary; partial unavailable shows `Some Tracks Are
+  Unavailable` with Back primary and `Continue Without Unavailable Tracks`
+  secondary; Add Tracks from the empty preflight closes the dialog and opens the
+  picker.
+- ☐ **Annotation creation / panel labels**: Persistent waveform caption is
+  visible in Edit Mode (including pending waiting copy); empty Cues/Segments/
+  Cuts & Volume lists show inline buttons; Add Cue opens point form at playhead
+  without drag; Add Volume opens whole-track form without drag and range form
+  when a range is selected; Add Segment/Add Cut without selection show
+  `Drag across the waveform to select a range first.`; with a selection they
+  open/add; selection popover shows Cue first with all three descriptions; edit
+  choice shows Hard Cut / Volume (Level) descriptions with a single Back/Close;
+  title/subtext/brief labels with examples stay visible for filled values; panel
+  order is Cues → Cuts & Volume (Edits) → Segments with the shared Segment scope
+  caption.
+- ☐ **Terms / Inspector**: Join picker shows `No transition (instant)` and chip
+  `Transition: No transition`; `Volume (Level)` appears in menus/forms/rows;
+  Auto Normalize workspace caption names −16 LUFS and Volume (Level); Inspector
+  shows `Organization & Notes`, collapsed `Advanced audio details` with plain
+  definitions, `Manual BPM (locked)`, `BPM may be double or half`,
+  `Measured by Mixper`, `From file tag`, BPM `Not analyzed yet`/`BPM: none
+  found`; single `Save Changes` footer with `Unsaved changes`/`All changes
+  saved`, validation for play count/BPM, and no per-section save buttons; no
+  visible Tombstone/job/occurrence/Curation strings.
+- ☐ **Help**: `⌘?` / Help menu open Help from Start Page and Live; search covers
+  topics/shortcuts/glossary; `HelpSelection` sidebar selection and search
+  fallback work; first-launch guide shows Gatekeeper `System Settings → Privacy
+  & Security` → `Open Anyway` and `Download Audio` first-use tools guidance
+  without Homebrew/terminal steps; closing Help during playback does not pause;
+  `⌘O` and Edit shortcuts behave as documented. Quickstart link residual: as of
+  this pass `README.md` has no release-page/quickstart link (download plan owns
+  that docs change; download plan docs are not yet committed), so verify/record
+  when that lands.
+- ☐ **Live affordances / first-Live hint / exit**: Persistent `HOLD` labels on
+  Restart/Next/Duck and `Hold to jump` on jumpable rows; first-Live hint appears
+  once with exact copy, `Got it` hides it locally and the flag persists; exiting
+  is immediate when ready or complete and asks while playing/paused/interrupted/
+  restored; Cancel keeps playback exactly as it was; Confirm exits safely;
+  current row has high-contrast text and a leading accent stripe in Live.
+- ☐ **CTA hierarchy**: Start Page has no Appearance caption/menu; header Help
+  button opens Help; Library toolbar has one prominent `Add Music…` menu and a
+  secondary `Tempo Filter` popover; no inline BPM fields; one prominent primary
+  per surface per D13; Download sheet still opens and its own `Start Download`
+  primary is unchanged (manual only; no download-owned edits).
+- ☐ **Download plan independence**: The download plan’s screens still open and
+  behave independently (manual only; do not edit its owned files). Scope check
+  confirms this work changed none of `Mixper/Core/Downloads/*`,
+  `DownloadSheet.swift`, `DownloadToolsModel.swift`, the
+  `AnalysisQueuePopover` downloads section, its plan doc, or `README.md`.
+
 ---
 
 ## Part 2 — Session A: BPM ground truth (instructor + Mac)
@@ -235,7 +330,8 @@ Tick each after verifying on the Mac. These are named doubts carried from the
 task reviews; none are proven by automated tests alone.
 
 - ☑ Full test run: whole `MixperTests` suite green on Mac under both
-  `swift test` and `xcodebuild test` (334 tests, 0 failures each, 2026-12-25).
+  `swift test` and `xcodebuild test` (553 tests, 0 failures each,
+  2026-12-25; re-run for the onboarding/accessibility acceptance pass).
 - ☑ ONNX Runtime wiring spike: ONNX Runtime 1.24.2 (arm64) + bundled
   `small0`/`final0`/`logmel` models (hashes in
   `Mixper/Resources/Models/SHA256SUMS`); synthetic 120 BPM clicks
