@@ -28,6 +28,11 @@ struct StartPageView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
+                BrandAssets.image("BrandLockup")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(height: 22)
+                    .accessibilityLabel("mixper")
                 Picker("Start Page", selection: $tab) {
                     Text("Track Library").tag(StartTab.library)
                     Text("Playlists").tag(StartTab.playlists)

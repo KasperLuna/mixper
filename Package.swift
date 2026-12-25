@@ -23,6 +23,7 @@ let package = Package(
             ],
             path: "Mixper",
             resources: [
+                .process("Resources/Assets.xcassets"),
                 .copy("Resources/Models/beat_this_small0.onnx"),
                 .copy("Resources/Models/beat_this_final0.onnx"),
                 .copy("Resources/Models/logmel.onnx"),
