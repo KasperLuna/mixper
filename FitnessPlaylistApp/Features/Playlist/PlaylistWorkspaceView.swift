@@ -84,6 +84,23 @@ struct PlaylistWorkspaceView: View {
         .onAppear {
             viewModel.refreshOutput()
         }
+        .background(WorkspaceHotkeyMonitor { command in
+            switch command {
+            case .previousEntry:
+                viewModel.selectPreviousEntry()
+                return true
+            case .nextEntry:
+                viewModel.selectNextEntry()
+                return true
+            case .seekBackward:
+                return viewModel.seekEdit(bySourceSeconds: -5)
+            case .seekForward:
+                return viewModel.seekEdit(bySourceSeconds: 5)
+            case .togglePlayPause:
+                viewModel.editPreview.togglePlay()
+                return true
+            }
+        })
     }
 
     private func errorBanner(_ message: String) -> some View {

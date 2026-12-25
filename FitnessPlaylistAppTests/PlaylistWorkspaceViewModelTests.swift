@@ -226,6 +226,52 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(vm.output.name, "Test Speakers")
     }
 
+    func testSeekEditByDeltaSnapsPastHardCutAndClamps() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 30, frequency: 440, into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(
+            playlistID: playlist.id,
+            trackID: track.id,
+            position: 0,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let cut = PlaylistEdit(
+            id: UUID(),
+            playlistID: playlist.id,
+            entryID: entry.id,
+            kind: .hardCut,
+            startSeconds: 6,
+            endSeconds: 12,
+            gainDB: 0
+        )
+        try save(playlist: playlist, entries: [entry], edits: [cut], into: env)
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        vm.selectEntry(id: entry.id)
+
+        vm.setPlayhead(sourceSeconds: 4)
+        XCTAssertTrue(vm.seekEdit(bySourceSeconds: 5))
+        XCTAssertEqual(vm.playheadSourceSeconds, 12, accuracy: 0.001) // tie breaks forward past cut
+        XCTAssertEqual(vm.editPreview.sourcePosition, 12, accuracy: 0.001)
+        XCTAssertTrue(vm.seekEdit(bySourceSeconds: -100))
+        XCTAssertEqual(vm.playheadSourceSeconds, 0, accuracy: 0.001)
+
+        vm.editPreview.togglePlay()
+        XCTAssertTrue(vm.editPreview.isPlaying)
+        XCTAssertTrue(vm.seekEdit(bySourceSeconds: 5))
+        XCTAssertEqual(vm.playheadSourceSeconds, 5, accuracy: 0.001)
+        XCTAssertTrue(vm.editPreview.isPlaying, "seek keeps preview playing")
+        XCTAssertTrue(vm.seekEdit(bySourceSeconds: 100))
+        XCTAssertEqual(vm.playheadSourceSeconds, 30, accuracy: 0.001) // clamps to track end
+    }
+
+    func testSeekEditWithoutSelectionDoesNothing() throws {
+        let env = try makeEnvironment()
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        XCTAssertFalse(vm.seekEdit(bySourceSeconds: 5))
+    }
+
     func testLoadAndSelectEntry() throws {
         let env = try makeEnvironment()
         let trackA = try importTrack(seconds: 4, frequency: 220, into: env)

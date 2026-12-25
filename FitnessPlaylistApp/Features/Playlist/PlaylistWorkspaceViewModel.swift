@@ -1335,6 +1335,16 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     }
 
     @discardableResult
+    func seekEdit(bySourceSeconds delta: Double) -> Bool {
+        guard mode == .edit, selectedEntryID != nil, delta.isFinite else { return false }
+        let duration = waveformEditor.sourceDuration
+        guard duration > 0 else { return false }
+        let target = min(max(waveformEditor.playheadSourceSeconds + delta, 0), duration)
+        placeEditPlayhead(sourceSeconds: target)
+        return true
+    }
+
+    @discardableResult
     func scrub(toNormalizedX normalizedX: Double) -> Double {
         waveformEditor.seek(atNormalizedX: normalizedX)
     }
