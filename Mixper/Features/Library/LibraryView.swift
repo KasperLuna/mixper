@@ -535,12 +535,9 @@ struct LibraryView: View {
                 .multilineTextAlignment(.center)
             HStack(spacing: 8) {
                 Button("Add a Folder of Music…") {
-                    showingSourceFolders.toggle()
+                    showingSourceFolders = true
                 }
                 .buttonStyle(.borderedProminent)
-                .popover(isPresented: $showingSourceFolders, arrowEdge: .bottom) {
-                    SourceFoldersPopover(viewModel: viewModel)
-                }
                 Button("Import Audio Files…") {
                     onImportAudio()
                 }

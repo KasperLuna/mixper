@@ -536,6 +536,15 @@ final class LibraryViewModelTests: XCTestCase {
         try env.libraryRepository.markTrackDeleted(id: track.id)
         vm.refresh()
         XCTAssertFalse(vm.hasAvailableTracks, "deleted-only rows are not available tracks")
+
+        try await env.store.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE track SET status = ?, deleted_at = NULL WHERE id = ?",
+                arguments: [Track.Status.missing.rawValue, track.id.uuidString]
+            )
+        }
+        vm.refresh()
+        XCTAssertFalse(vm.hasAvailableTracks, "missing-only rows are not available tracks")
     }
 
     func testHasActiveTrackFiltersReactsToEachFilter() throws {
