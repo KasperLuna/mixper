@@ -52,6 +52,10 @@ protocol ToolDownloading {
     ) async throws -> URL
 }
 
+protocol ToolDownloadedFileCleaning {
+    func removeDownloadedFile(at url: URL)
+}
+
 protocol ToolArchiveExtracting {
     func extract(archive: URL, to directory: URL) throws
 }
@@ -175,7 +179,12 @@ struct ToolInstaller: DownloadToolInstalling {
                 reason: error.localizedDescription
             )
         }
-        defer { try? fileManager.removeItem(at: staging) }
+        var preserveStaging = false
+        defer {
+            if !preserveStaging {
+                try? fileManager.removeItem(at: staging)
+            }
+        }
 
         var staged: [StagedSpec] = []
         for (index, spec) in needed.enumerated() {
@@ -189,7 +198,15 @@ struct ToolInstaller: DownloadToolInstalling {
             )
         }
 
-        try commit(staged: staged, existing: existing, staging: staging, manifestURL: manifestURL, progress: progress)
+        try Task.checkCancellation()
+        try commit(
+            staged: staged,
+            existing: existing,
+            staging: staging,
+            manifestURL: manifestURL,
+            progress: progress,
+            preserveStaging: &preserveStaging
+        )
         return ToolInstallResult(installedToolIDs: needed.map(\.id))
     }
 
@@ -241,17 +258,24 @@ struct ToolInstaller: DownloadToolInstalling {
             throw ToolInstallError.downloadFailed(tool: spec.id, reason: error.localizedDescription)
         }
 
+        defer {
+            (downloader as? ToolDownloadedFileCleaning)?.removeDownloadedFile(at: downloadedURL)
+        }
         try Task.checkCancellation()
 
         let actualHash: String
         do {
             actualHash = try Self.sha256Hex(of: downloadedURL)
         } catch {
+            if Task.isCancelled {
+                throw ToolInstallError.cancelled
+            }
             throw ToolInstallError.installFailed(
                 tool: spec.id,
                 reason: "Could not read downloaded file: \(error.localizedDescription)"
             )
         }
+        try Task.checkCancellation()
         guard actualHash.lowercased() == spec.sha256.lowercased() else {
             throw ToolInstallError.checksumMismatch(tool: spec.id)
         }
@@ -293,9 +317,10 @@ struct ToolInstaller: DownloadToolInstalling {
             do {
                 try fileManager.createDirectory(at: extractedDirectory, withIntermediateDirectories: true)
                 try extractor.extract(archive: downloadedURL, to: extractedDirectory)
-            } catch is CancellationError {
-                throw ToolInstallError.cancelled
             } catch {
+                if Task.isCancelled || error is CancellationError {
+                    throw ToolInstallError.cancelled
+                }
                 throw ToolInstallError.installFailed(tool: spec.id, reason: error.localizedDescription)
             }
             var resolved: [(source: URL, fileName: String)] = []
@@ -314,6 +339,7 @@ struct ToolInstaller: DownloadToolInstalling {
             payloads = resolved
         }
 
+        try Task.checkCancellation()
         return StagedSpec(
             spec: spec,
             payloads: payloads,
@@ -327,22 +353,41 @@ struct ToolInstaller: DownloadToolInstalling {
         existing: InstalledToolManifest?,
         staging: URL,
         manifestURL: URL,
-        progress: @escaping (ToolInstallProgress) -> Void
+        progress: @escaping (ToolInstallProgress) -> Void,
+        preserveStaging: inout Bool
     ) throws {
         let backupDirectory = staging.appendingPathComponent("backup", isDirectory: true)
         var backups: [(backup: URL, destination: URL)] = []
         var placed: [URL] = []
 
-        func rollback() {
+        func rollback() -> Error? {
+            var firstError: Error?
             for destination in placed {
-                try? fileManager.removeItem(at: destination)
+                if fileManager.fileExists(atPath: destination.path) {
+                    do {
+                        try fileManager.removeItem(at: destination)
+                    } catch {
+                        if firstError == nil { firstError = error }
+                    }
+                }
             }
             placed.removeAll()
             for entry in backups.reversed() {
-                try? fileManager.removeItem(at: entry.destination)
-                try? fileManager.moveItem(at: entry.backup, to: entry.destination)
+                if fileManager.fileExists(atPath: entry.destination.path) {
+                    do {
+                        try fileManager.removeItem(at: entry.destination)
+                    } catch {
+                        if firstError == nil { firstError = error }
+                    }
+                }
+                do {
+                    try fileManager.moveItem(at: entry.backup, to: entry.destination)
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
             }
             backups.removeAll()
+            return firstError
         }
 
         do {
@@ -402,7 +447,20 @@ struct ToolInstaller: DownloadToolInstalling {
                 installedAt: Date()
             ).write(to: manifestURL)
         } catch {
-            rollback()
+            if let rollbackError = rollback() {
+                preserveStaging = true
+                let originalTool: String?
+                if case let .installFailed(tool, _)? = error as? ToolInstallError {
+                    originalTool = tool
+                } else {
+                    originalTool = nil
+                }
+                let tool = originalTool ?? staged.last?.spec.id ?? "tools"
+                throw ToolInstallError.installFailed(
+                    tool: tool,
+                    reason: "Could not restore previous files after failed install: \(rollbackError.localizedDescription). Staged files were kept at \(staging.path)."
+                )
+            }
             if let installError = error as? ToolInstallError {
                 throw installError
             }
@@ -435,8 +493,19 @@ struct ToolInstaller: DownloadToolInstalling {
     }
 }
 
-struct URLSessionToolDownloader: ToolDownloading {
+struct URLSessionToolDownloader: ToolDownloading, ToolDownloadedFileCleaning {
     init() {}
+
+    func removeDownloadedFile(at url: URL) {
+        let fileManager = FileManager.default
+        let tempDirectory = fileManager.temporaryDirectory.standardizedFileURL
+        let standardized = url.standardizedFileURL
+        guard standardized.deletingLastPathComponent().path == tempDirectory.path,
+              standardized.lastPathComponent.hasPrefix("mixper-tool-") else {
+            return
+        }
+        try? fileManager.removeItem(at: standardized)
+    }
 
     func download(
         from url: URL,

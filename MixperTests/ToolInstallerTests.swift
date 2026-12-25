@@ -25,9 +25,30 @@ final class ToolInstallerTests: XCTestCase {
         }
     }
 
+    private final class CleaningFakeDownloader: ToolDownloading, ToolDownloadedFileCleaning {
+        var sources: [URL: URL] = [:]
+        var cleaned: [URL] = []
+
+        func download(
+            from url: URL,
+            progress: @escaping (_ downloadedBytes: Int64, _ totalBytes: Int64?) -> Void
+        ) async throws -> URL {
+            guard let source = sources[url] else {
+                throw NSError(domain: "CleaningFakeDownloader", code: 1)
+            }
+            return source
+        }
+
+        func removeDownloadedFile(at url: URL) {
+            cleaned.append(url)
+        }
+    }
+
     private final class FakeExtractor: ToolArchiveExtracting {
         var files: [String: URL] = [:]
         var errorToThrow: Error?
+        var onExtract: (() -> Void)?
+        var errorAfterExtract: Error?
         var callCount = 0
 
         func extract(archive: URL, to directory: URL) throws {
@@ -39,6 +60,36 @@ final class ToolInstallerTests: XCTestCase {
                     to: directory.appendingPathComponent(name)
                 )
             }
+            onExtract?()
+            if let errorAfterExtract { throw errorAfterExtract }
+        }
+    }
+
+    private final class FaultInjectingFileManager: FileManager {
+        var failPlacementDestination: String?
+        var failRestoreDestination: String?
+        var injectedError = NSError(
+            domain: "FaultInjectingFileManager",
+            code: 42,
+            userInfo: [NSLocalizedDescriptionKey: "injected move failure"]
+        )
+        private(set) var hasFailedPlacement = false
+
+        override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+            let isBackupSource = srcURL.path.contains("/backup/")
+            if !isBackupSource,
+               let failPlacementDestination,
+               dstURL.lastPathComponent == failPlacementDestination,
+               !hasFailedPlacement {
+                hasFailedPlacement = true
+                throw injectedError
+            }
+            if isBackupSource,
+               let failRestoreDestination,
+               dstURL.lastPathComponent == failRestoreDestination {
+                throw injectedError
+            }
+            try super.moveItem(at: srcURL, to: dstURL)
         }
     }
 
@@ -510,5 +561,320 @@ final class ToolInstallerTests: XCTestCase {
         XCTAssertFalse(reason.isEmpty)
         XCTAssertEqual(downloader.callCount, 0)
         XCTAssertEqual(try Data(contentsOf: toolsPath), Data("not a directory".utf8))
+    }
+
+    func testCancellationDuringStagingPreventsCommit() async throws {
+        let root = try makeTempRoot()
+        let toolsDirectory = root.appendingPathComponent("Tools", isDirectory: true)
+        let rawURL = URL(string: "https://example.test/yt-dlp-v2")!
+        let zipURL = URL(string: "https://example.test/ffmpeg-v2.zip")!
+        let rawSource = try makeFixture(in: root, named: "yt-dlp-v2-source", contents: "yt-dlp v2 binary")
+        let zipSource = try makeFixture(in: root, named: "ffmpeg-v2.zip", contents: "ffmpeg v2 archive")
+        let oldFiles = [
+            "yt-dlp": Data("old yt-dlp".utf8),
+            "ffmpeg": Data("old ffmpeg".utf8),
+            "ffprobe": Data("old ffprobe".utf8)
+        ]
+        try seedInstall(
+            toolsDirectory: toolsDirectory,
+            binaries: oldFiles,
+            manifest: InstalledToolManifest(
+                versions: ["yt-dlp": "1.0", "ffmpeg": "1.0"],
+                hashes: [
+                    "yt-dlp": String(repeating: "a", count: 64),
+                    "ffmpeg": String(repeating: "b", count: 64)
+                ],
+                installedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        )
+        let manifestURL = toolsDirectory.appendingPathComponent("manifest.json")
+        let manifestBefore = try Data(contentsOf: manifestURL)
+        let rawSpec = makeSpec(
+            id: "yt-dlp",
+            version: "2.0",
+            url: rawURL,
+            sha256: try sha256Hex(of: rawSource),
+            archive: .rawExecutable,
+            installedFiles: ["yt-dlp"]
+        )
+        let zipSpec = makeSpec(
+            id: "ffmpeg",
+            version: "2.0",
+            url: zipURL,
+            sha256: try sha256Hex(of: zipSource),
+            archive: .zip,
+            installedFiles: ["ffmpeg", "ffprobe"]
+        )
+        let downloader = FakeDownloader()
+        downloader.sources = [rawURL: rawSource, zipURL: zipSource]
+        let extractor = FakeExtractor()
+        extractor.files = ["ffmpeg": rawSource, "ffprobe": rawSource]
+        extractor.onExtract = {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let installer = ToolInstaller(
+            toolsDirectory: toolsDirectory,
+            downloader: downloader,
+            extractor: extractor
+        )
+
+        let error = await installError {
+            _ = try await installer.install(specs: [rawSpec, zipSpec], progress: { _ in })
+        }
+        XCTAssertEqual(error, .cancelled)
+        XCTAssertEqual(extractor.callCount, 1)
+
+        let fileManager = FileManager.default
+        for (name, data) in oldFiles {
+            XCTAssertEqual(try Data(contentsOf: toolsDirectory.appendingPathComponent(name)), data)
+        }
+        XCTAssertEqual(try Data(contentsOf: manifestURL), manifestBefore)
+        XCTAssertTrue(stagingDirectories(in: toolsDirectory).isEmpty)
+        let contents = try fileManager.contentsOfDirectory(atPath: toolsDirectory.path)
+        XCTAssertEqual(Set(contents), Set(["yt-dlp", "ffmpeg", "ffprobe", "manifest.json"]))
+    }
+
+    func testExtractorErrorWhileCancelledMapsToCancelled() async throws {
+        let root = try makeTempRoot()
+        let toolsDirectory = root.appendingPathComponent("Tools", isDirectory: true)
+        let zipURL = URL(string: "https://example.test/ffmpeg.zip")!
+        let zipSource = try makeFixture(in: root, named: "ffmpeg.zip", contents: "ffmpeg archive bytes")
+        let spec = makeSpec(
+            id: "ffmpeg",
+            version: "9.1",
+            url: zipURL,
+            sha256: try sha256Hex(of: zipSource),
+            archive: .zip,
+            installedFiles: ["ffmpeg"]
+        )
+        let downloader = FakeDownloader()
+        downloader.sources = [zipURL: zipSource]
+        let extractor = FakeExtractor()
+        extractor.onExtract = {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        extractor.errorAfterExtract = NSError(
+            domain: "FakeExtractor",
+            code: 7,
+            userInfo: [NSLocalizedDescriptionKey: "extraction failed"]
+        )
+        let installer = ToolInstaller(
+            toolsDirectory: toolsDirectory,
+            downloader: downloader,
+            extractor: extractor
+        )
+
+        let error = await installError {
+            _ = try await installer.install(specs: [spec], progress: { _ in })
+        }
+        XCTAssertEqual(error, .cancelled)
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: toolsDirectory.appendingPathComponent("ffmpeg").path
+            )
+        )
+        XCTAssertTrue(stagingDirectories(in: toolsDirectory).isEmpty)
+    }
+
+    func testCommitFailureRollsBackPreviousInstallAndCleansStaging() async throws {
+        let root = try makeTempRoot()
+        let toolsDirectory = root.appendingPathComponent("Tools", isDirectory: true)
+        let rawURL = URL(string: "https://example.test/yt-dlp-v2")!
+        let zipURL = URL(string: "https://example.test/ffmpeg-v2.zip")!
+        let rawSource = try makeFixture(in: root, named: "yt-dlp-v2-source", contents: "yt-dlp v2 binary")
+        let zipSource = try makeFixture(in: root, named: "ffmpeg-v2.zip", contents: "ffmpeg v2 archive")
+        let ffmpegFixture = try makeFixture(in: root, named: "ffmpeg-v2-fixture", contents: "ffmpeg v2 binary")
+        let ffprobeFixture = try makeFixture(in: root, named: "ffprobe-v2-fixture", contents: "ffprobe v2 binary")
+        let oldFiles = [
+            "yt-dlp": Data("old yt-dlp".utf8),
+            "ffmpeg": Data("old ffmpeg".utf8),
+            "ffprobe": Data("old ffprobe".utf8)
+        ]
+        try seedInstall(
+            toolsDirectory: toolsDirectory,
+            binaries: oldFiles,
+            manifest: InstalledToolManifest(
+                versions: ["yt-dlp": "1.0", "ffmpeg": "1.0"],
+                hashes: [
+                    "yt-dlp": String(repeating: "a", count: 64),
+                    "ffmpeg": String(repeating: "b", count: 64)
+                ],
+                installedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        )
+        let manifestURL = toolsDirectory.appendingPathComponent("manifest.json")
+        let manifestBefore = try Data(contentsOf: manifestURL)
+        let rawSpec = makeSpec(
+            id: "yt-dlp",
+            version: "2.0",
+            url: rawURL,
+            sha256: try sha256Hex(of: rawSource),
+            archive: .rawExecutable,
+            installedFiles: ["yt-dlp"]
+        )
+        let zipSpec = makeSpec(
+            id: "ffmpeg",
+            version: "2.0",
+            url: zipURL,
+            sha256: try sha256Hex(of: zipSource),
+            archive: .zip,
+            installedFiles: ["ffmpeg", "ffprobe"]
+        )
+        let downloader = FakeDownloader()
+        downloader.sources = [rawURL: rawSource, zipURL: zipSource]
+        let extractor = FakeExtractor()
+        extractor.files = ["ffmpeg": ffmpegFixture, "ffprobe": ffprobeFixture]
+        let fileManager = FaultInjectingFileManager()
+        fileManager.failPlacementDestination = "ffmpeg"
+        let installer = ToolInstaller(
+            toolsDirectory: toolsDirectory,
+            downloader: downloader,
+            extractor: extractor,
+            fileManager: fileManager
+        )
+
+        let error = await installError {
+            _ = try await installer.install(specs: [rawSpec, zipSpec], progress: { _ in })
+        }
+        guard let error, case let .installFailed(tool, reason) = error else {
+            XCTFail("Expected installFailed, got \(String(describing: error))")
+            return
+        }
+        XCTAssertEqual(tool, "ffmpeg")
+        XCTAssertEqual(reason, "injected move failure")
+        XCTAssertTrue(fileManager.hasFailedPlacement)
+
+        let defaultFileManager = FileManager.default
+        for (name, data) in oldFiles {
+            let url = toolsDirectory.appendingPathComponent(name)
+            XCTAssertEqual(try Data(contentsOf: url), data)
+            XCTAssertTrue(defaultFileManager.isExecutableFile(atPath: url.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: manifestURL), manifestBefore)
+        XCTAssertTrue(stagingDirectories(in: toolsDirectory).isEmpty)
+        let contents = try defaultFileManager.contentsOfDirectory(atPath: toolsDirectory.path)
+        XCTAssertEqual(Set(contents), Set(["yt-dlp", "ffmpeg", "ffprobe", "manifest.json"]))
+    }
+
+    func testRollbackRestoreFailureReportsErrorAndPreservesStaging() async throws {
+        let root = try makeTempRoot()
+        let toolsDirectory = root.appendingPathComponent("Tools", isDirectory: true)
+        let rawURL = URL(string: "https://example.test/yt-dlp-v2")!
+        let zipURL = URL(string: "https://example.test/ffmpeg-v2.zip")!
+        let rawSource = try makeFixture(in: root, named: "yt-dlp-v2-source", contents: "yt-dlp v2 binary")
+        let zipSource = try makeFixture(in: root, named: "ffmpeg-v2.zip", contents: "ffmpeg v2 archive")
+        let ffmpegFixture = try makeFixture(in: root, named: "ffmpeg-v2-fixture", contents: "ffmpeg v2 binary")
+        let ffprobeFixture = try makeFixture(in: root, named: "ffprobe-v2-fixture", contents: "ffprobe v2 binary")
+        let oldFiles = [
+            "yt-dlp": Data("old yt-dlp".utf8),
+            "ffmpeg": Data("old ffmpeg".utf8),
+            "ffprobe": Data("old ffprobe".utf8)
+        ]
+        try seedInstall(
+            toolsDirectory: toolsDirectory,
+            binaries: oldFiles,
+            manifest: InstalledToolManifest(
+                versions: ["yt-dlp": "1.0", "ffmpeg": "1.0"],
+                hashes: [
+                    "yt-dlp": String(repeating: "a", count: 64),
+                    "ffmpeg": String(repeating: "b", count: 64)
+                ],
+                installedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        )
+        let manifestURL = toolsDirectory.appendingPathComponent("manifest.json")
+        let manifestBefore = try Data(contentsOf: manifestURL)
+        let rawSpec = makeSpec(
+            id: "yt-dlp",
+            version: "2.0",
+            url: rawURL,
+            sha256: try sha256Hex(of: rawSource),
+            archive: .rawExecutable,
+            installedFiles: ["yt-dlp"]
+        )
+        let zipSpec = makeSpec(
+            id: "ffmpeg",
+            version: "2.0",
+            url: zipURL,
+            sha256: try sha256Hex(of: zipSource),
+            archive: .zip,
+            installedFiles: ["ffmpeg", "ffprobe"]
+        )
+        let downloader = FakeDownloader()
+        downloader.sources = [rawURL: rawSource, zipURL: zipSource]
+        let extractor = FakeExtractor()
+        extractor.files = ["ffmpeg": ffmpegFixture, "ffprobe": ffprobeFixture]
+        let fileManager = FaultInjectingFileManager()
+        fileManager.failPlacementDestination = "ffmpeg"
+        fileManager.failRestoreDestination = "ffmpeg"
+        let installer = ToolInstaller(
+            toolsDirectory: toolsDirectory,
+            downloader: downloader,
+            extractor: extractor,
+            fileManager: fileManager
+        )
+
+        let error = await installError {
+            _ = try await installer.install(specs: [rawSpec, zipSpec], progress: { _ in })
+        }
+        guard let error, case let .installFailed(tool, reason) = error else {
+            XCTFail("Expected installFailed, got \(String(describing: error))")
+            return
+        }
+        XCTAssertEqual(tool, "ffmpeg")
+        XCTAssertTrue(reason.localizedCaseInsensitiveContains("restor"))
+        let stagings = stagingDirectories(in: toolsDirectory)
+        XCTAssertEqual(stagings.count, 1)
+        if let staging = stagings.first {
+            XCTAssertTrue(reason.contains(staging))
+        }
+
+        let defaultFileManager = FileManager.default
+        for name in ["yt-dlp", "ffprobe"] {
+            let url = toolsDirectory.appendingPathComponent(name)
+            XCTAssertEqual(try Data(contentsOf: url), oldFiles[name])
+            XCTAssertTrue(defaultFileManager.isExecutableFile(atPath: url.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: manifestURL), manifestBefore)
+    }
+
+    func testInstallerCleansDownloadedFilesWhenSupported() async throws {
+        let root = try makeTempRoot()
+        let toolsDirectory = root.appendingPathComponent("Tools", isDirectory: true)
+        let rawURL = URL(string: "https://example.test/yt-dlp")!
+        let zipURL = URL(string: "https://example.test/ffmpeg.zip")!
+        let rawSource = try makeFixture(in: root, named: "yt-dlp-source", contents: "yt-dlp binary")
+        let zipSource = try makeFixture(in: root, named: "ffmpeg.zip", contents: "ffmpeg archive bytes")
+        let ffmpegFixture = try makeFixture(in: root, named: "ffmpeg-fixture", contents: "ffmpeg binary")
+        let rawSpec = makeSpec(
+            id: "yt-dlp",
+            version: "2026.12.12",
+            url: rawURL,
+            sha256: try sha256Hex(of: rawSource),
+            archive: .rawExecutable,
+            installedFiles: ["yt-dlp"]
+        )
+        let zipSpec = makeSpec(
+            id: "ffmpeg",
+            version: "9.1",
+            url: zipURL,
+            sha256: try sha256Hex(of: zipSource),
+            archive: .zip,
+            installedFiles: ["ffmpeg"]
+        )
+        let downloader = CleaningFakeDownloader()
+        downloader.sources = [rawURL: rawSource, zipURL: zipSource]
+        let extractor = FakeExtractor()
+        extractor.files = ["ffmpeg": ffmpegFixture]
+        let installer = ToolInstaller(
+            toolsDirectory: toolsDirectory,
+            downloader: downloader,
+            extractor: extractor
+        )
+
+        let result = try await installer.install(specs: [rawSpec, zipSpec], progress: { _ in })
+
+        XCTAssertEqual(result, ToolInstallResult(installedToolIDs: ["yt-dlp", "ffmpeg"]))
+        XCTAssertEqual(downloader.cleaned, [rawSource, zipSource])
     }
 }
