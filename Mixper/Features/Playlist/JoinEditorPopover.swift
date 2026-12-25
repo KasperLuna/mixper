@@ -73,7 +73,7 @@ struct JoinEditorPopover: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
-        .frame(width: 340)
+        .frame(width: 520)
     }
 
     private var hintText: String {
