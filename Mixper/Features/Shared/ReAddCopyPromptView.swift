@@ -14,7 +14,7 @@ struct ReAddCopyPromptView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Re-add to \(request.playlistName)")
                 .font(.headline)
-            Text("This Track already appears in other Playlists. Choose an occurrence to copy its subtitle, brief, and Cues, or start blank.")
+            Text("This Track already appears in other Playlists. Choose a previous placement to copy its subtitle, brief, and Cues, or start blank.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

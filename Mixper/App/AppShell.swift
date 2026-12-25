@@ -638,7 +638,8 @@ struct AppShellView: View {
                             focus: .info,
                             openedFromPlaylist: true
                         )
-                    }
+                    },
+                    onImportAudio: { shell.importAudioFiles(mode: .copyDefault) }
                 )
             } else if let library = shell.library, let catalog = shell.catalog {
                 StartPageView(

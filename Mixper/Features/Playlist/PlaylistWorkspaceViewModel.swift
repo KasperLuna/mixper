@@ -229,6 +229,17 @@ extension PlaylistEntryRole {
         case .walkOut: return "Walk-out"
         }
     }
+
+    var classTimeExplanation: String {
+        switch self {
+        case .walkIn:
+            return "Walk-in plays before class and is not counted in class time."
+        case .main:
+            return "Main plays during class and counts toward class time."
+        case .walkOut:
+            return "Walk-out plays after class and is not counted in class time."
+        }
+    }
 }
 
 typealias LiveSessionFactory = @MainActor (LiveLaunchPlan) -> LiveViewModel
@@ -2210,7 +2221,10 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             duration: mainDuration,
             entryCount: snapshot.entries.count,
             hasUnavailable: !preflight().unavailableEntryIDs.isEmpty,
-            trackTitles: ordered.map { tracksByID[$0.trackID]?.title ?? "" }
+            trackTitles: ordered.map { tracksByID[$0.trackID]?.title ?? "" },
+            hasPlayableMainEntry: ordered.contains { entry in
+                entry.role == .main && tracksByID[entry.trackID]?.status == .present
+            }
         )
     }
 

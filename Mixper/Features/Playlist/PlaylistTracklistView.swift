@@ -26,6 +26,7 @@ struct PlaylistTracklistView: View {
     var onShowInFinder: ((Track) -> Void)? = nil
     var onLocateTrack: ((UUID) -> Void)? = nil
     var onShowTrackInfo: ((UUID) -> Void)? = nil
+    var onImportAudio: (() -> Void)? = nil
 
     @State private var showingAddTracks = false
 
@@ -60,26 +61,7 @@ struct PlaylistTracklistView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Button {
-                    showingAddTracks = true
-                } label: {
-                    Label("Add Tracks", systemImage: "plus")
-                        .font(.callout.weight(.medium))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Add Tracks from the Track Library to Main")
-                .accessibilityLabel("Add Tracks")
-                .popover(isPresented: $showingAddTracks, arrowEdge: .trailing) {
-                    AddTracksPickerView(
-                        viewModel: viewModel,
-                        onCancel: { showingAddTracks = false }
-                    ) { trackIDs in
-                        viewModel.requestAddTracks(trackIDs)
-                        showingAddTracks = false
-                    }
-                }
+                addTracksButton
                 Spacer(minLength: 0)
                 Text("Tracklist")
                     .font(.caption.weight(.semibold))
@@ -117,6 +99,41 @@ struct PlaylistTracklistView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
     }
+
+    private var addTracksButton: some View {
+        Group {
+            if viewModel.snapshot.entries.isEmpty {
+                addTracksButtonBase
+                    .buttonStyle(.borderedProminent)
+            } else {
+                addTracksButtonBase
+                    .buttonStyle(.bordered)
+            }
+        }
+        .help("Add Tracks from the Track Library")
+        .accessibilityLabel("Add Tracks")
+        .popover(isPresented: $showingAddTracks, arrowEdge: .trailing) {
+            AddTracksPickerView(
+                viewModel: viewModel,
+                onImportAudio: onImportAudio,
+                onCancel: { showingAddTracks = false }
+            ) { trackIDs, role in
+                viewModel.requestAddTracks(trackIDs, role: role)
+                showingAddTracks = false
+            }
+        }
+    }
+
+    private var addTracksButtonBase: some View {
+        Button {
+            showingAddTracks = true
+        } label: {
+            Label("Add Tracks", systemImage: "plus")
+                .font(.callout.weight(.medium))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+    }
 }
 
 private struct TracklistSectionView: View {
@@ -128,10 +145,14 @@ private struct TracklistSectionView: View {
     let onShowTrackInfo: ((UUID) -> Void)?
 
     @State private var isEntryDropTargeted = false
-    @State private var isLibraryDropTargeted = false
 
-    private var isDropTargeted: Bool {
-        isEntryDropTargeted || isLibraryDropTargeted
+    private var emptySectionMessage: String {
+        switch section.role {
+        case .main:
+            return "No Main entries. Use Add Tracks to add from the Track Library."
+        case .walkIn, .walkOut:
+            return "No \(section.title) entries. Use Add Tracks, then move an entry here."
+        }
     }
 
     var body: some View {
@@ -152,14 +173,17 @@ private struct TracklistSectionView: View {
             if section.rows.isEmpty {
                 RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(
-                        isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.4),
+                        isEntryDropTargeted ? Color.accentColor : Color.secondary.opacity(0.4),
                         style: StrokeStyle(lineWidth: 1, dash: [4])
                     )
                     .frame(minHeight: 44)
                     .overlay {
-                        Text("Drop Tracks here")
+                        Text(emptySectionMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
                     }
                     .onDrop(
                         of: PlaylistEntryDrag.acceptedTypes,
@@ -193,18 +217,8 @@ private struct TracklistSectionView: View {
         .padding(6)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
+                .fill(isEntryDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
         )
-        .onDrop(of: [.plainText], isTargeted: $isLibraryDropTargeted) { providers in
-            guard providers.contains(where: {
-                $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
-            }) else { return false }
-            let role = section.role
-            LibraryTrackDragPayload.loadTrackIDs(from: providers) { trackIDs in
-                _ = viewModel.addTracks(trackIDs, role: role)
-            }
-            return true
-        }
     }
 
     private func nextEntryID(after entryID: UUID) -> UUID? {
@@ -359,14 +373,19 @@ private struct TracklistRowView: View {
 
     @ViewBuilder
     private var contextMenuContent: some View {
-        Menu("Move to Role") {
-            ForEach([PlaylistEntryRole.walkIn, .main, .walkOut], id: \.rawValue) { role in
-                Button(role.displayName) {
-                    moveToRole(role)
-                }
-                .disabled(role == row.entry.role)
-            }
+        Button("Move to Walk-in") {
+            moveToRole(.walkIn)
         }
+        .disabled(row.entry.role == .walkIn)
+        Button("Move to Main") {
+            moveToRole(.main)
+        }
+        .disabled(row.entry.role == .main)
+        Button("Move to Walk-out") {
+            moveToRole(.walkOut)
+        }
+        .disabled(row.entry.role == .walkOut)
+        Divider()
         Button("Remove from Playlist", role: .destructive) {
             viewModel.removeEntries(ids: [row.id])
         }
@@ -621,16 +640,32 @@ private struct EmptySectionEntryDropDelegate: DropDelegate {
 
 private struct AddTracksPickerView: View {
     @ObservedObject var viewModel: PlaylistWorkspaceViewModel
+    var onImportAudio: (() -> Void)? = nil
     let onCancel: () -> Void
-    let onAdd: ([UUID]) -> Void
+    let onAdd: ([UUID], PlaylistEntryRole) -> Void
 
     @State private var selection: Set<UUID> = []
     @State private var searchText = ""
+    @State private var role: PlaylistEntryRole = .main
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Add Tracks to Main")
+            Text("Add Tracks")
                 .font(.headline)
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Playlist section", selection: $role) {
+                    ForEach([PlaylistEntryRole.walkIn, .main, .walkOut], id: \.rawValue) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Playlist section")
+                Text(role.classTimeExplanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
@@ -641,17 +676,41 @@ private struct AddTracksPickerView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+            let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             let tracks = viewModel.addableTracks(matching: searchText)
             if tracks.isEmpty {
-                Text(
-                    searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? "No Tracks in the Track Library."
-                        : "No Tracks match “\(searchText)”."
-                )
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 12)
+                if trimmedSearch.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("No Tracks in the Track Library.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let onImportAudio {
+                            Button {
+                                onCancel()
+                                DispatchQueue.main.async {
+                                    onImportAudio()
+                                }
+                            } label: {
+                                Text("Import Audio Files…")
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(.vertical, 12)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("No Tracks match “\(searchText)”.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Clear Search") {
+                            searchText = ""
+                        }
+                    }
+                    .padding(.vertical, 12)
+                }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
@@ -674,11 +733,12 @@ private struct AddTracksPickerView: View {
                         .map(\.id)
                         .filter { selection.contains($0) }
                     guard !ordered.isEmpty else { return }
-                    onAdd(ordered)
+                    onAdd(ordered, role)
                 } label: {
-                    Text("Add Tracks")
+                    Text("Add to \(role.displayName)")
                         .frame(minHeight: 44)
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(selection.isEmpty)
             }

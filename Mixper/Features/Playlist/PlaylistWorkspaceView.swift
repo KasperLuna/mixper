@@ -9,6 +9,7 @@ struct PlaylistWorkspaceView: View {
     var onShowInFinder: ((Track) -> Void)? = nil
     var onLocateTrack: ((UUID) -> Void)? = nil
     var onShowTrackInfo: ((UUID) -> Void)? = nil
+    var onImportAudio: (() -> Void)? = nil
     var onTogglePlayPause: (() -> Void)? = nil
     var onPrevious: (() -> Void)? = nil
     var onNext: (() -> Void)? = nil
@@ -100,7 +101,8 @@ struct PlaylistWorkspaceView: View {
                     viewModel: viewModel,
                     onShowInFinder: onShowInFinder,
                     onLocateTrack: onLocateTrack,
-                    onShowTrackInfo: onShowTrackInfo
+                    onShowTrackInfo: onShowTrackInfo,
+                    onImportAudio: onImportAudio
                 )
                 .frame(width: layout.sidebarWidth)
                 WorkspaceResizeHandle(

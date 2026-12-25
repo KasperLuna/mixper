@@ -2412,4 +2412,70 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
             accuracy: 0.0001
         )
     }
+
+    func testPlaylistEntryRoleClassTimeExplanations() {
+        XCTAssertEqual(
+            PlaylistEntryRole.walkIn.classTimeExplanation,
+            "Walk-in plays before class and is not counted in class time."
+        )
+        XCTAssertEqual(
+            PlaylistEntryRole.main.classTimeExplanation,
+            "Main plays during class and counts toward class time."
+        )
+        XCTAssertEqual(
+            PlaylistEntryRole.walkOut.classTimeExplanation,
+            "Walk-out plays after class and is not counted in class time."
+        )
+    }
+
+    func testRequestAddTracksRolePathsAddToChosenSection() throws {
+        let env = try makeEnvironment()
+        let walkInTrack = try importTrack(seconds: 4, frequency: 220, name: "walkin.wav", into: env)
+        let mainTrack = try importTrack(seconds: 4, frequency: 330, name: "main.wav", into: env)
+        let walkOutTrack = try importTrack(seconds: 4, frequency: 440, name: "walkout.wav", into: env)
+        let defaultTrack = try importTrack(seconds: 4, frequency: 550, name: "default.wav", into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+
+        vm.requestAddTracks([walkInTrack.id], role: .walkIn)
+        vm.requestAddTracks([mainTrack.id], role: .main)
+        vm.requestAddTracks([walkOutTrack.id], role: .walkOut)
+        vm.requestAddTracks([defaultTrack.id])
+
+        XCTAssertEqual(vm.snapshot.entries.map(\.role), [.walkIn, .main, .main, .walkOut])
+        XCTAssertEqual(
+            vm.snapshot.entries.filter { $0.role == .walkIn }.map(\.trackID),
+            [walkInTrack.id]
+        )
+        XCTAssertEqual(
+            vm.snapshot.entries.filter { $0.role == .main }.map(\.trackID),
+            [mainTrack.id, defaultTrack.id]
+        )
+        XCTAssertEqual(
+            vm.snapshot.entries.filter { $0.role == .walkOut }.map(\.trackID),
+            [walkOutTrack.id]
+        )
+    }
+
+    func testCatalogSummaryHasPlayableMainEntryFollowsPresentMainEntries() throws {
+        let env = try makeEnvironment()
+        let walkInTrack = try importTrack(seconds: 4, frequency: 220, name: "walkin.wav", into: env)
+        let mainTrack = try importTrack(seconds: 4, frequency: 330, name: "main.wav", into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let walkIn = makeEntry(playlistID: playlist.id, trackID: walkInTrack.id, role: .walkIn, position: 0)
+        try save(playlist: playlist, entries: [walkIn], into: env)
+
+        let vm = makeViewModel(playlistID: playlist.id, environment: env)
+        XCTAssertFalse(vm.catalogSummary.hasPlayableMainEntry)
+
+        let main = makeEntry(playlistID: playlist.id, trackID: mainTrack.id, role: .main, position: 1)
+        try save(playlist: playlist, entries: [walkIn, main], into: env)
+        vm.reload()
+        XCTAssertTrue(vm.catalogSummary.hasPlayableMainEntry)
+
+        try env.libraryRepository.markTrackDeleted(id: mainTrack.id)
+        vm.reload()
+        XCTAssertTrue(vm.catalogSummary.hasUnavailable)
+        XCTAssertFalse(vm.catalogSummary.hasPlayableMainEntry)
+    }
 }

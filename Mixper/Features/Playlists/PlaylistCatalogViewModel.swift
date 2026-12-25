@@ -8,6 +8,7 @@ struct PlaylistCatalogCard: Identifiable, Equatable {
     let entryCount: Int
     let hasUnavailable: Bool
     let trackTitles: [String]
+    let hasPlayableMainEntry: Bool
 
     var id: UUID { playlist.id }
 }
@@ -103,6 +104,9 @@ final class PlaylistCatalogViewModel: ObservableObject {
             guard let track = tracksByID[entry.trackID] else { return true }
             return track.status != .present
         }
+        let hasPlayableMainEntry = ordered.contains { entry in
+            entry.role == .main && tracksByID[entry.trackID]?.status == .present
+        }
         let program = PlaybackProgramBuilder.build(
             playlist: snapshot.playlist,
             entries: snapshot.entries,
@@ -122,7 +126,8 @@ final class PlaylistCatalogViewModel: ObservableObject {
             hasUnavailable: hasUnavailable,
             trackTitles: ordered.map { entry in
                 tracksByID[entry.trackID]?.title ?? ""
-            }
+            },
+            hasPlayableMainEntry: hasPlayableMainEntry
         )
     }
 
@@ -272,14 +277,6 @@ final class PlaylistCatalogViewModel: ObservableObject {
 
     func dismissAddNotice() {
         addNotice = nil
-    }
-
-    func handleDrop(tracks: [UUID], playlistID: UUID) {
-        addTracks(trackIDs: tracks, to: playlistID)
-    }
-
-    func handleDrop(payloads: [LibraryTrackDragPayload], playlistID: UUID) {
-        handleDrop(tracks: payloads.flatMap(\.trackIDs), playlistID: playlistID)
     }
 
     // MARK: - Cover / status helpers

@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 
 /// Cover-card for one Playlist: mosaic of the first up to four Main Tracks,
 /// title, wall-clock Main duration, track count, and an explicit caution
@@ -14,58 +13,71 @@ struct PlaylistCardView: View {
     let onDuplicate: () -> Void
     let onDelete: () -> Void
     let onSetAutoNormalize: (Bool) -> Void
-    let onDropTracks: ([UUID]) -> Void
     var isEditingName: Bool = false
     var nameDraft: Binding<String> = .constant("")
     var onCommitName: (() -> Void)? = nil
     var onCancelName: (() -> Void)? = nil
 
-    @State private var isDropTargeted = false
-
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if isEditingName {
                 cardContent
+                    .padding(10)
             } else {
                 Button(action: onOpen) {
                     cardContent
+                        .padding(10)
+                        .contentShape(RoundedRectangle(cornerRadius: 14))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(accessibilityText)
                 .help(card.playlist.name)
                 .contextMenu {
                     Button("Open", action: onOpen)
-                    Button("Rename…", action: onRename)
-                    Button("Duplicate", action: onDuplicate)
-                    Divider()
-                    Button("Delete…", role: .destructive, action: onDelete)
-                    Toggle(
-                        "Auto Normalize",
-                        isOn: Binding(
-                            get: { card.playlist.autoNormalize },
-                            set: { onSetAutoNormalize($0) }
-                        )
-                    )
+                    playlistActions
                 }
             }
+            footer
         }
-        .onDrop(of: [.plainText], isTargeted: $isDropTargeted) { providers in
-            guard providers.contains(where: {
-                $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
-            }) else { return false }
-            LibraryTrackDragPayload.loadTrackIDs(from: providers) { trackIDs in
-                onDropTracks(trackIDs)
-            }
-            return true
-        }
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
         .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
-                    .padding(2)
-                    .allowsHitTesting(false)
-            }
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
         }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button("Open", action: onOpen)
+                .buttonStyle(.bordered)
+            Spacer(minLength: 0)
+            Menu {
+                playlistActions
+            } label: {
+                Label("More", systemImage: "ellipsis.circle")
+            }
+            .accessibilityLabel("Playlist actions")
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private var playlistActions: some View {
+        Button("Rename…", action: onRename)
+        Button("Duplicate", action: onDuplicate)
+        Toggle(
+            "Auto Normalize",
+            isOn: Binding(
+                get: { card.playlist.autoNormalize },
+                set: { onSetAutoNormalize($0) }
+            )
+        )
+        Divider()
+        Button("Delete…", role: .destructive, action: onDelete)
     }
 
     private var cardContent: some View {
@@ -119,16 +131,6 @@ struct PlaylistCardView: View {
                 .accessibilityLabel("Contains unavailable Tracks")
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 14))
     }
 
     // MARK: - Mosaic

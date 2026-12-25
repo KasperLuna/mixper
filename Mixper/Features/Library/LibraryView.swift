@@ -9,8 +9,8 @@ extension UTType {
     )
 }
 
-/// Drag payload for Library Tracks; Task 8's Playlist drop targets decode this
-/// to append the selected Tracks to Main.
+/// Drag payload for Library Tracks, used to assign selected Tracks to a
+/// Library Folder.
 struct LibraryTrackDragPayload: Codable, Equatable, Transferable {
     let trackIDs: [UUID]
 
@@ -1115,12 +1115,12 @@ private final class LibraryTrackDragSurfaceView: NSView, NSDraggingSource {
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        toolTip = "Click and drag to a Folder or Playlist"
+        toolTip = "Click and drag to a Library Folder"
     }
 
     func configureAccessibility(_ title: String) {
         setAccessibilityLabel("Drag Track \(title)")
-        setAccessibilityHelp("Click and drag to a Folder or Playlist")
+        setAccessibilityHelp("Click and drag to a Library Folder")
     }
 
     override var isFlipped: Bool { true }

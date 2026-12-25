@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Playlists tab: cover-card grid with New Playlist, rename and delete
-/// confirmations, and drop targets for Library Tracks.
+/// confirmations.
 struct PlaylistCatalogView: View {
     @ObservedObject var viewModel: PlaylistCatalogViewModel
     @State private var inlineEdit: InlineNameEdit?
@@ -151,9 +151,6 @@ struct PlaylistCatalogView: View {
                         onSetAutoNormalize: { enabled in
                             viewModel.setAutoNormalize(playlistID: card.id, enabled: enabled)
                         },
-                        onDropTracks: { trackIDs in
-                            viewModel.handleDrop(tracks: trackIDs, playlistID: card.id)
-                        },
                         isEditingName: isEditing,
                         nameDraft: Binding(
                             get: { isEditing ? (inlineEdit?.draftName ?? "") : card.playlist.name },
@@ -180,7 +177,7 @@ struct PlaylistCatalogView: View {
                 .foregroundStyle(.secondary)
             Text("No Playlists Yet")
                 .font(.headline)
-            Text("Create a Playlist to arrange Tracks, or drag Tracks from the Track Library.")
+            Text("Create a Playlist, then open it to add Tracks with Add Tracks.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -189,6 +186,7 @@ struct PlaylistCatalogView: View {
             } label: {
                 Label("New Playlist", systemImage: "plus")
             }
+            .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)

@@ -275,7 +275,7 @@ final class PlaylistCatalogViewModelTests: XCTestCase {
         XCTAssertEqual(loaded.entries[3].join, .crossfade1s)
         XCTAssertEqual(vm.cards.first { $0.id == playlist.id }?.entryCount, 5)
 
-        vm.handleDrop(tracks: [trackC.id], playlistID: playlist.id)
+        vm.addTracks(trackIDs: [trackC.id], to: playlist.id)
 
         loaded = try env.playlistRepository.loadSnapshot(playlistID: playlist.id)
         XCTAssertEqual(loaded.entries.map(\.role), [.walkIn, .main, .main, .main, .main, .walkOut])
@@ -416,5 +416,69 @@ final class PlaylistCatalogViewModelTests: XCTestCase {
 
         let shortCard = try XCTUnwrap(vm.cards.first { $0.id == short.id })
         XCTAssertEqual(shortCard.coverTrackIDs, [mains[0].id, mains[1].id])
+    }
+
+    func testCardHasPlayableMainEntryFalseForWalkInOnly() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 3, frequency: 440, name: "walkin.wav", into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Walk-in Only")
+        let walkIn = makeEntry(playlistID: playlist.id, trackID: track.id, role: .walkIn, position: 0)
+        try env.playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: [walkIn],
+                cues: [],
+                edits: [],
+                segmentsByTrack: [:]
+            )
+        )
+
+        let vm = makeViewModel(env)
+        let card = try XCTUnwrap(vm.cards.first { $0.id == playlist.id })
+        XCTAssertFalse(card.hasPlayableMainEntry)
+    }
+
+    func testCardHasPlayableMainEntryTrueWhenMainTrackPresent() throws {
+        let env = try makeEnvironment()
+        let track = try importTrack(seconds: 3, frequency: 440, name: "main.wav", into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Main")
+        let main = makeEntry(playlistID: playlist.id, trackID: track.id, role: .main, position: 0)
+        try env.playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: [main],
+                cues: [],
+                edits: [],
+                segmentsByTrack: [:]
+            )
+        )
+
+        let vm = makeViewModel(env)
+        let card = try XCTUnwrap(vm.cards.first { $0.id == playlist.id })
+        XCTAssertTrue(card.hasPlayableMainEntry)
+    }
+
+    func testCardHasPlayableMainEntryFalseWhenMainTrackUnavailable() throws {
+        let env = try makeEnvironment()
+        let mainTrack = try importTrack(seconds: 3, frequency: 440, name: "main.wav", into: env)
+        let walkInTrack = try importTrack(seconds: 3, frequency: 550, name: "walkin.wav", into: env)
+        let playlist = try env.playlistRepository.createPlaylist(name: "Deleted Main")
+        let main = makeEntry(playlistID: playlist.id, trackID: mainTrack.id, role: .main, position: 0)
+        let walkIn = makeEntry(playlistID: playlist.id, trackID: walkInTrack.id, role: .walkIn, position: 1)
+        try env.playlistRepository.saveSnapshot(
+            PlaylistSnapshot(
+                playlist: playlist,
+                entries: [main, walkIn],
+                cues: [],
+                edits: [],
+                segmentsByTrack: [:]
+            )
+        )
+        try env.libraryRepository.markTrackDeleted(id: mainTrack.id)
+
+        let vm = makeViewModel(env)
+        let card = try XCTUnwrap(vm.cards.first { $0.id == playlist.id })
+        XCTAssertTrue(card.hasUnavailable)
+        XCTAssertFalse(card.hasPlayableMainEntry)
     }
 }
