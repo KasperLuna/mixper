@@ -1,7 +1,7 @@
 # Playlist Workspace UX Fixes
 
 Date: 2026-12-25
-Status: Draft — pending approval
+Status: Approved (shared understanding confirmed 2026-12-25)
 Related: `CONTEXT.md`, `docs/superpowers/specs/2026-12-25-track-library-playlist-workspace-design.md`
 
 ## Intent

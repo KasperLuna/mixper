@@ -144,6 +144,7 @@ struct EditTopBand: View {
                     editor: viewModel.waveformEditor,
                     isInteractive: viewModel.mode == .edit,
                     placeholderText: "Select a Track",
+                    unavailableMessage: editUnavailableMessage,
                     onSelectHit: { hit in
                         guard viewModel.canAnnotateWaveform else { return }
                         viewModel.handleWaveformHit(hit)
@@ -157,7 +158,6 @@ struct EditTopBand: View {
                 )
                 Color.clear
                     .frame(width: 1, height: 1)
-                    .position(x: anchorX, y: 0)
                     .popover(
                         isPresented: Binding(
                             get: { viewModel.waveformPopover != nil },
@@ -175,6 +175,7 @@ struct EditTopBand: View {
                                 .id(popover.id)
                         }
                     }
+                    .position(x: anchorX, y: 0)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -245,6 +246,17 @@ struct EditTopBand: View {
     }
 
     // MARK: - Helpers
+
+    private var editUnavailableMessage: String? {
+        guard let entryID = viewModel.selectedEntryID,
+              let entry = viewModel.snapshot.entries.first(where: { $0.id == entryID }) else {
+            return nil
+        }
+        if let track = viewModel.tracksByID[entry.trackID], track.status == .present {
+            return nil
+        }
+        return "Unavailable"
+    }
 
     private var playlistTitle: String {
         let name = viewModel.snapshot.playlist.name.trimmingCharacters(in: .whitespacesAndNewlines)

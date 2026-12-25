@@ -230,10 +230,17 @@ private struct InlineNameField: NSViewRepresentable {
         field.placeholderString = "Playlist name"
         field.setAccessibilityLabel("Playlist name")
         context.coordinator.field = field
+        context.coordinator.installMouseMonitor()
         DispatchQueue.main.async {
-            guard let window = field.window else { return }
-            window.makeFirstResponder(field)
-            field.currentEditor()?.selectAll(nil)
+            if let window = field.window {
+                window.makeFirstResponder(field)
+                field.currentEditor()?.selectAll(nil)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    field.window?.makeFirstResponder(field)
+                    field.currentEditor()?.selectAll(nil)
+                }
+            }
         }
         return field
     }
@@ -245,13 +252,45 @@ private struct InlineNameField: NSViewRepresentable {
         }
     }
 
+    static func dismantleNSView(_ nsView: NSTextField, coordinator: Coordinator) {
+        coordinator.uninstallMouseMonitor()
+    }
+
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: InlineNameField
         weak var field: NSTextField?
         private var finished = false
+        private var mouseMonitor: Any?
 
         init(_ parent: InlineNameField) {
             self.parent = parent
+        }
+
+        func installMouseMonitor() {
+            guard mouseMonitor == nil else { return }
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown]
+            ) { [weak self] event in
+                guard let self,
+                      !self.finished,
+                      let field = self.field,
+                      let window = field.window,
+                      event.window === window else {
+                    return event
+                }
+                let point = field.convert(event.locationInWindow, from: nil)
+                if !field.bounds.contains(point) {
+                    self.finish(commit: true)
+                }
+                return event
+            }
+        }
+
+        func uninstallMouseMonitor() {
+            if let mouseMonitor {
+                NSEvent.removeMonitor(mouseMonitor)
+                self.mouseMonitor = nil
+            }
         }
 
         func controlTextDidChange(_ obj: Notification) {
@@ -282,6 +321,7 @@ private struct InlineNameField: NSViewRepresentable {
         private func finish(commit: Bool) {
             guard !finished else { return }
             finished = true
+            uninstallMouseMonitor()
             if commit, let field {
                 parent.text = field.stringValue
             }
@@ -289,6 +329,12 @@ private struct InlineNameField: NSViewRepresentable {
                 parent.onCommit()
             } else {
                 parent.onCancel()
+            }
+        }
+
+        deinit {
+            if let mouseMonitor {
+                NSEvent.removeMonitor(mouseMonitor)
             }
         }
     }

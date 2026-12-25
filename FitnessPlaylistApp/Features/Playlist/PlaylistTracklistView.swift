@@ -163,8 +163,13 @@ private struct TracklistSectionView: View {
                         onLocateTrack: onLocateTrack,
                         onShowTrackInfo: onShowTrackInfo
                     )
-                    if row.id != lastEntryID {
-                        JoinChipView(viewModel: viewModel, join: row.join, entryID: row.id)
+                    if let nextID = nextEntryID(after: row.id) {
+                        JoinChipView(
+                            viewModel: viewModel,
+                            join: row.join,
+                            entryID: row.id,
+                            dropTargetID: nextID
+                        )
                     }
                 }
             }
@@ -181,6 +186,13 @@ private struct TracklistSectionView: View {
         } isTargeted: { targeted in
             isLibraryDropTargeted = targeted
         }
+    }
+
+    private func nextEntryID(after entryID: UUID) -> UUID? {
+        let rows = viewModel.tracklistSections.flatMap(\.rows)
+        guard let index = rows.firstIndex(where: { $0.id == entryID }),
+              index + 1 < rows.count else { return nil }
+        return rows[index + 1].id
     }
 
     private func handleEntryDrop(_ payloads: [PlaylistEntryDragPayload]) -> Bool {
@@ -252,7 +264,11 @@ private struct TracklistRowView: View {
                 }
             }
             .accessibilityLabel(accessibilityText)
+            .accessibilityAddTraits(.isButton)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityAction {
+                viewModel.selectEntry(id: row.id)
+            }
     }
 
     private var insertionLine: some View {
@@ -439,8 +455,10 @@ private struct JoinChipView: View {
     @ObservedObject var viewModel: PlaylistWorkspaceViewModel
     let join: Join
     let entryID: UUID
+    let dropTargetID: UUID
 
     @State private var showingPopover = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -476,6 +494,25 @@ private struct JoinChipView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+        .onDrop(
+            of: [UTType.playlistEntryID],
+            delegate: JoinChipDropDelegate(
+                targetID: dropTargetID,
+                viewModel: viewModel,
+                isTargeted: $isDropTargeted
+            )
+        )
+        .overlay(alignment: .bottom) {
+            if isDropTargeted {
+                Rectangle()
+                    .fill(Color.accentColor)
+                    .frame(height: 2)
+                    .offset(y: 2)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private var labelText: String {
@@ -505,6 +542,42 @@ private struct JoinChipView: View {
         guard seconds.isFinite else { return "0 s" }
         let rounded = (max(seconds, 0) * 100).rounded() / 100
         return String(format: "%g s", rounded)
+    }
+}
+
+private struct JoinChipDropDelegate: DropDelegate {
+    let targetID: UUID
+    let viewModel: PlaylistWorkspaceViewModel
+    @Binding var isTargeted: Bool
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard !info.itemProviders(for: [UTType.playlistEntryID]).isEmpty else {
+            isTargeted = false
+            return nil
+        }
+        isTargeted = true
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard let provider = info.itemProviders(for: [UTType.playlistEntryID]).first else {
+            return false
+        }
+        let targetID = self.targetID
+        let viewModel = self.viewModel
+        provider.loadTransferable(type: PlaylistEntryDragPayload.self) { result in
+            guard case let .success(payload) = result,
+                  let sourceID = payload.entryIDs.first else { return }
+            Task { @MainActor in
+                _ = viewModel.moveEntry(id: sourceID, beforeOrAfter: targetID, after: false)
+            }
+        }
+        return true
     }
 }
 

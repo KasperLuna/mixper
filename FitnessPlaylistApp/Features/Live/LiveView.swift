@@ -880,6 +880,7 @@ private struct LiveHoldToJumpRow<Content: View>: View {
     var body: some View {
         if canJump {
             rowBody
+                .contentShape(Rectangle())
                 .onLongPressGesture(
                     minimumDuration: Self.holdSeconds,
                     maximumDistance: 24,
@@ -896,8 +897,15 @@ private struct LiveHoldToJumpRow<Content: View>: View {
                     stopTimer()
                     gesture.end()
                 }
+                .help("Press and hold to jump to this Track")
                 .accessibilityHint("Press and hold to jump to this Track")
                 .accessibilityAddTraits(.isButton)
+                .accessibilityAction {
+                    onJump()
+                }
+                .accessibilityAction(named: Text("Jump to Track")) {
+                    onJump()
+                }
         } else {
             rowBody
         }

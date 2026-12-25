@@ -16,19 +16,21 @@ struct SharedWaveformPanel: View {
                 .strokeBorder(Color.secondary.opacity(0.22))
 
             if let unavailableMessage {
-                VStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .accessibilityHidden(true)
                     Text(unavailableMessage)
                         .font(.callout.weight(.semibold))
-                    Text("Waveform not shown")
+                    Text("— waveform not shown")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(8)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             } else if editor.track == nil {
-                VStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Image(systemName: "waveform")
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
@@ -36,7 +38,8 @@ struct SharedWaveformPanel: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(8)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             } else {
                 GeometryReader { proxy in
                     ZStack(alignment: .topLeading) {
@@ -61,18 +64,17 @@ struct SharedWaveformPanel: View {
     }
 
     private var pendingOverlay: some View {
-        VStack(spacing: 4) {
+        HStack(spacing: 6) {
             ProgressView()
                 .controlSize(.small)
             Text("Waveform pending")
-                .font(.callout.weight(.semibold))
-            Text("Annotation actions are disabled until analysis finishes.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.caption.weight(.semibold))
         }
-        .padding(10)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
         .allowsHitTesting(false)
+        .help("Annotation actions are disabled until analysis finishes.")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Waveform pending analysis. Annotation actions disabled.")
     }
