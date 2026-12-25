@@ -356,6 +356,217 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(delivered.count, 1)
     }
 
+    private final class FakeToolSetLocator: DownloadToolSetLocating {
+        var set: InstalledToolSet?
+        var locateCount = 0
+
+        func locateSet() -> InstalledToolSet? {
+            locateCount += 1
+            return set
+        }
+    }
+
+    private final class FakeToolInstaller: DownloadToolInstalling {
+        var installCalls: [[ToolSpec]] = []
+        var installHandler: ((
+            _ specs: [ToolSpec],
+            _ progress: @escaping (ToolInstallProgress) -> Void
+        ) async throws -> ToolInstallResult)?
+        var errorToThrow: Error?
+        var result = ToolInstallResult(installedToolIDs: [])
+
+        func install(
+            specs: [ToolSpec],
+            progress: @escaping (ToolInstallProgress) -> Void
+        ) async throws -> ToolInstallResult {
+            installCalls.append(specs)
+            if let installHandler {
+                return try await installHandler(specs, progress)
+            }
+            if let errorToThrow {
+                throw errorToThrow
+            }
+            return result
+        }
+    }
+
+    private func makeDownloadEnvironment(
+        downloadTools: DownloadToolsModel? = nil
+    ) throws -> (vm: LibraryViewModel, folder: SourceFolder) {
+        let store = try LibraryStore.makeInMemoryForTesting()
+        let root = try makeTempDir()
+        let importer = Importer(store: store, libraryRoot: root)
+        let repository = LibraryRepository(store: store, libraryRoot: root)
+        let playlists = PlaylistRepository(store: store)
+        let vm = LibraryViewModel(
+            store: store,
+            repository: repository,
+            playlistRepository: playlists,
+            importer: importer,
+            downloadTools: downloadTools
+        )
+        let folder = try repository.addSourceFolder(url: root, mode: .copyDefault)
+        vm.refresh()
+        return (vm, folder)
+    }
+
+    func testValidateDownloadDoesNotEnqueueAndRejectsNonHTTPS() throws {
+        let (vm, folder) = try makeDownloadEnvironment()
+
+        let valid = vm.validateDownload(
+            urlsText: "https://youtu.be/abc",
+            folderID: folder.id
+        )
+        guard case let .success(input) = valid else {
+            XCTFail("Expected success, got \(valid)")
+            return
+        }
+        XCTAssertEqual(input.urls, [URL(string: "https://youtu.be/abc")!])
+        XCTAssertEqual(input.destinationFolder, folder.path)
+        XCTAssertTrue(vm.downloadQueue.jobs.isEmpty)
+        XCTAssertNil(vm.errorMessage)
+
+        vm.enqueueDownload(input)
+        XCTAssertEqual(vm.downloadQueue.jobs.count, 1)
+
+        let rejected = vm.validateDownload(
+            urlsText: "http://example.com/audio",
+            folderID: folder.id
+        )
+        guard case let .failure(message) = rejected else {
+            XCTFail("Expected failure, got \(rejected)")
+            return
+        }
+        XCTAssertEqual(message, "Enter a valid https URL.")
+        XCTAssertEqual(vm.errorMessage, message)
+        XCTAssertEqual(vm.downloadQueue.jobs.count, 1)
+    }
+
+    func testStartDownloadStillValidatesAndEnqueues() throws {
+        let (vm, folder) = try makeDownloadEnvironment()
+
+        XCTAssertEqual(
+            vm.startDownload(urlsText: "   ", folderID: folder.id),
+            "Enter at least one URL."
+        )
+        XCTAssertEqual(
+            vm.startDownload(urlsText: "http://example.com/audio", folderID: folder.id),
+            "Enter a valid https URL."
+        )
+        XCTAssertEqual(
+            vm.startDownload(
+                urlsText: "https://open.spotify.com/track/x",
+                folderID: folder.id
+            ),
+            DownloadError.spotifyUnsupported.localizedDescription
+        )
+        XCTAssertTrue(vm.downloadQueue.jobs.isEmpty)
+
+        XCTAssertNil(
+            vm.startDownload(urlsText: "https://youtu.be/abc", folderID: folder.id)
+        )
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.downloadQueue.jobs.count, 1)
+    }
+
+    func testStartDownloadAfterPreparingToolsOutcomes() async throws {
+        let readySet = InstalledToolSet(
+            source: .managed,
+            versions: ["yt-dlp": "2026.12.12", "ffmpeg": "9.1"]
+        )
+
+        // Ready tools start immediately without installing.
+        let readyLocator = FakeToolSetLocator()
+        readyLocator.set = readySet
+        let readyInstaller = FakeToolInstaller()
+        let readyModel = DownloadToolsModel(
+            locator: readyLocator,
+            installer: readyInstaller
+        )
+        readyModel.refresh()
+        let readyEnvironment = try makeDownloadEnvironment(downloadTools: readyModel)
+        let started = await readyEnvironment.vm.startDownloadAfterPreparingTools(
+            urlsText: "https://youtu.be/one",
+            folderID: readyEnvironment.folder.id
+        )
+        XCTAssertEqual(started, .started)
+        XCTAssertEqual(readyEnvironment.vm.downloadQueue.jobs.count, 1)
+        XCTAssertTrue(readyInstaller.installCalls.isEmpty)
+
+        // Installer failure reports the model's failure message and enqueues nothing.
+        let failureLocator = FakeToolSetLocator()
+        let failureInstaller = FakeToolInstaller()
+        failureInstaller.errorToThrow = ToolInstallError.downloadFailed(
+            tool: "ffmpeg",
+            reason: "offline"
+        )
+        let failureModel = DownloadToolsModel(
+            locator: failureLocator,
+            installer: failureInstaller
+        )
+        failureModel.refresh()
+        let failureEnvironment = try makeDownloadEnvironment(downloadTools: failureModel)
+        let failed = await failureEnvironment.vm.startDownloadAfterPreparingTools(
+            urlsText: "https://youtu.be/two",
+            folderID: failureEnvironment.folder.id
+        )
+        guard case let .failed(message) = failed else {
+            XCTFail("Expected failure, got \(failed)")
+            return
+        }
+        XCTAssertTrue(message.contains("offline"))
+        XCTAssertTrue(failureEnvironment.vm.downloadQueue.jobs.isEmpty)
+        XCTAssertTrue(failureInstaller.installCalls.count == 1)
+
+        // Cancelled install returns cancelled and enqueues nothing.
+        let cancelLocator = FakeToolSetLocator()
+        let cancelInstaller = FakeToolInstaller()
+        cancelInstaller.installHandler = { _, _ in
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+            return ToolInstallResult(installedToolIDs: ["yt-dlp", "ffmpeg"])
+        }
+        let cancelModel = DownloadToolsModel(
+            locator: cancelLocator,
+            installer: cancelInstaller
+        )
+        cancelModel.refresh()
+        let cancelEnvironment = try makeDownloadEnvironment(downloadTools: cancelModel)
+        let cancelTask = Task {
+            await cancelEnvironment.vm.startDownloadAfterPreparingTools(
+                urlsText: "https://youtu.be/three",
+                folderID: cancelEnvironment.folder.id
+            )
+        }
+        for _ in 0..<200 {
+            await Task.yield()
+            if cancelModel.isBusy { break }
+        }
+        XCTAssertTrue(cancelModel.isBusy)
+        cancelModel.cancel()
+        let cancelled = await cancelTask.value
+        XCTAssertEqual(cancelled, .cancelled)
+        XCTAssertTrue(cancelEnvironment.vm.downloadQueue.jobs.isEmpty)
+
+        // Invalid input fails before touching the install model.
+        let invalidLocator = FakeToolSetLocator()
+        let invalidInstaller = FakeToolInstaller()
+        let invalidSet = InstalledToolSet(source: .system, versions: [:])
+        invalidLocator.set = invalidSet
+        let invalidModel = DownloadToolsModel(
+            locator: invalidLocator,
+            installer: invalidInstaller
+        )
+        invalidModel.refresh()
+        let invalidEnvironment = try makeDownloadEnvironment(downloadTools: invalidModel)
+        let invalid = await invalidEnvironment.vm.startDownloadAfterPreparingTools(
+            urlsText: "http://example.com/audio",
+            folderID: invalidEnvironment.folder.id
+        )
+        XCTAssertEqual(invalid, .failed("Enter a valid https URL."))
+        XCTAssertTrue(invalidEnvironment.vm.downloadQueue.jobs.isEmpty)
+        XCTAssertTrue(invalidInstaller.installCalls.isEmpty)
+    }
+
     func testQueueDeliversSharedOutputPathOnlyOnce() async throws {
         let dir = try makeTempDir()
         let service = FakeService()

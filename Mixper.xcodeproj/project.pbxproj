@@ -110,11 +110,13 @@
 		D1217B3D8E2C219E2F75B871 /* PlaylistWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 738CC3FB7C4653973A098DEA /* PlaylistWorkspaceView.swift */; };
 		D2AB68E9484CB3BA6E9796E6 /* SourceFolderScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2A220B7B61C83A336B61A7 /* SourceFolderScanner.swift */; };
 		D2F4FC8FCE912582A0DF9B27 /* EditPreviewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D695C8FA54BBFE3A2818B8D3 /* EditPreviewController.swift */; };
+		D3D4A8C6763E4AA06FD4A4EB /* DownloadToolsModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19B0BA92556C874E4CF9B5B0 /* DownloadToolsModelTests.swift */; };
 		D4E7C90BA8FC58EE7C0A2774 /* EditPreviewControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0022912A01BDDFF7381CE72 /* EditPreviewControllerTests.swift */; };
 		D7A8FB2A107F85824118C924 /* AnalysisQueueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 893E7E143A7FAF1FD4741FA8 /* AnalysisQueueTests.swift */; };
 		DC793CC8E3D1C75069E78EDC /* PlaylistCatalogViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7B505B4A61D8DF91E8D3F0F /* PlaylistCatalogViewModel.swift */; };
 		DD17BEC4CD0783841CF363A4 /* BrandAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A13DF2AA373C51A6274EC2C /* BrandAssets.swift */; };
 		DFD2E990953FBECA3A5CCC2A /* WorkspaceHotkeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = A94FF42AE4B1A6B109FF12AC /* WorkspaceHotkeys.swift */; };
+		E27A770427F88424A4FBDAAE /* DownloadToolsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3363A90E00C0297F85CAD751 /* DownloadToolsModel.swift */; };
 		EA58B88D7AE3BFD7F4EEAB70 /* ToolManifestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07D3651E0CFB6DDA121B85B6 /* ToolManifestTests.swift */; };
 		EBA7F1178F1C031EE24D9EA7 /* StorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D67891B16C4FA5BF1678E77E /* StorageTests.swift */; };
 		EC765F10958AA888BAF60F92 /* TrackRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78E3049992BD6036F3E7F64F /* TrackRestoreTests.swift */; };
@@ -153,6 +155,7 @@
 		115659BF902C8AB06A86D100 /* UpdaterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdaterTests.swift; sourceTree = "<group>"; };
 		12061C5F8BCDAD5E246B3296 /* AppAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAppearance.swift; sourceTree = "<group>"; };
 		12B9D919D36DFA5B0AAD5CC1 /* WaveformEditorViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformEditorViewModel.swift; sourceTree = "<group>"; };
+		19B0BA92556C874E4CF9B5B0 /* DownloadToolsModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadToolsModelTests.swift; sourceTree = "<group>"; };
 		1B7AA1396BAE5DC07EE70B16 /* ManualBPMEditStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualBPMEditStore.swift; sourceTree = "<group>"; };
 		1C3A2904517443DE002F04C4 /* PlaybackJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackJournal.swift; sourceTree = "<group>"; };
 		1E7DA7143C1F77AC9719E8FE /* WaveformGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformGeometryTests.swift; sourceTree = "<group>"; };
@@ -168,6 +171,7 @@
 		2E3E1E2EBD0C1930B55B9C7C /* PlaylistCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistCardView.swift; sourceTree = "<group>"; };
 		2E5AAAB89B1EB1DDFC710303 /* AnnotationTag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationTag.swift; sourceTree = "<group>"; };
 		32879D5C72D287EF3EB45F4C /* ToolInstallerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolInstallerTests.swift; sourceTree = "<group>"; };
+		3363A90E00C0297F85CAD751 /* DownloadToolsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadToolsModel.swift; sourceTree = "<group>"; };
 		34362A23765D6108C5694559 /* DownloadQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadQueue.swift; sourceTree = "<group>"; };
 		34B11502F4C34F506DF3F7DA /* AnalysisQueuePopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnalysisQueuePopover.swift; sourceTree = "<group>"; };
 		34EF75F92728DB6F4BC03C7C /* RecoveryController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecoveryController.swift; sourceTree = "<group>"; };
@@ -523,6 +527,7 @@
 				2CCF7F05CBC20CFFC2478E44 /* BrandIdentityTests.swift */,
 				46016D9C55150FAC7B164615 /* BrandPaletteTests.swift */,
 				BC147AD931A628B3DA53FE84 /* DownloadTests.swift */,
+				19B0BA92556C874E4CF9B5B0 /* DownloadToolsModelTests.swift */,
 				D0022912A01BDDFF7381CE72 /* EditPreviewControllerTests.swift */,
 				79831F7CCAEC571EAE90F816 /* ExportTests.swift */,
 				EC34AB528836F5F4DE30FA50 /* IngestTests.swift */,
@@ -565,6 +570,7 @@
 			children = (
 				34B11502F4C34F506DF3F7DA /* AnalysisQueuePopover.swift */,
 				29B1F86D841056A288FBE184 /* DownloadSheet.swift */,
+				3363A90E00C0297F85CAD751 /* DownloadToolsModel.swift */,
 				3808DD8C1515A4C76773D1DC /* LibraryView.swift */,
 				9BD730833AFE98A7C8558E75 /* LibraryViewModel.swift */,
 				1B7AA1396BAE5DC07EE70B16 /* ManualBPMEditStore.swift */,
@@ -715,6 +721,7 @@
 				6DA544ED71334239F4371B11 /* DownloadQueue.swift in Sources */,
 				46EF22BE62447838240F8E0E /* DownloadService.swift in Sources */,
 				611BE78ACEFC7341F47C6DB9 /* DownloadSheet.swift in Sources */,
+				E27A770427F88424A4FBDAAE /* DownloadToolsModel.swift in Sources */,
 				D2F4FC8FCE912582A0DF9B27 /* EditPreviewController.swift in Sources */,
 				C22ABBB604CE0BEAD89DCEBD /* ExportBundle.swift in Sources */,
 				612F45CF61087A2658FAC01D /* FileIdentity.swift in Sources */,
@@ -784,6 +791,7 @@
 				81835F729D3BB85F76E1EA7F /* BrandIdentityTests.swift in Sources */,
 				C37A883E938C8C4220DF10B6 /* BrandPaletteTests.swift in Sources */,
 				16ACD87E2796F8A613F62774 /* DownloadTests.swift in Sources */,
+				D3D4A8C6763E4AA06FD4A4EB /* DownloadToolsModelTests.swift in Sources */,
 				D4E7C90BA8FC58EE7C0A2774 /* EditPreviewControllerTests.swift in Sources */,
 				9441FC45D7446F1943810D6A /* ExportTests.swift in Sources */,
 				657F086F1DAED3AB068EA162 /* IngestTests.swift in Sources */,

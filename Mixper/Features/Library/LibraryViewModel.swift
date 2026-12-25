@@ -352,6 +352,19 @@ struct LibraryAnalysisStore {
     }
 }
 
+extension String: Error {}
+
+struct DownloadInput: Equatable {
+    let urls: [URL]
+    let destinationFolder: URL
+}
+
+enum DownloadStartOutcome: Equatable {
+    case started
+    case cancelled
+    case failed(String)
+}
+
 /// Library browser and Track Library actions. Uses `BeatGrid.fixedBandMatch`
 /// for BPM-band filtering and `BeatGrid.lockEffectiveBPM` for inline manual BPM
 /// corrections; all Track/Segment mutations go through the shared repositories.
@@ -385,6 +398,7 @@ final class LibraryViewModel: ObservableObject {
     let analysisMonitor: AnalysisMonitor?
     let sourceFolderCoordinator: SourceFolderCoordinator?
     let downloadQueue: DownloadQueue
+    let downloadTools: DownloadToolsModel
 
     private let analysisStore: LibraryAnalysisStore
     private let manualBPMStore: ManualBPMEditStore
@@ -402,6 +416,7 @@ final class LibraryViewModel: ObservableObject {
         analysisMonitor: AnalysisMonitor? = nil,
         sourceFolderCoordinator: SourceFolderCoordinator? = nil,
         downloadQueue: DownloadQueue? = nil,
+        downloadTools: DownloadToolsModel? = nil,
         revealHandler: @escaping (Track) -> Void = { TrackFileAccess.reveal($0) },
         locateURLProvider: ((Track) -> URL?)? = nil
     ) {
@@ -413,6 +428,16 @@ final class LibraryViewModel: ObservableObject {
         self.sourceFolderCoordinator = sourceFolderCoordinator
         let resolvedDownloadQueue = downloadQueue ?? DownloadQueue()
         self.downloadQueue = resolvedDownloadQueue
+        self.downloadTools = downloadTools ?? DownloadToolsModel(
+            locator: InstalledToolSetLocator(
+                toolsDirectory: ToolPaths.defaultToolsDirectory()
+            ),
+            installer: ToolInstaller(
+                toolsDirectory: ToolPaths.defaultToolsDirectory(),
+                downloader: URLSessionToolDownloader(),
+                extractor: DittoToolArchiveExtractor()
+            )
+        )
         let analysisStore = LibraryAnalysisStore(store: store)
         self.analysisStore = analysisStore
         self.manualBPMStore = ManualBPMEditStore(
@@ -441,7 +466,7 @@ final class LibraryViewModel: ObservableObject {
 
     // MARK: - Downloads
 
-    func startDownload(urlsText: String, folderID: UUID) -> String? {
+    func validateDownload(urlsText: String, folderID: UUID) -> Result<DownloadInput, String> {
         let lines = urlsText
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -449,21 +474,21 @@ final class LibraryViewModel: ObservableObject {
         guard !lines.isEmpty else {
             let message = "Enter at least one URL."
             errorMessage = message
-            return message
+            return .failure(message)
         }
         var urls: [URL] = []
         for line in lines {
             guard let url = URL(string: line) else {
                 let message = DownloadError.invalidURL.localizedDescription
                 errorMessage = message
-                return message
+                return .failure(message)
             }
             do {
                 try DownloadSourceValidator.validate(url)
             } catch {
                 let message = error.localizedDescription
                 errorMessage = message
-                return message
+                return .failure(message)
             }
             urls.append(url)
         }
@@ -472,11 +497,51 @@ final class LibraryViewModel: ObservableObject {
         guard let folder else {
             let message = "Choose a Source Folder."
             errorMessage = message
+            return .failure(message)
+        }
+        return .success(
+            DownloadInput(urls: urls, destinationFolder: folder.path)
+        )
+    }
+
+    func enqueueDownload(_ input: DownloadInput) {
+        errorMessage = nil
+        downloadQueue.enqueue(
+            urls: input.urls,
+            destinationFolder: input.destinationFolder
+        )
+    }
+
+    func startDownload(urlsText: String, folderID: UUID) -> String? {
+        switch validateDownload(urlsText: urlsText, folderID: folderID) {
+        case let .success(input):
+            enqueueDownload(input)
+            return nil
+        case let .failure(message):
             return message
         }
-        errorMessage = nil
-        downloadQueue.enqueue(urls: urls, destinationFolder: folder.path)
-        return nil
+    }
+
+    func startDownloadAfterPreparingTools(
+        urlsText: String,
+        folderID: UUID
+    ) async -> DownloadStartOutcome {
+        let input: DownloadInput
+        switch validateDownload(urlsText: urlsText, folderID: folderID) {
+        case let .success(value):
+            input = value
+        case let .failure(message):
+            return .failed(message)
+        }
+        let ready = await downloadTools.prepareForDownload()
+        if ready {
+            enqueueDownload(input)
+            return .started
+        }
+        if case let .failed(message) = downloadTools.state {
+            return .failed(message)
+        }
+        return .cancelled
     }
 
     private func handleDownloadedFile(fileURL: URL, destinationFolder: URL) {
