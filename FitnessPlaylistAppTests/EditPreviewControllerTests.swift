@@ -651,6 +651,46 @@ final class EditPreviewControllerTests: XCTestCase {
         XCTAssertEqual(engine.currentPositionSeconds, 0, accuracy: 1e-9)
     }
 
+    func testWaveformClickAndSelectionDragSeekOnceAndNeverReplayWhilePlaying() throws {
+        let environment = try makeWorkspaceEnvironment()
+        let track = try importTrack(seconds: 20, into: environment)
+        try insertPeaks(for: track, into: environment)
+        let playlist = try environment.playlistRepository.createPlaylist(name: "Class")
+        let entry = makeEntry(playlistID: playlist.id, trackID: track.id, position: 0)
+        try saveSnapshot(playlist: playlist, entries: [entry], into: environment)
+
+        let engine = FakePlaybackEngine()
+        let viewModel = makeViewModel(playlistID: playlist.id, environment: environment, engine: engine)
+        viewModel.selectEntry(id: entry.id)
+        viewModel.editPreview.togglePlay()
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+        engine.startAtCalls.removeAll()
+
+        // A click commits one seek and keeps playing from there.
+        viewModel.waveformEditor.pointerDown(atNormalizedX: 0.5)
+        viewModel.waveformEditor.pointerUp(atNormalizedX: 0.5)
+        XCTAssertEqual(engine.startAtCalls.count, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.itemIndex, 0)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 10, accuracy: 0.001)
+        XCTAssertTrue(viewModel.editPreview.isPlaying)
+
+        // A selection drag must not seek or restart playback.
+        engine.startAtCalls.removeAll()
+        viewModel.waveformEditor.pointerDown(atNormalizedX: 0.2)
+        viewModel.waveformEditor.pointerMove(toNormalizedX: 0.6)
+        viewModel.waveformEditor.pointerUp(atNormalizedX: 0.6)
+        XCTAssertEqual(engine.startAtCalls.count, 0, "selection drag must not restart audio")
+        XCTAssertNotNil(viewModel.waveformEditor.selection)
+
+        // A small drag (< 2 s) is a click and seeks once at release.
+        engine.startAtCalls.removeAll()
+        viewModel.waveformEditor.pointerDown(atNormalizedX: 0.2)
+        viewModel.waveformEditor.pointerMove(toNormalizedX: 0.201)
+        viewModel.waveformEditor.pointerUp(atNormalizedX: 0.201)
+        XCTAssertEqual(engine.startAtCalls.count, 1)
+        XCTAssertEqual(engine.startAtCalls.last?.positionSeconds ?? -1, 4.02, accuracy: 0.001)
+    }
+
     func testPreviewTickUpdatesWaveformPlayhead() throws {
         let environment = try makeWorkspaceEnvironment()
         let track = try importTrack(seconds: 20, into: environment)

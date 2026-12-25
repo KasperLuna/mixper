@@ -163,11 +163,16 @@ final class PlaybackEngine: PlaybackControlling {
     var forceAsyncOverlapRendering = false
     var overlapRenderGate: (() -> Void)?
     var overlapRenderCompletionHook: (() -> Void)?
+    // Test seams for the asynchronous chunked (cross-rate/positive-gain)
+    // stream path under manual rendering.
+    var forceAsyncChunkedStreaming = false
+    var crossRateScheduleHook: (() -> Void)?
 
     private var awaitingItemCompletion = false
     private var scheduleGeneration: UInt64 = 0
     private var scheduleAborted = false
     private var wantsPlay = false
+    private let schedulingLock = NSRecursiveLock()
 
     private var masterGainDB: Double = 0
     private var duckHeld = false
@@ -212,8 +217,7 @@ final class PlaybackEngine: PlaybackControlling {
         wantsPlay = false
         programItems = program
         guard !program.isEmpty else {
-            player.stop()
-            cancelScheduling()
+            stopAndCancelScheduling()
             timeline.removeAll()
             scheduledSilenceBuffers.removeAll()
             scheduledOverlapBuffers.removeAll()
@@ -403,6 +407,8 @@ final class PlaybackEngine: PlaybackControlling {
     // ignored.
 
     private func schedule(from startIndex: Int, offsetSeconds: Double) {
+        schedulingLock.lock()
+        defer { schedulingLock.unlock() }
         player.stop()
         cancelScheduling()
         timeline.removeAll()
@@ -424,11 +430,24 @@ final class PlaybackEngine: PlaybackControlling {
         updateGains(at: 0)
     }
 
+    private func stopAndCancelScheduling() {
+        schedulingLock.lock()
+        defer { schedulingLock.unlock() }
+        player.stop()
+        cancelScheduling()
+    }
+
     private func cancelScheduling() {
+        schedulingLock.lock()
+        defer { schedulingLock.unlock() }
         for stream in crossRateStreams { stream.cancel() }
         crossRateStreams.removeAll()
         scheduleGeneration &+= 1
         awaitingItemCompletion = false
+        pendingJoinIndex = nil
+        overlapRenderIndex = nil
+        preparedOverlapIndex = nil
+        preparedOverlapBuffer = nil
     }
 
     private func resetOverlapPreparation() {
@@ -725,10 +744,12 @@ final class PlaybackEngine: PlaybackControlling {
                 converter: converter,
                 sourceFormat: file.processingFormat,
                 outputFormat: graphFormat,
+                schedulingLock: schedulingLock,
                 startFrame: startFrame,
                 frameCount: Int64(frameCount),
                 gain: Float(gain),
-                wholeItemPreload: manualRendering,
+                wholeItemPreload: manualRendering && !forceAsyncChunkedStreaming,
+                scheduleHook: crossRateScheduleHook,
                 onFullyScheduled: { [weak self] in
                     DispatchQueue.main.async {
                         guard let self,
@@ -1068,6 +1089,8 @@ final class PlaybackEngine: PlaybackControlling {
     // MARK: - Failures
 
     private func handleMissing(trackID: UUID?) {
+        schedulingLock.lock()
+        defer { schedulingLock.unlock() }
         scheduleAborted = true
         wantsPlay = false
         scheduleGeneration &+= 1
@@ -1219,6 +1242,8 @@ final class PlaybackEngine: PlaybackControlling {
     }
 
     private func handleInterruption(_ interruption: Interruption) {
+        schedulingLock.lock()
+        defer { schedulingLock.unlock() }
         interruptedIndex = currentItemIndex
         interruptedPosition = currentPositionSeconds
         wantsPlay = false
@@ -1256,9 +1281,11 @@ private final class CrossRateStream {
     private let converter: AVAudioConverter?
     private let sourceFormat: AVAudioFormat
     private let outputFormat: AVAudioFormat
+    private let schedulingLock: NSRecursiveLock
     private let gain: Float
     private let startFrame: Int64
     private let wholeItemPreload: Bool
+    private let scheduleHook: (() -> Void)?
     private let onFullyScheduled: (() -> Void)?
     private let onError: (() -> Void)?
 
@@ -1281,10 +1308,12 @@ private final class CrossRateStream {
         converter: AVAudioConverter?,
         sourceFormat: AVAudioFormat,
         outputFormat: AVAudioFormat,
+        schedulingLock: NSRecursiveLock,
         startFrame: Int64,
         frameCount: Int64,
         gain: Float,
         wholeItemPreload: Bool,
+        scheduleHook: (() -> Void)? = nil,
         onFullyScheduled: (() -> Void)?,
         onError: (() -> Void)?
     ) {
@@ -1293,9 +1322,11 @@ private final class CrossRateStream {
         self.converter = converter
         self.sourceFormat = sourceFormat
         self.outputFormat = outputFormat
+        self.schedulingLock = schedulingLock
         self.startFrame = startFrame
         self.gain = gain
         self.wholeItemPreload = wholeItemPreload
+        self.scheduleHook = scheduleHook
         self.onFullyScheduled = onFullyScheduled
         self.onError = onError
         self.remainingSourceFrames = frameCount
@@ -1318,7 +1349,7 @@ private final class CrossRateStream {
     /// `.dataRendered` completions (or all of them in manual-render mode).
     func start() {
         queue.sync {
-            guard !cancelled else { return }
+            guard !isCancelled else { return }
             file.framePosition = AVAudioFramePosition(startFrame)
             if wholeItemPreload {
                 fillAll()
@@ -1329,14 +1360,28 @@ private final class CrossRateStream {
     }
 
     func cancel() {
-        queue.async { self.cancelled = true }
+        schedulingLock.lock()
+        cancelled = true
+        schedulingLock.unlock()
+    }
+
+    private var isCancelled: Bool {
+        schedulingLock.lock()
+        defer { schedulingLock.unlock() }
+        return cancelled
+    }
+
+    private func markCancelled() {
+        schedulingLock.lock()
+        cancelled = true
+        schedulingLock.unlock()
     }
 
     private func fill() {
-        guard !cancelled, !isFullyScheduled else { return }
-        while queuedChunks < maxQueuedChunks, !cancelled, !isFullyScheduled {
+        guard !isCancelled, !isFullyScheduled else { return }
+        while queuedChunks < maxQueuedChunks, !isCancelled, !isFullyScheduled {
             guard let buffer = nextOutputBuffer() else {
-                if !cancelled { markFullyScheduled() }
+                if !isCancelled { markFullyScheduled() }
                 return
             }
             enqueue(buffer)
@@ -1344,10 +1389,10 @@ private final class CrossRateStream {
     }
 
     private func fillAll() {
-        guard !cancelled, !isFullyScheduled else { return }
-        while !cancelled, !isFullyScheduled {
+        guard !isCancelled, !isFullyScheduled else { return }
+        while !isCancelled, !isFullyScheduled {
             guard let buffer = nextOutputBuffer() else {
-                if !cancelled { markFullyScheduled() }
+                if !isCancelled { markFullyScheduled() }
                 return
             }
             enqueue(buffer)
@@ -1355,6 +1400,10 @@ private final class CrossRateStream {
     }
 
     private func enqueue(_ buffer: AVAudioPCMBuffer) {
+        scheduleHook?()
+        schedulingLock.lock()
+        defer { schedulingLock.unlock() }
+        guard !cancelled else { return }
         queuedChunks += 1
         player.scheduleBuffer(
             buffer,
@@ -1385,7 +1434,7 @@ private final class CrossRateStream {
         }
         while !finishedReading {
             guard let input = readInputChunk() else {
-                if cancelled { return nil }
+                if isCancelled { return nil }
                 break
             }
             if let output = trimToNominalLength(process(input: input)) { return output }
@@ -1526,7 +1575,7 @@ private final class CrossRateStream {
     private func reportError() {
         guard !reportedError else { return }
         reportedError = true
-        cancelled = true
+        markCancelled()
         let handler = onError
         DispatchQueue.main.async { handler?() }
     }

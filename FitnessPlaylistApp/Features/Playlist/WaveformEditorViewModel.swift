@@ -39,6 +39,7 @@ final class WaveformEditorViewModel: ObservableObject {
     @Published var selectionPopover: SelectionRequest?
     @Published var isReadOnly: Bool
 
+    private(set) var isPointerActive = false
     private var dragAnchorNormalizedX: Double?
 
     init(
@@ -101,6 +102,7 @@ final class WaveformEditorViewModel: ObservableObject {
 
     func pointerDown(atNormalizedX normalizedX: Double) {
         guard canAnnotate else { return }
+        isPointerActive = true
         let x = clampedNormalizedX(normalizedX)
         dragAnchorNormalizedX = x
         selection = nil
@@ -125,9 +127,11 @@ final class WaveformEditorViewModel: ObservableObject {
 
     func pointerUp(atNormalizedX normalizedX: Double) {
         guard canAnnotate else {
+            isPointerActive = false
             dragAnchorNormalizedX = nil
             return
         }
+        isPointerActive = false
         let x = clampedNormalizedX(normalizedX)
         guard let anchorX = dragAnchorNormalizedX else {
             selection = nil
@@ -157,6 +161,7 @@ final class WaveformEditorViewModel: ObservableObject {
     }
 
     func clearSelection() {
+        isPointerActive = false
         dragAnchorNormalizedX = nil
         selection = nil
         selectionPopover = nil

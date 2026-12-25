@@ -410,6 +410,77 @@ final class PlaybackEngineTests: XCTestCase {
         XCTAssertEqual(Double(output.floatChannelData![0][0]), 1_680.0 / 4_800.0, accuracy: 0.01)
     }
 
+    /// Regression: seeking during playback restarts a chunked (cross-rate /
+    /// positive-gain) stream. A background refill from the old stream must not
+    /// be able to schedule stale buffers after `player.stop()`, which otherwise
+    /// replays an earlier part of the Track after the seek.
+    func testSeekWhileChunkedStreamRefillsNeverSchedulesStaleChunks() throws {
+        let directory = try makeFixtureDirectory()
+        let url = try rampWAV(
+            in: directory,
+            name: "stale-chunk-ramp.wav",
+            sampleRate: 48_000,
+            channels: 2,
+            frames: 192_000
+        )
+        let engine = try makeEngine()
+        engine.forceAsyncChunkedStreaming = true
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let gateLock = NSLock()
+        var blockNextBackgroundEnqueue = true
+        engine.crossRateScheduleHook = {
+            guard !Thread.isMainThread else { return }
+            gateLock.lock()
+            let shouldBlock = blockNextBackgroundEnqueue
+            blockNextBackgroundEnqueue = false
+            gateLock.unlock()
+            if shouldBlock {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 3)
+            }
+        }
+
+        engine.load(
+            program: [
+                item(
+                    url: url,
+                    durationSeconds: 4,
+                    inFrame: 0,
+                    outFrame: 192_000,
+                    gainDB: 6
+                )
+            ],
+            startAt: 0
+        )
+        engine.play()
+        _ = try render(engine, frames: 8192 + 1024)
+        XCTAssertEqual(
+            entered.wait(timeout: .now() + 2),
+            .success,
+            "background chunk refill did not begin"
+        )
+
+        // Seek to 3.6 s while playing: the remaining 0.4 s fits in the four
+        // chunks the new stream preloads synchronously.
+        engine.startAt(itemIndex: 0, positionSeconds: 3.6)
+        engine.play()
+        release.signal()
+        let after = try render(engine, frames: 40_000)
+        let samples = after.floatChannelData![0]
+
+        // 3.6 / 4.0 * 2 gain = 1.8 at the seek point; the old stream's blocked
+        // refill must have been cancelled rather than appended after the tail.
+        XCTAssertEqual(Double(samples[0]), 1.8, accuracy: 0.05)
+        XCTAssertEqual(
+            Double(samples[30_000]),
+            0.0,
+            accuracy: 0.05,
+            "stale pre-seek chunk replayed after seek"
+        )
+    }
+
     func testSilenceItemAdvancesAndAdvancesPlaybackTimeline() throws {
         let directory = try makeFixtureDirectory()
         let first = try constantWAV(

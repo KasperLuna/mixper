@@ -763,6 +763,10 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
 
     private func waveformPlayheadDidChange(_ source: Double) {
         guard !isSyncingPlayhead else { return }
+        // During a waveform press/drag the pointer updates the visual playhead
+        // continuously; commit a single audio seek on release instead of
+        // restarting preview on every move.
+        guard !waveformEditor.isPointerActive else { return }
         guard selectedEntryID != nil, editPreview.duration > 0 else { return }
         let wasSyncing = isSyncingPlayhead
         isSyncingPlayhead = true
