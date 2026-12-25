@@ -524,6 +524,7 @@ private struct AddTracksPickerView: View {
                 Text("No Tracks in the Track Library.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 12)
             } else {
                 ScrollView {
@@ -555,7 +556,7 @@ private struct AddTracksPickerView: View {
             }
         }
         .padding(14)
-        .frame(width: 320)
+        .frame(width: 340)
     }
 
     private var availableTracks: [Track] {

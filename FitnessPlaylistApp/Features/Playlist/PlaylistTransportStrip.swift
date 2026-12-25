@@ -151,17 +151,30 @@ struct EditTopBand: View {
                 )
                 .frame(width: proxy.size.width, height: proxy.size.height)
 
-                if let popover = viewModel.waveformPopover {
-                    let width: CGFloat = 300
-                    let anchorX = CGFloat(viewModel.waveformPopoverAnchorNormalizedX) * proxy.size.width
-                    let maxX = max(proxy.size.width - width - 8, 8)
-                    let x = min(max(anchorX - width / 2, 8), maxX)
-                    WorkspaceWaveformPopoverView(viewModel: viewModel, popover: popover)
-                        .id(popover.id)
-                        .frame(width: width)
-                        .offset(x: x, y: 10)
-                        .zIndex(2)
-                }
+                let anchorX = min(
+                    max(CGFloat(viewModel.waveformPopoverAnchorNormalizedX) * proxy.size.width, 0),
+                    proxy.size.width
+                )
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .position(x: anchorX, y: 0)
+                    .popover(
+                        isPresented: Binding(
+                            get: { viewModel.waveformPopover != nil },
+                            set: { presented in
+                                if !presented {
+                                    viewModel.dismissWaveformPopover(clearSelection: false)
+                                }
+                            }
+                        ),
+                        attachmentAnchor: .rect(.bounds),
+                        arrowEdge: .bottom
+                    ) {
+                        if let popover = viewModel.waveformPopover {
+                            WorkspaceWaveformPopoverView(viewModel: viewModel, popover: popover)
+                                .id(popover.id)
+                        }
+                    }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

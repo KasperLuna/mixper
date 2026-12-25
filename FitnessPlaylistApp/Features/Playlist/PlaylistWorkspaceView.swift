@@ -323,13 +323,9 @@ struct WorkspaceWaveformPopoverView: View {
                 cutForm(range: range, editID: editID)
             }
         }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.secondary.opacity(0.28))
-        )
-        .shadow(color: Color.black.opacity(0.18), radius: 10, y: 3)
+        .padding(14)
+        .frame(width: 340)
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
     }
 
@@ -516,6 +512,7 @@ struct WorkspaceWaveformPopoverView: View {
             Text("Gain spans −12 to +12 dB in 0.5 dB steps.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button("Cancel") {

@@ -71,7 +71,7 @@ struct AnalysisQueuePopover: View {
                 Text(detailText(job))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 6)
             if case .failed = job.state {

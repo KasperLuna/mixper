@@ -36,9 +36,12 @@ struct SourceFoldersPopover: View {
                         .foregroundStyle(.secondary)
                     Text("No Source Folders configured.")
                         .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("Add a folder to scan existing audio and watch for new files.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)

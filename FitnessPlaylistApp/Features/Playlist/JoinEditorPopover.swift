@@ -53,6 +53,7 @@ struct JoinEditorPopover: View {
                 Text("Fades do not overlap and do not shorten class time.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             case .hardCut:
                 Text("Hard cut (0 s)")
                     .font(.callout)
@@ -67,9 +68,10 @@ struct JoinEditorPopover: View {
             Text(hintText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 340)
     }
 
     private var hintText: String {
@@ -90,6 +92,7 @@ struct JoinEditorPopover: View {
     ) -> some View {
         HStack(spacing: 8) {
             Text(title)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(minWidth: 130, alignment: .leading)
             TextField(title, value: value, format: .number.precision(.fractionLength(0...2)))
                 .textFieldStyle(.roundedBorder)
