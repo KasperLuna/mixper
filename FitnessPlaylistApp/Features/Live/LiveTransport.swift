@@ -659,6 +659,49 @@ final class LiveViewModel: ObservableObject {
         refresh()
     }
 
+    func canJump(to entryID: UUID) -> Bool {
+        guard state != .complete,
+              let program,
+              !program.items.isEmpty,
+              let entry = traversal.entry(forEntryID: entryID),
+              !entry.isTombstone else { return false }
+        return entry.programItemIndices.contains { program.items.indices.contains($0) }
+    }
+
+    /// Jumps to the first chunk of a playable entry. Playing keeps playing;
+    /// any paused/held state stays paused at the entry start and never plays.
+    func jump(to entryID: UUID) {
+        guard canJump(to: entryID),
+              let program,
+              !program.items.isEmpty,
+              let entry = traversal.entry(forEntryID: entryID),
+              let firstChunk = entry.programItemIndices.first(where: {
+                  program.items.indices.contains($0)
+              }) else { return }
+
+        if case .playing = state {
+            lastEndObservation = nil
+            engine.jumpToItem(firstChunk)
+            refresh()
+            return
+        }
+
+        guard case let .heldPaused(reason, _) = state else { return }
+        let previousKind = holdKind
+        controller.prepareLive(
+            playlistID: playlistID,
+            program: program.items,
+            startAt: firstChunk,
+            positionSeconds: 0,
+            reason: previousKind == .interruption ? reason : nil
+        )
+        requiresRestoreBeforeResume = false
+        syncFromController()
+        holdKind = controller.holdAlarm ? .interruption : previousKind
+        lastPosition = (entryID, 0)
+        refresh()
+    }
+
     func restartCurrent() {
         guard case .playing = state,
               let program,

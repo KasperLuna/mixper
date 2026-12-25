@@ -505,6 +505,15 @@ struct LiveView: View {
     }
 
     private func tracklistRow(_ row: LiveTracklistRow) -> some View {
+        LiveHoldToJumpRow(
+            canJump: viewModel.canJump(to: row.id),
+            onJump: { viewModel.jump(to: row.id) }
+        ) {
+            tracklistRowContent(row)
+        }
+    }
+
+    private func tracklistRowContent(_ row: LiveTracklistRow) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if row.isCurrent {
@@ -856,6 +865,109 @@ private enum LivePalette {
     static let caution = Color(red: 1.0, green: 0.62, blue: 0.04)
     static let alarm = Color(red: 1.0, green: 0.3, blue: 0.24)
     static let divider = Color.white.opacity(0.12)
+}
+
+private struct LiveHoldToJumpRow<Content: View>: View {
+    let canJump: Bool
+    let onJump: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var gesture = LiveHoldGestureState()
+    @State private var timer: Timer?
+
+    private static var holdSeconds: TimeInterval { 0.6 }
+
+    var body: some View {
+        if canJump {
+            rowBody
+                .onLongPressGesture(
+                    minimumDuration: Self.holdSeconds,
+                    maximumDistance: 24,
+                    pressing: { pressing in
+                        if pressing {
+                            beginHold()
+                        } else {
+                            endHold()
+                        }
+                    },
+                    perform: { fireIfNeeded() }
+                )
+                .onDisappear {
+                    stopTimer()
+                    gesture.end()
+                }
+                .accessibilityHint("Press and hold to jump to this Track")
+                .accessibilityAddTraits(.isButton)
+        } else {
+            rowBody
+        }
+    }
+
+    private var rowBody: some View {
+        content()
+            .overlay {
+                if gesture.progress > 0 {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.white.opacity(0.16 * gesture.progress))
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if gesture.progress > 0 {
+                    GeometryReader { proxy in
+                        Capsule()
+                            .fill(Color.white.opacity(0.85))
+                            .frame(
+                                width: proxy.size.width * CGFloat(min(max(gesture.progress, 0), 1)),
+                                height: 3
+                            )
+                    }
+                    .frame(height: 3)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 4)
+                    .allowsHitTesting(false)
+                }
+            }
+    }
+
+    private func beginHold() {
+        guard canJump, !gesture.isPressed else { return }
+        gesture.begin(at: Date())
+        stopTimer()
+        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            Task { @MainActor in tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func tick() {
+        guard gesture.isPressed, !gesture.hasFired else {
+            stopTimer()
+            return
+        }
+        if gesture.advance(to: Date(), duration: Self.holdSeconds) {
+            stopTimer()
+            onJump()
+        }
+    }
+
+    private func fireIfNeeded() {
+        guard canJump, gesture.isPressed, !gesture.hasFired else { return }
+        gesture.markFired()
+        stopTimer()
+        onJump()
+    }
+
+    private func endHold() {
+        stopTimer()
+        gesture.end()
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
 }
 
 // MARK: - Hold gesture state

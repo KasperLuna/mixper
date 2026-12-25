@@ -449,6 +449,76 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(viewModel.currentProgramEntryID, entryB.id)
     }
 
+    func testJumpToEntryWhilePlayingAndPaused() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let trackA = makeTrack(title: "A", durationSeconds: 30)
+        let trackB = makeTrack(title: "B", durationSeconds: 30)
+        let entryA = makeEntry(playlistID: playlistID, trackID: trackA.id, position: 0)
+        let entryB = makeEntry(
+            playlistID: playlistID,
+            trackID: trackB.id,
+            position: 1,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let program = buildProgram(entries: [entryA, entryB], tracks: [trackA, trackB])
+        let vm = makeViewModel(program: program, engine: engine, journal: journal)
+
+        vm.beginLive()
+        XCTAssertEqual(vm.currentProgramEntryID, entryA.id)
+        XCTAssertTrue(vm.canJump(to: entryB.id))
+        vm.jump(to: entryB.id)
+        XCTAssertEqual(vm.currentProgramEntryID, entryB.id)
+        XCTAssertEqual(vm.currentEffectivePosition, 0, accuracy: 0.001)
+        XCTAssertEqual(engine.playCount, 0, "jump while paused must not autoplay")
+
+        vm.resume()
+        XCTAssertEqual(vm.state, .playing)
+        vm.jump(to: entryA.id)
+        XCTAssertEqual(vm.currentProgramEntryID, entryA.id)
+        XCTAssertEqual(engine.jumpCalls.last, 0, "playing jump lands on entry A's first chunk")
+    }
+
+    func testJumpInertForTombstoneAndComplete() throws {
+        let engine = FakeEngine()
+        let journal = try makeJournal()
+        let trackA = makeTrack(title: "A", durationSeconds: 10)
+        let trackB = makeTrack(title: "B", durationSeconds: 10)
+        let missing = makeTrack(title: "Missing", durationSeconds: 10, status: .deleted)
+        let entryA = makeEntry(playlistID: playlistID, trackID: trackA.id, position: 0)
+        let entryMissing = makeEntry(playlistID: playlistID, trackID: missing.id, position: 1)
+        let entryB = makeEntry(
+            playlistID: playlistID,
+            trackID: trackB.id,
+            position: 2,
+            join: Join(mode: .hardCut, outSeconds: 0, inSeconds: 0, beatSnap: false)
+        )
+        let entries = [entryA, entryMissing, entryB]
+        let tracks = [trackA, missing, trackB]
+        let program = buildProgram(entries: entries, tracks: tracks, skipUnavailable: true)
+        let traversal = LiveTraversal.make(
+            program: program,
+            playlistEntries: entries,
+            tracks: Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) }),
+            skipUnavailable: true
+        )
+        let vm = makeViewModel(program: program, engine: engine, journal: journal, traversal: traversal)
+        vm.beginLive()
+        XCTAssertFalse(vm.canJump(to: entryMissing.id))
+        vm.jump(to: entryMissing.id)
+        XCTAssertEqual(vm.currentProgramEntryID, entryA.id)
+
+        vm.resume()
+        engine.currentItemIndex = program.items.count - 1
+        engine.currentPositionSeconds = program.items.last?.durationSeconds ?? 0
+        engine.isPlaying = false
+        vm.tick()
+        XCTAssertEqual(vm.state, .complete)
+        XCTAssertFalse(vm.canJump(to: entryA.id))
+        vm.jump(to: entryA.id)
+        XCTAssertEqual(vm.state, .complete)
+    }
+
     func testFollowPausesForEightSecondsAfterManualScroll() throws {
         let engine = FakeEngine()
         let journal = try makeJournal()
