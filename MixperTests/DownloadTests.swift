@@ -608,6 +608,38 @@ final class DownloadTests: XCTestCase {
         XCTAssertTrue(invalidInstaller.installCalls.isEmpty)
     }
 
+    func testCancelledStartTaskDoesNotEnqueueAfterToolsInstall() async throws {
+        let readySet = InstalledToolSet(
+            source: .managed,
+            versions: ["yt-dlp": "2026.12.12", "ffmpeg": "9.1"]
+        )
+        let locator = FakeToolSetLocator()
+        let installer = FakeToolInstaller()
+        installer.installHandler = { _, _ in
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            locator.set = readySet
+            return ToolInstallResult(installedToolIDs: ["yt-dlp", "ffmpeg"])
+        }
+        let model = DownloadToolsModel(locator: locator, installer: installer)
+        model.refresh()
+        let environment = try makeDownloadEnvironment(downloadTools: model)
+        let task = Task {
+            await environment.vm.startDownloadAfterPreparingTools(
+                urlsText: "https://youtu.be/cancelled",
+                folderID: environment.folder.id
+            )
+        }
+        for _ in 0..<200 {
+            await Task.yield()
+            if model.isBusy { break }
+        }
+        XCTAssertTrue(model.isBusy)
+        task.cancel()
+        let outcome = await task.value
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertTrue(environment.vm.downloadQueue.jobs.isEmpty)
+    }
+
     func testQueueDeliversSharedOutputPathOnlyOnce() async throws {
         let dir = try makeTempDir()
         let service = FakeService()

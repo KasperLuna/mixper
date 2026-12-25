@@ -3,16 +3,19 @@ import SwiftUI
 struct DownloadSheet: View {
     @ObservedObject var viewModel: LibraryViewModel
     @ObservedObject private var downloadTools: DownloadToolsModel
+    @ObservedObject private var downloadQueue: DownloadQueue
     private let autoUpdate: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var urlsText = ""
     @State private var folderID: UUID?
     @State private var errorMessage: String?
     @State private var didAutoUpdate = false
+    @State private var startTask: Task<Void, Never>?
 
     init(viewModel: LibraryViewModel, autoUpdate: Bool = false) {
         self.viewModel = viewModel
         _downloadTools = ObservedObject(wrappedValue: viewModel.downloadTools)
+        _downloadQueue = ObservedObject(wrappedValue: viewModel.downloadQueue)
         self.autoUpdate = autoUpdate
     }
 
@@ -65,17 +68,25 @@ struct DownloadSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Cancel", role: .cancel) {
+                    cancelAndDismiss()
+                }
+                .disabled(downloadTools.isBusy || startTask != nil)
                 Button("Start Download") {
-                    Task { await startDownload() }
+                    beginStartDownload()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(downloadTools.isBusy || viewModel.sourceFolders.isEmpty)
+                .disabled(
+                    downloadTools.isBusy
+                        || startTask != nil
+                        || viewModel.sourceFolders.isEmpty
+                )
             }
             licenseFootnote
         }
         .padding(18)
         .frame(width: 500)
+        .interactiveDismissDisabled(downloadTools.isBusy || startTask != nil)
         .onAppear {
             if folderID == nil {
                 folderID = viewModel.sourceFolders.first?.id
@@ -84,6 +95,9 @@ struct DownloadSheet: View {
                 didAutoUpdate = true
                 Task { await viewModel.downloadTools.updateTools() }
             }
+        }
+        .onDisappear {
+            cancelPendingWork()
         }
     }
 
@@ -107,7 +121,7 @@ struct DownloadSheet: View {
                         Task { await downloadTools.updateTools() }
                     }
                     .controlSize(.small)
-                    .disabled(viewModel.downloadQueue.hasActiveJobs || downloadTools.isBusy)
+                    .disabled(downloadQueue.hasActiveJobs || downloadTools.isBusy)
                 }
             case let .installing(progress, _):
                 installingStatus(progress)
@@ -208,8 +222,29 @@ struct DownloadSheet: View {
         }
     }
 
+    private func beginStartDownload() {
+        guard startTask == nil else { return }
+        errorMessage = nil
+        startTask = Task {
+            await startDownload()
+        }
+    }
+
+    private func cancelAndDismiss() {
+        cancelPendingWork()
+        dismiss()
+    }
+
+    private func cancelPendingWork() {
+        startTask?.cancel()
+        startTask = nil
+        downloadTools.cancel()
+    }
+
     @MainActor
     private func startDownload() async {
+        defer { startTask = nil }
+        guard !Task.isCancelled else { return }
         guard let folderID else {
             errorMessage = "Choose a Source Folder."
             return
@@ -219,6 +254,12 @@ struct DownloadSheet: View {
             urlsText: urlsText,
             folderID: folderID
         )
+        guard !Task.isCancelled else {
+            if downloadTools.isBusy {
+                downloadTools.cancel()
+            }
+            return
+        }
         switch outcome {
         case .started:
             dismiss()

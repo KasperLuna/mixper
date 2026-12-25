@@ -549,6 +549,9 @@ final class LibraryViewModel: ObservableObject {
             return .failed(error.message)
         }
         let ready = await downloadTools.prepareForDownload()
+        guard !Task.isCancelled else {
+            return .cancelled
+        }
         if ready {
             enqueueDownload(input)
             return .started
