@@ -518,18 +518,20 @@ final class SourceFolderTests: XCTestCase {
         let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
         let summariesAfterAdd = collector.summaries.count
 
-        // Periodic tick skips unchanged processed and failed files.
+        // Periodic tick skips unchanged processed and failed files and emits no summary.
         await coordinator.scanAllFolders()
-        XCTAssertEqual(collector.summaries.count, summariesAfterAdd + 1)
-        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 0)
-        XCTAssertTrue(
-            collector.latest?.undecodable.isEmpty ?? false,
-            "unchanged failed file must not re-report on every tick"
+        XCTAssertEqual(collector.summaries.count, summariesAfterAdd)
+        XCTAssertEqual(
+            collector.latest?.importedTrackIDs.count,
+            1,
+            "latest summary remains the add result; unchanged failures are not re-reported"
         )
+        XCTAssertEqual(collector.latest?.undecodable.count, 1)
         XCTAssertEqual(try environment.repository.loadTracks().count, 1)
 
-        // Manual rescan explicitly retries remembered failures.
+        // Manual rescan explicitly retries remembered failures and publishes its summary.
         await coordinator.scanNow(id: folderID)
+        XCTAssertEqual(collector.summaries.count, summariesAfterAdd + 1)
         XCTAssertEqual(collector.latest?.undecodable.count, 1)
 
         // Replacing the failed file changes its stamp, so the next periodic tick retries it.
@@ -538,6 +540,54 @@ final class SourceFolderTests: XCTestCase {
         await coordinator.scanAllFolders()
         XCTAssertEqual(try environment.repository.loadTracks().count, 2)
         XCTAssertTrue(collector.latest?.undecodable.isEmpty ?? false)
+        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 1)
+    }
+
+    func testNoChangePeriodicScanSuppressesSummaryWhileManualAndActualScansPublish() async throws {
+        let environment = try makeEnvironment()
+        let folder = try makeFolder(environment, name: "SummaryGating")
+        try copyFixture("tone.wav", to: folder.appendingPathComponent("a.wav"))
+
+        let coordinator = SourceFolderCoordinator(
+            store: environment.store,
+            libraryRoot: environment.libraryRoot,
+            importer: environment.importer
+        )
+        let collector = SummaryCollector()
+        coordinator.onImportSummary = { collector.summaries.append($0) }
+        try await coordinator.addFolder(url: folder, mode: .reference)
+        XCTAssertEqual(collector.summaries.count, 1)
+        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 1)
+        let folderID = try XCTUnwrap(try environment.repository.loadSourceFolders().first?.id)
+
+        await coordinator.scanAllFolders()
+        await coordinator.scanAllFolders()
+        XCTAssertEqual(
+            collector.summaries.count,
+            1,
+            "no-change periodic scans must not overwrite the visible import banner"
+        )
+
+        await coordinator.scanNow(id: folderID)
+        XCTAssertEqual(
+            collector.summaries.count,
+            2,
+            "manual empty scan must still publish its summary"
+        )
+        XCTAssertTrue(collector.latest?.resultLines == ["No new audio files found."])
+
+        // A periodic scan with new candidates publishes imported and duplicate results.
+        try copyFixture("tone.aiff", to: folder.appendingPathComponent("b.aiff"))
+        try copyFixture("tone.aiff", to: folder.appendingPathComponent("c.aiff"))
+        await coordinator.scanAllFolders()
+        XCTAssertEqual(collector.summaries.count, 3)
+        XCTAssertEqual(collector.latest?.importedTrackIDs.count, 1)
+        XCTAssertEqual(collector.latest?.duplicateTrackIDs.count, 1)
+
+        // Another changed candidate publishes its result too.
+        try copyFixture("tone.mp3", to: folder.appendingPathComponent("d.mp3"))
+        await coordinator.scanAllFolders()
+        XCTAssertEqual(collector.summaries.count, 4)
         XCTAssertEqual(collector.latest?.importedTrackIDs.count, 1)
     }
 

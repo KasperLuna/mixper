@@ -1738,11 +1738,11 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                 return createLevel(from: nil, gainDB: gainDB)
             case .range:
                 guard let range else {
-                    errorMessage = "Select a waveform range for a Level."
+                    errorMessage = "Select a waveform range for a Volume (Level)."
                     return false
                 }
                 guard canCreateEdit(range: range) else {
-                    errorMessage = "Level range cannot intersect an existing Hard Cut."
+                    errorMessage = "Volume (Level) range cannot intersect an existing Hard Cut."
                     return false
                 }
                 return createLevel(from: range, gainDB: gainDB)
@@ -1863,7 +1863,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
             )
         }
         guard canCreateEdit(range: range) else {
-            errorMessage = "Level range cannot intersect an existing Hard Cut."
+            errorMessage = "Volume (Level) range cannot intersect an existing Hard Cut."
             return false
         }
         return insertLevel(
@@ -2059,7 +2059,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
     func updateLevel(id: UUID, range: TimeRange?, gainDB: Double) -> Bool {
         guard let existing = snapshot.edits.first(where: { $0.id == id }),
               existing.kind == .level else {
-            errorMessage = "Level not found."
+            errorMessage = "Volume (Level) not found."
             return false
         }
         guard canAnnotateWaveform else {
@@ -2069,7 +2069,7 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
         var updated = existing
         if let range {
             guard canCreateEdit(range: range, excludingEditID: id) else {
-                errorMessage = "Level range cannot intersect an existing Hard Cut."
+                errorMessage = "Volume (Level) range cannot intersect an existing Hard Cut."
                 return false
             }
             updated.startSeconds = range.start

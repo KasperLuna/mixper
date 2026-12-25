@@ -619,4 +619,76 @@ final class LibraryViewModelTests: XCTestCase {
             "Show Tracks within ± 2 BPM of 128."
         )
     }
+
+    func testAnalysisStatusVocabularyMatchesInspector() {
+        let url = URL(fileURLWithPath: "/tmp/status-test.wav")
+        let track = Track(
+            id: UUID(),
+            contentSHA256: "status-hash",
+            title: "Track",
+            artist: "Artist",
+            album: nil,
+            year: nil,
+            genre: nil,
+            durationFrames: 0,
+            sampleRate: 44_100,
+            channelCount: 1,
+            storageMode: .reference(url),
+            sourcePath: url,
+            status: .present,
+            missingSince: nil,
+            importedAt: Date(),
+            bpmTag: nil
+        )
+        func analysis(_ state: BPMState) -> AudioAnalysis {
+            AudioAnalysis(
+                contentSHA256: track.contentSHA256,
+                analyzerVersion: "fixture",
+                bpmTag: nil,
+                bpmDetected: nil,
+                bpmEffective: nil,
+                bpmState: state,
+                bpmLocked: false,
+                octaveAmbiguous: false,
+                integratedLUFS: nil,
+                truePeakDBTP: nil,
+                appliedGainDB: nil,
+                peakLimited: false,
+                loudnessShortfallLU: nil
+            )
+        }
+
+        XCTAssertEqual(
+            LibraryRow(track: track, analysis: nil).analysisStatusText,
+            "Waiting"
+        )
+        XCTAssertEqual(
+            LibraryRow(track: track, analysis: analysis(.unmeasured)).analysisStatusText,
+            "Not analyzed yet"
+        )
+        XCTAssertEqual(
+            LibraryRow(track: track, analysis: analysis(.noBPM)).analysisStatusText,
+            "BPM: none found"
+        )
+        let queued = AnalysisJob(
+            trackID: track.id,
+            stage: .bpm,
+            state: .queued,
+            queuePosition: 2
+        )
+        XCTAssertEqual(
+            LibraryRow(track: track, analysis: nil, analysisJob: queued).analysisStatusText,
+            "Waiting #2"
+        )
+        let running = AnalysisJob(
+            trackID: track.id,
+            stage: .bpm,
+            state: .running,
+            queuePosition: nil
+        )
+        XCTAssertEqual(
+            LibraryRow(track: track, analysis: nil, analysisJob: running).analysisStatusText,
+            "Analyzing BPM…"
+        )
+    }
 }

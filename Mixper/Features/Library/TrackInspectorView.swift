@@ -47,7 +47,6 @@ struct TrackInspectorView: View {
                         waveformSection
                         segmentsSection
                             .id("segments")
-                        saveFooter
                     }
                     .padding(16)
                 }
@@ -62,6 +61,10 @@ struct TrackInspectorView: View {
                     }
                 }
             }
+            Divider()
+            saveFooter
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
         }
         .frame(minWidth: 620, idealWidth: 680, minHeight: 620, idealHeight: 720)
         .onChange(of: viewModel.track) { _, _ in syncDraftsPreservingDirtyEdits() }
@@ -720,20 +723,18 @@ struct TrackInspectorView: View {
         var canContinue = true
 
         if metadataChanged {
-            viewModel.saveMetadata(
+            if viewModel.saveMetadata(
                 title: draft.title,
                 artist: draft.artist,
                 genre: draft.genre
-            )
-            if viewModel.errorMessage == nil {
+            ) {
                 savedFields.insert(.metadata)
             } else {
                 canContinue = false
             }
         }
         if canContinue && commentChanged {
-            viewModel.updateComment(draft.comment)
-            if viewModel.errorMessage == nil {
+            if viewModel.updateComment(draft.comment) {
                 savedFields.insert(.comment)
             } else {
                 canContinue = false
@@ -741,8 +742,7 @@ struct TrackInspectorView: View {
         }
         if canContinue && playCountChanged,
            let playCount = draft.parsedPlayCount {
-            viewModel.setPlayCount(playCount)
-            if viewModel.errorMessage == nil {
+            if viewModel.setPlayCount(playCount) {
                 savedFields.insert(.playCount)
             } else {
                 canContinue = false
@@ -750,8 +750,7 @@ struct TrackInspectorView: View {
         }
         if canContinue && bpmChanged,
            let bpm = draft.parsedBPM {
-            viewModel.setManualBPM(bpm)
-            if viewModel.errorMessage == nil {
+            if viewModel.setManualBPM(bpm) {
                 savedFields.insert(.bpm)
             }
         }

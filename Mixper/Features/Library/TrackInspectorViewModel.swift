@@ -289,7 +289,8 @@ final class TrackInspectorViewModel: ObservableObject {
 
     // MARK: - Metadata
 
-    func saveMetadata(title: String, artist: String, genre: String?) {
+    @discardableResult
+    func saveMetadata(title: String, artist: String, genre: String?) -> Bool {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedGenre = genre?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -303,30 +304,38 @@ final class TrackInspectorViewModel: ObservableObject {
             )
             reload()
             onTracksChanged?()
+            return true
         } catch {
             errorMessage = "Could not save metadata: \(error.localizedDescription)"
+            return false
         }
     }
 
     // MARK: - Curation
 
-    func updateComment(_ comment: String) {
+    @discardableResult
+    func updateComment(_ comment: String) -> Bool {
         do {
             try repository.updateComment(trackID: trackID, comment: comment)
             reload()
             onTracksChanged?()
+            return true
         } catch {
             errorMessage = "Could not save comment: \(error.localizedDescription)"
+            return false
         }
     }
 
-    func setPlayCount(_ count: Int) {
+    @discardableResult
+    func setPlayCount(_ count: Int) -> Bool {
         do {
             try repository.setPlayCount(trackID: trackID, count: count)
             reload()
             onTracksChanged?()
+            return true
         } catch {
             errorMessage = "Could not update play count: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -346,17 +355,20 @@ final class TrackInspectorViewModel: ObservableObject {
 
     // MARK: - BPM
 
-    func setManualBPM(_ bpm: Double) {
+    @discardableResult
+    func setManualBPM(_ bpm: Double) -> Bool {
         guard bpm.isFinite, bpm > 0 else {
             errorMessage = "BPM must be greater than 0."
-            return
+            return false
         }
         do {
             try manualBPMStore.setManualBPM(trackID: trackID, bpm: bpm)
             reload()
             onTracksChanged?()
+            return true
         } catch {
             errorMessage = "Could not update BPM: \(error.localizedDescription)"
+            return false
         }
     }
 

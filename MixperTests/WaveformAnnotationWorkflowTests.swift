@@ -430,6 +430,36 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
         })
     }
 
+    func testVolumeLevelErrorCopyUsesContractName() throws {
+        let environment = try makeEnvironment()
+        let track = try importTrack(into: environment)
+        let context = try makeWorkspace(environment: environment, track: track)
+        let viewModel = context.viewModel
+
+        XCTAssertFalse(
+            viewModel.applySelection(.level(gainDB: 3, scope: .range), to: nil)
+        )
+        XCTAssertEqual(
+            viewModel.errorMessage,
+            "Select a waveform range for a Volume (Level)."
+        )
+
+        XCTAssertTrue(viewModel.createHardCut(from: TimeRange(start: 2, end: 5)))
+        XCTAssertFalse(
+            viewModel.applySelection(
+                .level(gainDB: 3, scope: .range),
+                to: TimeRange(start: 4, end: 6)
+            )
+        )
+        XCTAssertEqual(
+            viewModel.errorMessage,
+            "Volume (Level) range cannot intersect an existing Hard Cut."
+        )
+
+        XCTAssertFalse(viewModel.updateLevel(id: UUID(), range: nil, gainDB: 3))
+        XCTAssertEqual(viewModel.errorMessage, "Volume (Level) not found.")
+    }
+
     func testCueInsideCutIsPreservedDimmedAndMarkedInCut() throws {
         let environment = try makeEnvironment()
         let track = try importTrack(into: environment)

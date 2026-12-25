@@ -145,24 +145,25 @@ struct LibraryRow: Identifiable, Equatable {
         if let analysisJob {
             switch analysisJob.state {
             case .running:
-                return "Analyzing — \(analysisJob.stage.displayName)"
+                if analysisJob.stage == .saving { return "Saving analysis…" }
+                return "Analyzing \(analysisJob.stage.displayName)…"
             case .queued:
                 if let position = analysisJob.queuePosition {
-                    return "Queued #\(position)"
+                    return "Waiting #\(position)"
                 }
-                return "Queued"
+                return "Waiting"
             case .failed:
                 return "Failed"
             case .completed:
                 break
             }
         }
-        guard let analysis else { return "Pending" }
+        guard let analysis else { return "Waiting" }
         switch analysis.bpmState {
         case .noBPM:
-            return "No BPM"
+            return "BPM: none found"
         case .unmeasured:
-            return "Unmeasured"
+            return "Not analyzed yet"
         case .measured:
             if isLowConfidence { return "Low confidence" }
             return "Ready"

@@ -4,7 +4,7 @@
 REMAINING MAC SPIKES NOT YET EXECUTED.** Automated verification ran on macOS
 27.0.1 / Xcode 27.3 on 2026-12-25: `swift test` and
 `xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`
-→ 553 tests, 0 failures (re-run 2026-12-25 for the onboarding/accessibility
+→ 556 tests, 0 failures (re-run 2026-12-25 for the onboarding/accessibility
 acceptance pass). ONNX Runtime 1.24.2 + BeatThis! `small0`/`final0` are
 wired. No manual visual, gesture, or audible verification of the redesign has
 been performed. The two instructor calibration sessions below have never
@@ -130,17 +130,18 @@ These boxes are intentionally unchecked; no agent manual verification is claimed
 ### Manual onboarding & accessibility checklist — NOT YET EXECUTED
 
 Automated verification for this pass (2026-12-25): `xcodegen generate`; `swift test`
-→ 553 tests, 0 failures (exit 0); `xcodebuild test -project Mixper.xcodeproj
--scheme Mixper -destination 'platform=macOS'` → 553 tests, 0 failures (exit 0);
+→ 556 tests, 0 failures (exit 0); `xcodebuild test -project Mixper.xcodeproj
+-scheme Mixper -destination 'platform=macOS'` → 556 tests, 0 failures (exit 0);
 `xcodebuild build -project Mixper.xcodeproj -scheme Mixper -destination
 'platform=macOS'` → BUILD SUCCEEDED (exit 0). Automated tests cover pure
 copy/state logic and color ratios only. **None of the eleven manual GUI/gesture/
 visual items below were performed; all remain unchecked.** Also verified by
 scope check: no download-owned files or `README.md` changed; no Playlist,
-catalog, or workspace copy advertises Library drag; fixed semantic
-`.orange/.red/.blue/.green` text remains only in download-owned UI and
-legitimate warnings (wireless output, in-cut Cues/Edits, Live alarm), while
-analysis status text uses adaptive `MixperColors`.
+catalog, or workspace copy advertises Library drag; the observed fixed semantic
+`.orange/.red/.blue/.green` text was in download-owned UI, wireless output, and
+in-cut Cues/Edits (wireless output and in-cut Cues/Edits now use the adaptive
+warning token; only download-owned UI keeps fixed colors), while analysis
+status text uses adaptive `MixperColors`.
 
 - ☐ **Empty Track Library / import / download prerequisite**: Empty Library
   shows primary `Add a Folder of Music…` plus `Import Audio Files…` and
@@ -196,7 +197,7 @@ analysis status text uses adaptive `MixperColors`.
   saved`, validation for play count/BPM, and no per-section save buttons; no
   visible Tombstone/job/occurrence/Curation strings.
 - ☐ **Help**: `⌘?` / Help menu open Help from Start Page and Live; search covers
-  topics/shortcuts/glossary; `HelpSelection` sidebar selection and search
+  topics/shortcuts/glossary; Help sidebar selection and search
   fallback work; first-launch guide shows Gatekeeper `System Settings → Privacy
   & Security` → `Open Anyway` and `Download Audio` first-use tools guidance
   without Homebrew/terminal steps; closing Help during playback does not pause;
@@ -330,7 +331,7 @@ Tick each after verifying on the Mac. These are named doubts carried from the
 task reviews; none are proven by automated tests alone.
 
 - ☑ Full test run: whole `MixperTests` suite green on Mac under both
-  `swift test` and `xcodebuild test` (553 tests, 0 failures each,
+  `swift test` and `xcodebuild test` (556 tests, 0 failures each,
   2026-12-25; re-run for the onboarding/accessibility acceptance pass).
 - ☑ ONNX Runtime wiring spike: ONNX Runtime 1.24.2 (arm64) + bundled
   `small0`/`final0`/`logmel` models (hashes in

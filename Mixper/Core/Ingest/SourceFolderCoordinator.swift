@@ -298,7 +298,9 @@ final class SourceFolderCoordinator {
             duplicateTrackIDs: duplicateTrackIDs,
             undecodable: undecodable
         )
-        onImportSummary?(summary)
+        if retryFailed || !prepared.candidates.isEmpty {
+            onImportSummary?(summary)
+        }
         let analyzeIDs = summary.importedTrackIDs + summary.revivedTrackIDs
         if let analysisQueue, !analyzeIDs.isEmpty {
             analysisQueue.enqueue(trackIDs: analyzeIDs, priority: .batch)

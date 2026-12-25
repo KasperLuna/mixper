@@ -27,6 +27,10 @@ struct StartPageView: View {
         )
     }
 
+    private var libraryTrackStateSignature: [String] {
+        library.rows.map { "\($0.id.uuidString):\($0.track.status.rawValue)" }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -85,6 +89,9 @@ struct StartPageView: View {
             if newTab == .playlists {
                 catalog.reload()
             }
+        }
+        .onChange(of: libraryTrackStateSignature) { _, _ in
+            catalog.reload()
         }
     }
 

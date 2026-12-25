@@ -317,7 +317,7 @@ struct EditTopBand: View {
         return HStack(spacing: 4) {
             Image(systemName: output.isWireless ? "exclamationmark.triangle.fill" : "cable.connector")
                 .font(.caption2)
-                .foregroundStyle(output.isWireless ? Color.orange : Color.secondary)
+                .foregroundStyle(output.isWireless ? MixperColors.warning.foreground.color : Color.secondary)
                 .accessibilityHidden(true)
             Text(output.name)
                 .font(.caption.weight(.semibold))

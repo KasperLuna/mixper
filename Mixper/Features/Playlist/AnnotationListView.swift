@@ -153,7 +153,7 @@ struct AnnotationListView: View {
                 }
                 Text(row.label.editText)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(row.label.isInCut ? Color.orange : Color.secondary)
+                    .foregroundStyle(row.label.isInCut ? MixperColors.warning.foreground.color : Color.secondary)
                     .help(row.label.editText)
                     .accessibilityLabel(row.label.editText)
             }
@@ -276,7 +276,7 @@ struct AnnotationListView: View {
                     .font(.callout.weight(.medium))
                 Text(row.detailText)
                     .font(.caption).monospacedDigit()
-                    .foregroundStyle(row.edit.kind == .hardCut ? Color.orange : Color.secondary)
+                    .foregroundStyle(row.edit.kind == .hardCut ? MixperColors.warning.foreground.color : Color.secondary)
                     .help(row.detailText)
             }
             Spacer(minLength: 8)

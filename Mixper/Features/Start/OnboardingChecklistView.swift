@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct OnboardingChecklistView: View {
     let state: OnboardingChecklistState

@@ -65,7 +65,9 @@ struct PlaylistWorkspaceView: View {
                     onBackToEdit: { viewModel.dismissPreflightDialog() },
                     onAddTracks: {
                         viewModel.dismissPreflightDialog()
-                        viewModel.presentAddTracksPicker()
+                        DispatchQueue.main.async {
+                            viewModel.presentAddTracksPicker()
+                        }
                     },
                     onContinue: { viewModel.continueWithoutUnavailable() }
                 )
@@ -676,7 +678,7 @@ struct WorkspaceWaveformPopoverView: View {
                     in: AnnotationRules.minLevelGainDB...AnnotationRules.maxLevelGainDB,
                     step: 0.5
                 )
-                .accessibilityLabel("Level gain in decibels")
+                .accessibilityLabel("Volume (Level) gain in decibels")
                 TextField(
                     "Gain",
                     value: $levelGainDB,
@@ -690,7 +692,7 @@ struct WorkspaceWaveformPopoverView: View {
                         levelGainDB = clamped
                     }
                 }
-                .accessibilityLabel("Level gain numeric decibels")
+                .accessibilityLabel("Volume (Level) gain numeric decibels")
                 Text(String(format: "%+.1f dB", AnnotationRules.clampedLevelGain(levelGainDB)))
                     .font(.caption.monospacedDigit())
                     .frame(width: 62, alignment: .trailing)

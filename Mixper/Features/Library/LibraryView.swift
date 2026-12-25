@@ -179,7 +179,7 @@ struct LibraryView: View {
         }
         .alert("Add a Source Folder to download", isPresented: $showingDownloadFolderPrerequisite) {
             Button("Add a Folder of Music…") {
-                showingSourceFolders = true
+                presentSourceFolders()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -313,7 +313,7 @@ struct LibraryView: View {
                     onImportAudio()
                 }
                 Button("Source Folders…") {
-                    showingSourceFolders = true
+                    presentSourceFolders()
                 }
                 Button("Download Audio…") {
                     requestDownloadAudio()
@@ -579,6 +579,14 @@ struct LibraryView: View {
         }
     }
 
+    /// Defer one main-actor turn so a dismissing alert or menu finishes before
+    /// the anchored popover presents; AppKit can drop the popover otherwise.
+    private func presentSourceFolders() {
+        DispatchQueue.main.async {
+            showingSourceFolders = true
+        }
+    }
+
     private var emptyState: some View {
         VStack(spacing: 10) {
             Image(systemName: "music.note")
@@ -592,7 +600,7 @@ struct LibraryView: View {
                 .multilineTextAlignment(.center)
             HStack(spacing: 8) {
                 Button("Add a Folder of Music…") {
-                    showingSourceFolders = true
+                    presentSourceFolders()
                 }
                 .buttonStyle(.borderedProminent)
                 Button("Import Audio Files…") {
