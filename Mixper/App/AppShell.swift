@@ -83,6 +83,7 @@ final class AppShell: ObservableObject {
     @Published private(set) var inspector: TrackInspectorViewModel?
     @Published var startTab: StartTab = .library
     @Published private(set) var workspace: PlaylistWorkspaceViewModel?
+    @Published var isHelpPresented = false
 
     let updateFlow: UpdateFlowController
     private(set) var library: LibraryViewModel?
@@ -132,6 +133,16 @@ final class AppShell: ObservableObject {
     func setUpdatesFrozen(_ frozen: Bool) {
         updater.freezeUpdates = frozen
         updatesFrozen = frozen
+    }
+
+    // MARK: - Help
+
+    func showHelp() {
+        isHelpPresented = true
+    }
+
+    func closeHelp() {
+        isHelpPresented = false
     }
 
     // MARK: - Update / diagnostics menu commands
@@ -596,6 +607,14 @@ struct AppShellView: View {
                 )
             }
             content
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { shell.isHelpPresented },
+                set: { if !$0 { shell.closeHelp() } }
+            )
+        ) {
+            HelpSheetView(onClose: { shell.closeHelp() })
         }
     }
 

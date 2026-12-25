@@ -24,6 +24,10 @@ struct Mixper: App {
         }
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(replacing: .help) {
+                Button("Mixper Help") { shell.showHelp() }
+                    .keyboardShortcut("?", modifiers: .command)
+            }
             CommandGroup(after: .newItem) {
                 Button("Import Audio Files…") {
                     shell.importAudioFiles(mode: .copyDefault)
