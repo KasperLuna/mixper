@@ -34,7 +34,7 @@ final class PlaylistReAddTests: XCTestCase {
     ) {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistReAdd-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperReAdd-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let importer = Importer(store: store, libraryRoot: root)

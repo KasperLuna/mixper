@@ -136,7 +136,7 @@ final class ProcessInfoSleepAssertion: LiveSleepAsserting {
         guard token == nil else { return }
         token = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
-            reason: "Fitness Live session"
+            reason: "mixper Live session"
         )
     }
 

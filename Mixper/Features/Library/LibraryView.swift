@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 extension UTType {
     static let libraryTrackIDs = UTType(
-        exportedAs: "com.kasperluna.fitnessplaylist.library-track-ids",
+        exportedAs: "com.kasperluna.mixper.library-track-ids",
         conformingTo: .data
     )
 }

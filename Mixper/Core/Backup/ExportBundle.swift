@@ -326,7 +326,7 @@ struct ExportManifest: Codable, Equatable {
 /// verbatim with zero re-analysis. Reference-mode tracks travel as manifest
 /// entries only; their bytes are never copied.
 struct ExportBundle {
-    static let bundleExtension = "fitnesslibrary"
+    static let bundleExtension = "mixperlibrary"
     static let databaseFileName = "library.sqlite"
     static let audioSubdirectory = "Audio"
     static let artworkSubdirectory = "Artwork"

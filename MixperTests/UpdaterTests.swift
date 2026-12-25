@@ -66,14 +66,14 @@ final class UpdaterTests: XCTestCase {
 
     private func makeTemporaryDirectory() -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistUpdater-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperUpdater-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
     }
 
     private func makeUserDefaults() -> UserDefaults {
-        let name = "FitnessPlaylistUpdaterTests-\(UUID().uuidString)"
+        let name = "MixperUpdaterTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
         addTeardownBlock { defaults.removePersistentDomain(forName: name) }
         return defaults

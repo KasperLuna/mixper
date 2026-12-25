@@ -55,7 +55,7 @@ struct DiagnosticsExport {
     func makeRedactedLog() throws -> URL {
         let text = try buildLog()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "FitnessPlaylist-Diagnostics-\(UUID().uuidString).log"
+            "mixper-Diagnostics-\(UUID().uuidString).log"
         )
         try Data(text.utf8).write(to: url, options: .atomic)
         return url
@@ -80,7 +80,7 @@ struct DiagnosticsExport {
             ? "(none)"
             : snapshot.analyzerVersions.joined(separator: ", ")
         var lines = [
-            "Fitness Playlist Diagnostics",
+            "mixper Diagnostics",
             "Generated: \(Self.timestamp())",
             "App version: \(appVersion)",
             "Schema version: \(LibraryStore.schemaVersion)",

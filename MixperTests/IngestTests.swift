@@ -15,7 +15,7 @@ final class IngestTests: XCTestCase {
     private func makeImporter() throws -> (Importer, LibraryStore, URL) {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistIngest-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperIngest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return (Importer(store: store, libraryRoot: root), store, root)
@@ -242,7 +242,7 @@ final class IngestTests: XCTestCase {
 
     func testArtworkCacheStoresDownscaledAndReturnsNilForGarbage() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistArtwork-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperArtwork-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
 

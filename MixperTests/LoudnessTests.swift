@@ -153,7 +153,7 @@ final class LoudnessTests: XCTestCase {
     func testSilentTrackPersistsUnityGainWithoutNaN() throws {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistLoudness-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperLoudness-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
 

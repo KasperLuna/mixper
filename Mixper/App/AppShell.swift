@@ -117,7 +117,7 @@ final class AppShell: ObservableObject {
         do {
             try setUp()
         } catch {
-            errorMessage = "Could not start Fitness Playlist: \(error)"
+            errorMessage = "Could not start mixper: \(error)"
         }
         updateFlowCancellable = updateFlow.objectWillChange.sink { [weak self] _ in
             Task { @MainActor in self?.objectWillChange.send() }
@@ -181,7 +181,7 @@ final class AppShell: ObservableObject {
             defer { try? FileManager.default.removeItem(at: source) }
             let panel = NSSavePanel()
             panel.title = "Export Diagnostics"
-            panel.nameFieldStringValue = "FitnessPlaylist-Diagnostics.log"
+            panel.nameFieldStringValue = "mixper-Diagnostics.log"
             panel.canCreateDirectories = true
             guard panel.runModal() == .OK, let destination = panel.url else { return }
             if FileManager.default.fileExists(atPath: destination.path) {
@@ -565,7 +565,7 @@ final class AppShell: ObservableObject {
             in: .userDomainMask
         ).first ?? URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent("Library/Application Support", isDirectory: true)
-        return base.appendingPathComponent("FitnessPlaylist", isDirectory: true)
+        return base.appendingPathComponent("Mixper", isDirectory: true)
     }
 }
 

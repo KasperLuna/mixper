@@ -15,7 +15,7 @@ final class PlaylistCatalogViewModelTests: XCTestCase {
     private func makeEnvironment() throws -> Environment {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistCatalog-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperCatalog-\(UUID().uuidString)", isDirectory: true)
         let libraryRoot = root.appendingPathComponent("Library", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)

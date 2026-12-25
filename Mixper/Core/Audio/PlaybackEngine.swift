@@ -1204,7 +1204,7 @@ final class PlaybackEngine: PlaybackControlling {
         guard activityToken == nil else { return }
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
-            reason: "Fitness playlist playback"
+            reason: "mixper playlist playback"
         )
     }
 

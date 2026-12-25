@@ -34,7 +34,7 @@ final class DownloadTests: XCTestCase {
 
     private func makeTempDir() throws -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistDownload-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperDownload-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url

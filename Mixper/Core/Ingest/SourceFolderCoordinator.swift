@@ -42,11 +42,11 @@ final class SourceFolderCoordinator {
     private let isLiveActive: () -> Bool
     private let scanInterval: TimeInterval
     private let scanQueue = DispatchQueue(
-        label: "FitnessPlaylist.SourceFolderCoordinator.scan",
+        label: "Mixper.SourceFolderCoordinator.scan",
         qos: .utility
     )
     private let timerQueue = DispatchQueue(
-        label: "FitnessPlaylist.SourceFolderCoordinator.timer",
+        label: "Mixper.SourceFolderCoordinator.timer",
         qos: .utility
     )
     private var timer: DispatchSourceTimer?

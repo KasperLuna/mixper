@@ -23,7 +23,7 @@ final class ExportTests: XCTestCase {
     private func makeEnvironment(label: String = "Source") throws -> Environment {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistExport\(label)-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperExport\(label)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return Environment(
@@ -35,18 +35,18 @@ final class ExportTests: XCTestCase {
 
     private func makeTargetRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistExportTarget-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperExportTarget-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return root
     }
 
     private func makeBundleURL() -> URL {
         let parent = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistBundles-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperBundles-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: parent) }
         return parent
             .appendingPathComponent("MyLibrary", isDirectory: true)
-            .appendingPathExtension("fitnesslibrary")
+            .appendingPathExtension("mixperlibrary")
     }
 
     @discardableResult

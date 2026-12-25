@@ -943,15 +943,15 @@ struct LiveView: View {
 // MARK: - Palette
 
 private enum LivePalette {
-    static let background = Color(red: 0.04, green: 0.04, blue: 0.055)
-    static let chrome = Color(red: 0.075, green: 0.075, blue: 0.095)
-    static let sidebar = Color(red: 0.085, green: 0.085, blue: 0.108)
-    static let panel = Color(red: 0.09, green: 0.09, blue: 0.115)
+    static let background = BrandPalette.liveBackground
+    static let chrome = BrandPalette.liveChrome
+    static let sidebar = BrandPalette.liveSidebar
+    static let panel = BrandPalette.livePanel
     static let text = Color.white
     static let muted = Color.white.opacity(0.62)
-    static let accent = Color(red: 0.04, green: 0.48, blue: 1.0)
+    static let accent = BrandPalette.accent
     static let caution = Color(red: 1.0, green: 0.62, blue: 0.04)
-    static let alarm = Color(red: 1.0, green: 0.3, blue: 0.24)
+    static let alarm = BrandPalette.alarm
     static let divider = Color.white.opacity(0.12)
 }
 

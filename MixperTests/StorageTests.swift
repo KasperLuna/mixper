@@ -205,7 +205,7 @@ final class StorageTests: XCTestCase {
 
     func testCorruptDatabaseFileFailsToOpen() throws {
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistCorrupt-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperCorrupt-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("Library.sqlite")

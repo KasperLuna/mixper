@@ -65,7 +65,7 @@ final class SourceFolderTests: XCTestCase {
     private func makeEnvironment() throws -> Environment {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistSourceFolders-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperSourceFolders-\(UUID().uuidString)", isDirectory: true)
         let libraryRoot = root.appendingPathComponent("Library", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
@@ -115,7 +115,7 @@ final class SourceFolderTests: XCTestCase {
 
     func testRecursiveScanFindsNestedAudioAndIgnoresNonAudioAndHidden() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistScanner-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperScanner-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
 

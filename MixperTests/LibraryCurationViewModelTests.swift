@@ -22,7 +22,7 @@ final class LibraryCurationViewModelTests: XCTestCase {
     private func makeEnvironment() throws -> Environment {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistLibraryCurationVM-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperLibraryCurationVM-\(UUID().uuidString)", isDirectory: true)
         let libraryRoot = root.appendingPathComponent("Library", isDirectory: true)
         try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }

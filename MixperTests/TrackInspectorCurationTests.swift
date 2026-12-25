@@ -14,7 +14,7 @@ final class TrackInspectorCurationTests: XCTestCase {
     ) {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistInspectorCuration-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperInspectorCuration-\(UUID().uuidString)", isDirectory: true)
         let libraryRoot = root.appendingPathComponent("Library", isDirectory: true)
         try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }

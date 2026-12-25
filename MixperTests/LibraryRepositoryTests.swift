@@ -16,7 +16,7 @@ final class LibraryRepositoryTests: XCTestCase {
     ) {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistLibraryRepository-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperLibraryRepository-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let importer = Importer(store: store, libraryRoot: root)

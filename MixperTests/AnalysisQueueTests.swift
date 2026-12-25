@@ -21,7 +21,7 @@ final class AnalysisQueueTests: XCTestCase {
     private func makeEnvironment() throws -> Environment {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistAnalysis-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperAnalysis-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return Environment(

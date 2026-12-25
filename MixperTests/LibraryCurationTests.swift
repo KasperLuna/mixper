@@ -16,7 +16,7 @@ final class LibraryCurationTests: XCTestCase {
     ) {
         let store = try LibraryStore.makeInMemoryForTesting()
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistCuration-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperCuration-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let importer = Importer(store: store, libraryRoot: root)
@@ -83,7 +83,7 @@ final class LibraryCurationTests: XCTestCase {
 
     func testCurationPersistsAcrossStoreReopen() throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("FitnessPlaylistCurationReopen-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("MixperCurationReopen-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let databaseURL = root.appendingPathComponent("Library.sqlite")
