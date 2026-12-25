@@ -111,6 +111,7 @@ final class AppShellIntegrationTests: XCTestCase {
         let playlistRepository: PlaylistRepository
         let previewEngine: FakeEngine
         let liveEngine: FakeEngine
+        let onboarding: OnboardingStore
     }
 
     private var fixturesDirectory: URL {
@@ -136,6 +137,7 @@ final class AppShellIntegrationTests: XCTestCase {
         let defaultsName = "AppShellIntegrationTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: defaultsName)!
         addTeardownBlock { defaults.removePersistentDomain(forName: defaultsName) }
+        let onboarding = OnboardingStore(defaults: defaults)
 
         let dependencies = AppShellDependencies(
             libraryRoot: root,
@@ -156,7 +158,8 @@ final class AppShellIntegrationTests: XCTestCase {
             },
             runBackgroundWork: false,
             playbackJournalAssertOnError: false,
-            updater: AppUpdater(defaults: defaults)
+            updater: AppUpdater(defaults: defaults),
+            onboardingStore: onboarding
         )
         let shell = AppShell(dependencies: dependencies)
         return Environment(
@@ -168,7 +171,8 @@ final class AppShellIntegrationTests: XCTestCase {
             libraryRepository: LibraryRepository(store: store, libraryRoot: root),
             playlistRepository: PlaylistRepository(store: store),
             previewEngine: previewEngine,
-            liveEngine: liveEngine
+            liveEngine: liveEngine,
+            onboarding: onboarding
         )
     }
 
@@ -265,6 +269,30 @@ final class AppShellIntegrationTests: XCTestCase {
             environment.shell.catalog?.cards.contains { $0.id == playlist.id } ?? false
         )
         XCTAssertTrue(environment.shell.library?.rows.contains { $0.id == track.id } ?? false)
+    }
+
+    func testEnteringLiveRecordsOnboardingEntryAndInjectedStore() throws {
+        let environment = try makeEnvironment()
+        XCTAssertTrue(environment.shell.onboarding === environment.onboarding)
+        let track = try importFixture("tone.wav", into: environment)
+        let (playlist, _) = try makePlaylist(
+            name: "First Class",
+            trackID: track.id,
+            in: environment
+        )
+        environment.shell.catalog?.open(playlistID: playlist.id)
+        let workspace = try XCTUnwrap(environment.shell.workspace)
+        defer { environment.shell.closeWorkspace() }
+
+        XCTAssertFalse(environment.onboarding.hasEnteredLive)
+
+        workspace.requestMode(.live)
+        XCTAssertEqual(workspace.mode, .live)
+        XCTAssertTrue(environment.onboarding.hasEnteredLive)
+        XCTAssertTrue(environment.shell.onboarding.hasEnteredLive)
+
+        workspace.requestMode(.edit)
+        XCTAssertTrue(environment.onboarding.hasEnteredLive)
     }
 
     func testImportMenuDisabledWhileLiveActive() async throws {

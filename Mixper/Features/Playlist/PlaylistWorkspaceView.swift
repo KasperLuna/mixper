@@ -10,6 +10,7 @@ struct PlaylistWorkspaceView: View {
     var onLocateTrack: ((UUID) -> Void)? = nil
     var onShowTrackInfo: ((UUID) -> Void)? = nil
     var onImportAudio: (() -> Void)? = nil
+    var onboarding: OnboardingStore? = nil
     var onTogglePlayPause: (() -> Void)? = nil
     var onPrevious: (() -> Void)? = nil
     var onNext: (() -> Void)? = nil

@@ -4,6 +4,7 @@ import SwiftUI
 /// confirmations.
 struct PlaylistCatalogView: View {
     @ObservedObject var viewModel: PlaylistCatalogViewModel
+    @Binding var createPlaylistRequest: Bool
     @State private var inlineEdit: InlineNameEdit?
 
     private struct InlineNameEdit: Equatable {
@@ -48,6 +49,12 @@ struct PlaylistCatalogView: View {
                 } else {
                     catalogGrid(proxy: proxy)
                 }
+            }
+            .onAppear {
+                consumeCreatePlaylistRequest(proxy: proxy)
+            }
+            .onChange(of: createPlaylistRequest) { _, _ in
+                consumeCreatePlaylistRequest(proxy: proxy)
             }
             .onDisappear { commitInlineEdit() }
         }
@@ -190,6 +197,12 @@ struct PlaylistCatalogView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
+    }
+
+    private func consumeCreatePlaylistRequest(proxy: ScrollViewProxy) {
+        guard createPlaylistRequest else { return }
+        createPlaylistRequest = false
+        createPlaylistInPlace(proxy: proxy)
     }
 
     private func createPlaylistInPlace(proxy: ScrollViewProxy) {

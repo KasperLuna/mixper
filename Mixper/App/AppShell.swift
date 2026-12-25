@@ -24,6 +24,7 @@ struct AppShellDependencies {
     var playbackJournalAssertOnError: Bool
     var updater: AppUpdater
     var now: () -> Date
+    var onboardingStore: OnboardingStore? = nil
 
     init(
         libraryRoot: URL = AppShell.defaultLibraryRoot(),
@@ -37,7 +38,8 @@ struct AppShellDependencies {
         runBackgroundWork: Bool = true,
         playbackJournalAssertOnError: Bool = true,
         updater: AppUpdater = AppUpdater(),
-        now: @escaping () -> Date = { Date() }
+        now: @escaping () -> Date = { Date() },
+        onboardingStore: OnboardingStore? = nil
     ) {
         self.libraryRoot = libraryRoot
         self.makeStore = makeStore ?? { root in
@@ -60,6 +62,7 @@ struct AppShellDependencies {
         self.playbackJournalAssertOnError = playbackJournalAssertOnError
         self.updater = updater
         self.now = now
+        self.onboardingStore = onboardingStore
     }
 
     static func production() -> AppShellDependencies {
@@ -99,6 +102,7 @@ final class AppShell: ObservableObject {
 
     let previewEngine: PlaybackControlling
     let liveEngine: PlaybackControlling
+    let onboarding: OnboardingStore
     private let dependencies: AppShellDependencies
     private let updater: AppUpdater
     private let libraryRoot: URL
@@ -110,6 +114,7 @@ final class AppShell: ObservableObject {
         self.libraryRoot = dependencies.libraryRoot
         self.previewEngine = dependencies.previewEngine
         self.liveEngine = dependencies.liveEngine
+        self.onboarding = dependencies.onboardingStore ?? OnboardingStore()
         let updater = dependencies.updater
         self.updater = updater
         self.updatesFrozen = updater.freezeUpdates
@@ -337,6 +342,7 @@ final class AppShell: ObservableObject {
             workspace?.editPreview.reset()
             analysisQueue?.setLiveActive(true)
             liveEngine.duck(false)
+            onboarding.recordLiveEntry()
         case .edit:
             workspace?.liveViewModel?.deactivate()
             liveEngine.pause()
@@ -639,14 +645,17 @@ struct AppShellView: View {
                             openedFromPlaylist: true
                         )
                     },
-                    onImportAudio: { shell.importAudioFiles(mode: .copyDefault) }
+                    onImportAudio: { shell.importAudioFiles(mode: .copyDefault) },
+                    onboarding: shell.onboarding
                 )
             } else if let library = shell.library, let catalog = shell.catalog {
                 StartPageView(
                     library: library,
                     catalog: catalog,
                     tab: $shell.startTab,
-                    onImportAudio: { shell.importAudioFiles(mode: .copyDefault) }
+                    onboarding: shell.onboarding,
+                    onImportAudio: { shell.importAudioFiles(mode: .copyDefault) },
+                    onOpenPlaylist: { shell.openPlaylist(id: $0) }
                 )
             } else {
                 Text("Loading Track Library…")
