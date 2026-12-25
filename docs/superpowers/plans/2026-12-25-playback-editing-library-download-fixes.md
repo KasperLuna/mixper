@@ -30,8 +30,8 @@
 ### Task 1: Live waveform scrub forwarding
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveView.swift`
-- Test: `FitnessPlaylistAppTests/LiveTests.swift`
+- Modify: `Mixper/Features/Live/LiveView.swift`
+- Test: `MixperTests/LiveTests.swift`
 
 **Interfaces:**
 - Produces: `LiveWaveformModel.onPlayheadScrubbed: ((Double) -> Void)?`, internal sync guard.
@@ -43,11 +43,11 @@
 ### Task 2: Explicit Play selects first and Edit preview plays full program with joins
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Playlist/EditPreviewController.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift`
-- Test: `FitnessPlaylistAppTests/EditPreviewControllerTests.swift`, `PlaylistWorkspaceViewModelTests.swift`
+- Modify: `Mixper/Features/Playlist/EditPreviewController.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTransportStrip.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceView.swift`
+- Test: `MixperTests/EditPreviewControllerTests.swift`, `PlaylistWorkspaceViewModelTests.swift`
 
 **Interfaces:**
 - Produces: `PlaylistWorkspaceViewModel.toggleEditPreviewPlayback()`, `EditPreviewController.currentEntryID`, full-program `load(program:entryID:atEffectiveTime:)`.
@@ -62,10 +62,10 @@
 ### Task 3: Track Library drag/drop and selection
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Library/LibraryView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlists/PlaylistCardView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift`
-- Test: `FitnessPlaylistAppTests/LibraryCurationViewModelTests.swift`
+- Modify: `Mixper/Features/Library/LibraryView.swift`
+- Modify: `Mixper/Features/Playlists/PlaylistCardView.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTracklistView.swift`
+- Test: `MixperTests/LibraryCurationViewModelTests.swift`
 
 **Interfaces:**
 - `LibraryTrackDragPayload.itemProvider` registers custom + plain-text data; `loadTrackIDs` accepts either; drop targets use `.plainText`.
@@ -77,10 +77,10 @@
 ### Task 4: Track Inspector preview playback
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Library/TrackInspectorViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Library/TrackInspectorView.swift`
-- Modify: `FitnessPlaylistApp/App/AppShell.swift`
-- Test: `FitnessPlaylistAppTests/TrackInspectorViewModelTests.swift`
+- Modify: `Mixper/Features/Library/TrackInspectorViewModel.swift`
+- Modify: `Mixper/Features/Library/TrackInspectorView.swift`
+- Modify: `Mixper/App/AppShell.swift`
+- Test: `MixperTests/TrackInspectorViewModelTests.swift`
 
 **Interfaces:**
 - `TrackInspectorViewModel.isPlaying`, `togglePreviewPlayback()`, `tickPreview()`, `stopPreview()`, injectable `playbackEngine: PlaybackControlling?`.
@@ -93,17 +93,17 @@
 ### Task 5: Comments column
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Library/LibraryView.swift`
+- Modify: `Mixper/Features/Library/LibraryView.swift`
 
 - [ ] Add Comments TableColumn rendering comment or `—`, single line; keep existing widths usable.
 
 ### Task 6: Dark default and visible appearance value
 
 **Files:**
-- Modify: `FitnessPlaylistApp/App/AppAppearance.swift`
-- Modify: `FitnessPlaylistApp/App/FitnessPlaylistApp.swift`
-- Modify: `FitnessPlaylistApp/Features/Start/StartPageView.swift`
-- Test: `FitnessPlaylistAppTests/AppAppearanceTests.swift`
+- Modify: `Mixper/App/AppAppearance.swift`
+- Modify: `Mixper/App/Mixper.swift`
+- Modify: `Mixper/Features/Start/StartPageView.swift`
+- Test: `MixperTests/AppAppearanceTests.swift`
 
 **Interfaces:**
 - `AppAppearance.default = .dark`, `AppAppearance.resolved(rawValue:) -> AppAppearance`.
@@ -115,11 +115,11 @@
 ### Task 7: Playback volume sliders
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveTransport.swift`
-- Modify: `FitnessPlaylistApp/Features/Live/LiveView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/EditPreviewController.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift`
-- Test: `FitnessPlaylistAppTests/LiveTests.swift`, `EditPreviewControllerTests.swift`
+- Modify: `Mixper/Features/Live/LiveTransport.swift`
+- Modify: `Mixper/Features/Live/LiveView.swift`
+- Modify: `Mixper/Features/Playlist/EditPreviewController.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTransportStrip.swift`
+- Test: `MixperTests/LiveTests.swift`, `EditPreviewControllerTests.swift`
 
 **Interfaces:**
 - `EditPreviewController.volumeDB`, `setVolume(_:)`; `PlaylistWorkspaceViewModel.setPreviewVolume`.
@@ -131,14 +131,14 @@
 ### Task 8: Waveform annotation drag and edge manipulation
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Playlist/WaveformEditorViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/WaveformEditorView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/SharedWaveformPanel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Library/TrackInspectorViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Library/TrackInspectorView.swift`
-- Test: `FitnessPlaylistAppTests/WaveformEditorViewModelTests.swift`, `PlaylistWorkspaceViewModelTests.swift`, `TrackInspectorViewModelTests.swift`
+- Modify: `Mixper/Features/Playlist/WaveformEditorViewModel.swift`
+- Modify: `Mixper/Features/Playlist/WaveformEditorView.swift`
+- Modify: `Mixper/Features/Playlist/SharedWaveformPanel.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTransportStrip.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Modify: `Mixper/Features/Library/TrackInspectorViewModel.swift`
+- Modify: `Mixper/Features/Library/TrackInspectorView.swift`
+- Test: `MixperTests/WaveformEditorViewModelTests.swift`, `PlaylistWorkspaceViewModelTests.swift`, `TrackInspectorViewModelTests.swift`
 
 **Interfaces:**
 - `WaveformEditorViewModel.beginSelectionManipulation(atNormalizedX:edgeToleranceNormalizedX:) -> Bool`, `updateSelectionManipulation(toNormalizedX:)`, `endSelectionManipulation() -> TimeRange?`, `isManipulatingSelection`.
@@ -153,9 +153,9 @@
 ### Task 9: Add Tracks search
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
-- Test: `FitnessPlaylistAppTests/PlaylistSearchTests.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTracklistView.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Test: `MixperTests/PlaylistSearchTests.swift`
 
 **Interfaces:**
 - `PlaylistWorkspaceViewModel.addableTracks(matching query: String) -> [Track]`.
@@ -166,10 +166,10 @@
 ### Task 10: Live visual fixes
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveView.swift`
-- Modify: `FitnessPlaylistApp/Features/Live/LiveTransport.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift`
-- Test: `FitnessPlaylistAppTests/LiveTests.swift`
+- Modify: `Mixper/Features/Live/LiveView.swift`
+- Modify: `Mixper/Features/Live/LiveTransport.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceView.swift`
+- Test: `MixperTests/LiveTests.swift`
 
 - [ ] Reduce hero active Cue font to 28 pt and min height 52.
 - [ ] Add `role` to `LiveCueSheetEntry`; render Walk-in/Main/Walk-out headers + separators in Tracklist and Cue Sheet, omitting empty roles.
@@ -178,9 +178,9 @@
 ### Task 11: Download and scan deduplication
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Core/Downloads/DownloadQueue.swift`
-- Modify: `FitnessPlaylistApp/Core/Ingest/SourceFolderCoordinator.swift`
-- Test: `FitnessPlaylistAppTests/DownloadTests.swift`, `SourceFolderTests.swift`
+- Modify: `Mixper/Core/Downloads/DownloadQueue.swift`
+- Modify: `Mixper/Core/Ingest/SourceFolderCoordinator.swift`
+- Test: `MixperTests/DownloadTests.swift`, `SourceFolderTests.swift`
 
 **Interfaces:**
 - Download queue dedupe key `(normalized URL absoluteString, destination standardized path)`; delivered file path set.

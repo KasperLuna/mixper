@@ -24,7 +24,7 @@
 - Live safety is unchanged: no autoplay; hold-to-edit; held Restart/Next; Duck; 8 s follow pause after manual scroll; dark high-legibility glyph-centric UI; targets ≥44 pt; color never alone.
 - All Playlist/annotation changes auto-save; session undo/redo per Playlist; Live has no undo; destructive deletes confirm.
 - Existing audio engine, analysis engines, recovery/journal, updater, diagnostics, Show in Finder, and export infrastructure stay; obsolete cue-sheet/Build UI and tests are removed.
-- Run `swift test --filter <Suites>` per task; after adding/removing files run `xcodegen generate`; final gate is `swift test` and `xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`.
+- Run `swift test --filter <Suites>` per task; after adding/removing files run `xcodegen generate`; final gate is `swift test` and `xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`.
 
 ## Review Focus
 
@@ -84,9 +84,9 @@ Features/Playlist/
 Features/Live/
   LiveView.swift, LiveTransport.swift  // rewritten around PlaybackProgram
 App/
-  AppShell.swift, FitnessPlaylistApp.swift
+  AppShell.swift, Mixper.swift
 Core/Backup/ExportBundle.swift // manifest follows new schema
-FitnessPlaylistAppTests/       // replace obsolete cue-sheet/Build tests; add per task below
+MixperTests/       // replace obsolete cue-sheet/Build tests; add per task below
 ```
 
 Removed during Task 1: `Features/Build/*`, old `Features/Live/*`, `Core/Domain/{CutGeometry,PlaylistScheduler,SongCueSheet}.swift`, `BuildRepository.swift`, and tests that only cover the superseded Build/cue-sheet model (`BuildUITests`, `BuildWorkspaceViewModelTests`, `SongCueSheetTests`, `SongCueRepositoryTests`, `SongEditorViewModelTests`, `LiveTests`, `LiveTraversalTests`, `LiveTraversalViewModelTests`, `SchedulerTests`, `AcceptanceTests`). Retain and adapt `AnalysisQueueTests`, `BPMTests`, `LoudnessTests`, `IngestTests`, `PlaybackEngineTests`, `RecoveryTests`, `StorageTests`, `TrackFileAccessTests`, `ExportTests`, `UpdaterTests`.
@@ -97,9 +97,9 @@ Removed during Task 1: `Features/Build/*`, old `Features/Live/*`, `Core/Domain/{
 
 **Files:**
 - Create: `Core/Domain/AnnotationTag.swift`, `TrackSegment.swift`, `PlaylistModel.swift`, `AnnotationRules.swift`, `PlaylistTiming.swift`
-- Modify: `Core/Storage/Models.swift`, `Core/Storage/LibraryStore.swift`, `App/AppShell.swift`, `App/FitnessPlaylistApp.swift`, `Core/Backup/ExportBundle.swift` (compile adaptation)
+- Modify: `Core/Storage/Models.swift`, `Core/Storage/LibraryStore.swift`, `App/AppShell.swift`, `App/Mixper.swift`, `Core/Backup/ExportBundle.swift` (compile adaptation)
 - Delete: superseded Build/Live feature/domain files and obsolete tests listed in File Structure
-- Test: `FitnessPlaylistAppTests/AnnotationRulesTests.swift`, `PlaylistTimingTests.swift`; rewrite `StorageTests.swift`
+- Test: `MixperTests/AnnotationRulesTests.swift`, `PlaylistTimingTests.swift`; rewrite `StorageTests.swift`
 
 **Interfaces:**
 - Produces:
@@ -227,7 +227,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Core/Storage/LibraryRepository.swift FitnessPlaylistApp/Core/Storage/PlaylistRepository.swift FitnessPlaylistApp/Core/Ingest/Importer.swift FitnessPlaylistAppTests
+git add Mixper/Core/Storage/LibraryRepository.swift Mixper/Core/Storage/PlaylistRepository.swift Mixper/Core/Ingest/Importer.swift MixperTests
 git commit -m "feat: workspace repositories, tombstones, and track relink"
 ```
 
@@ -276,7 +276,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Core/Domain/PlaybackProgram.swift FitnessPlaylistAppTests/PlaybackProgramTests.swift
+git add Mixper/Core/Domain/PlaybackProgram.swift MixperTests/PlaybackProgramTests.swift
 git commit -m "feat: build playback programs with cuts, joins, and normalization"
 ```
 
@@ -323,7 +323,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Core/Ingest/SourceFolderScanner.swift FitnessPlaylistApp/Core/Ingest/SourceFolderCoordinator.swift FitnessPlaylistApp/Core/Analysis/AnalysisQueue.swift FitnessPlaylistApp/Core/Analysis/AnalysisMonitor.swift FitnessPlaylistAppTests
+git add Mixper/Core/Ingest/SourceFolderScanner.swift Mixper/Core/Ingest/SourceFolderCoordinator.swift Mixper/Core/Analysis/AnalysisQueue.swift Mixper/Core/Analysis/AnalysisMonitor.swift MixperTests
 git commit -m "feat: source folder scanning and visible analysis queue"
 ```
 
@@ -365,7 +365,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Shared/TagChip.swift FitnessPlaylistApp/Features/Playlist/WaveformEditorView.swift FitnessPlaylistApp/Features/Playlist/WaveformEditorViewModel.swift FitnessPlaylistApp/Core/Domain/WaveformGeometry.swift FitnessPlaylistAppTests
+git add Mixper/Features/Shared/TagChip.swift Mixper/Features/Playlist/WaveformEditorView.swift Mixper/Features/Playlist/WaveformEditorViewModel.swift Mixper/Core/Domain/WaveformGeometry.swift MixperTests
 git commit -m "feat: shared tag chips and waveform editor foundation"
 ```
 
@@ -409,7 +409,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Start FitnessPlaylistApp/Features/Library FitnessPlaylistApp/App/AppShell.swift FitnessPlaylistAppTests/LibraryViewModelTests.swift
+git add Mixper/Features/Start Mixper/Features/Library Mixper/App/AppShell.swift MixperTests/LibraryViewModelTests.swift
 git commit -m "feat: start page and track library UI"
 ```
 
@@ -450,7 +450,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Library/TrackInspector* FitnessPlaylistApp/Features/Library/LibraryView.swift FitnessPlaylistApp/App/AppShell.swift FitnessPlaylistAppTests/TrackInspectorViewModelTests.swift
+git add Mixper/Features/Library/TrackInspector* Mixper/Features/Library/LibraryView.swift Mixper/App/AppShell.swift MixperTests/TrackInspectorViewModelTests.swift
 git commit -m "feat: track inspector with shared segments and BPM correction"
 ```
 
@@ -490,7 +490,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Playlists FitnessPlaylistApp/Features/Start/StartPageView.swift FitnessPlaylistAppTests/PlaylistCatalogViewModelTests.swift
+git add Mixper/Features/Playlists Mixper/Features/Start/StartPageView.swift MixperTests/PlaylistCatalogViewModelTests.swift
 git commit -m "feat: playlist catalog with covers, durations, and context actions"
 ```
 
@@ -532,7 +532,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift FitnessPlaylistApp/Core/Domain/PlaylistHistory.swift FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift
+git add Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift Mixper/Core/Domain/PlaylistHistory.swift MixperTests/PlaylistWorkspaceViewModelTests.swift
 git commit -m "feat: playlist workspace state with auto-save and undo redo"
 ```
 
@@ -574,7 +574,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift FitnessPlaylistApp/Features/Playlist/AnnotationListView.swift FitnessPlaylistApp/Features/Playlist/JoinEditorPopover.swift FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift
+git add Mixper/Features/Playlist/PlaylistWorkspaceView.swift Mixper/Features/Playlist/PlaylistTracklistView.swift Mixper/Features/Playlist/PlaylistTransportStrip.swift Mixper/Features/Playlist/AnnotationListView.swift Mixper/Features/Playlist/JoinEditorPopover.swift MixperTests/PlaylistWorkspaceViewModelTests.swift
 git commit -m "feat: playlist workspace layout with tracklist joins and annotation lists"
 ```
 
@@ -613,7 +613,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Playlist/WaveformEditorViewModel.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift FitnessPlaylistAppTests/WaveformAnnotationWorkflowTests.swift
+git add Mixper/Features/Playlist/WaveformEditorViewModel.swift Mixper/Features/Playlist/PlaylistWorkspaceView.swift MixperTests/WaveformAnnotationWorkflowTests.swift
 git commit -m "feat: waveform-driven cue segment and edit workflow"
 ```
 
@@ -654,7 +654,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Playlist/EditPreviewController.swift FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift FitnessPlaylistAppTests/EditPreviewControllerTests.swift
+git add Mixper/Features/Playlist/EditPreviewController.swift Mixper/Features/Playlist/PlaylistTransportStrip.swift MixperTests/EditPreviewControllerTests.swift
 git commit -m "feat: edit preview playback with cut-aware scrubbing"
 ```
 
@@ -697,7 +697,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Core/Domain/LiveTraversal.swift FitnessPlaylistApp/Features/Live/LiveTransport.swift FitnessPlaylistApp/Core/Storage/PlaybackJournal.swift FitnessPlaylistApp/Core/Audio/RecoveryController.swift FitnessPlaylistAppTests
+git add Mixper/Core/Domain/LiveTraversal.swift Mixper/Features/Live/LiveTransport.swift Mixper/Core/Storage/PlaybackJournal.swift Mixper/Core/Audio/RecoveryController.swift MixperTests
 git commit -m "feat: live traversal for effective-time playlist programs"
 ```
 
@@ -738,7 +738,7 @@ Expected: PASS.
 
 ```bash
 xcodegen generate
-git add FitnessPlaylistApp/Features/Live/LiveView.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift FitnessPlaylistAppTests
+git add Mixper/Features/Live/LiveView.swift Mixper/Features/Playlist/PlaylistWorkspaceView.swift Mixper/Features/Playlist/PlaylistTransportStrip.swift MixperTests
 git commit -m "feat: glyph-centric live UI with demo layout and tombstone preflight"
 ```
 
@@ -747,7 +747,7 @@ git commit -m "feat: glyph-centric live UI with demo layout and tombstone prefli
 ### Task 15: AppShell integration, catalog navigation, export, cleanup, and full verification
 
 **Files:**
-- Modify: `App/AppShell.swift`, `App/FitnessPlaylistApp.swift`, `Core/Backup/ExportBundle.swift`, `Features/Playlists/PlaylistCatalogViewModel.swift` (open callback), `README.md`, `docs/acceptance-checklist.md`
+- Modify: `App/AppShell.swift`, `App/Mixper.swift`, `Core/Backup/ExportBundle.swift`, `Features/Playlists/PlaylistCatalogViewModel.swift` (open callback), `README.md`, `docs/acceptance-checklist.md`
 - Delete: any remaining superseded files/tests not removed in Task 1
 - Test: extend `ExportTests.swift`; add `AppShellIntegrationTests.swift`; update existing core tests to new schema where needed
 
@@ -778,7 +778,7 @@ Run:
 ```bash
 xcodegen generate
 swift test
-xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'
+xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'
 ```
 Expected: all suites pass; report counts.
 

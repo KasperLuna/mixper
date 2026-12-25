@@ -17,7 +17,7 @@
 - No timeline scrubber above the waveform; the vertical playhead line on the waveform is the only position indicator.
 - Controls never overlay the waveform; waveform stays inside its own bounded box.
 - Local data is disposable; no schema migration.
-- Tests: `swift test`, or `xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`.
+- Tests: `swift test`, or `xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`.
 
 ## Review Focus
 
@@ -29,17 +29,17 @@
 
 ## File Structure
 
-- Modify `FitnessPlaylistApp/Features/Playlists/PlaylistCatalogViewModel.swift` — newest-first cards, create without open.
-- Modify `FitnessPlaylistApp/Features/Playlists/PlaylistCatalogView.swift` / `PlaylistCardView.swift` — inline title editor, top-left new card.
-- Create `FitnessPlaylistApp/Features/Playlist/WorkspaceLayoutStore.swift` — persisted clamped sizes.
-- Create `FitnessPlaylistApp/Features/Playlist/WorkspaceChrome.swift` — top band container, resize handles, output badge.
-- Create `FitnessPlaylistApp/Features/Playlist/SharedWaveformPanel.swift` — shared Edit/Live waveform box.
-- Modify `FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift` — becomes Edit top band; remove scrubber.
-- Modify `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift` — Edit top band, remove main waveform panel, native popovers, keyboard monitor.
-- Create `FitnessPlaylistApp/Features/Playlist/WorkspaceHotkeys.swift` — Edit key resolution + local key monitor.
-- Modify `FitnessPlaylistApp/Features/Live/LiveView.swift` / `LiveTransport.swift` — shared top band, compact unlock, row hold-to-jump.
-- Modify `FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift` — whole-row drag reorder with insertion line.
-- Modify `FitnessPlaylistApp/Features/Playlist/JoinEditorPopover.swift`, `Features/Library/SourceFoldersPopover.swift`, `Features/Library/AnalysisQueuePopover.swift` — wrapping audit.
+- Modify `Mixper/Features/Playlists/PlaylistCatalogViewModel.swift` — newest-first cards, create without open.
+- Modify `Mixper/Features/Playlists/PlaylistCatalogView.swift` / `PlaylistCardView.swift` — inline title editor, top-left new card.
+- Create `Mixper/Features/Playlist/WorkspaceLayoutStore.swift` — persisted clamped sizes.
+- Create `Mixper/Features/Playlist/WorkspaceChrome.swift` — top band container, resize handles, output badge.
+- Create `Mixper/Features/Playlist/SharedWaveformPanel.swift` — shared Edit/Live waveform box.
+- Modify `Mixper/Features/Playlist/PlaylistTransportStrip.swift` — becomes Edit top band; remove scrubber.
+- Modify `Mixper/Features/Playlist/PlaylistWorkspaceView.swift` — Edit top band, remove main waveform panel, native popovers, keyboard monitor.
+- Create `Mixper/Features/Playlist/WorkspaceHotkeys.swift` — Edit key resolution + local key monitor.
+- Modify `Mixper/Features/Live/LiveView.swift` / `LiveTransport.swift` — shared top band, compact unlock, row hold-to-jump.
+- Modify `Mixper/Features/Playlist/PlaylistTracklistView.swift` — whole-row drag reorder with insertion line.
+- Modify `Mixper/Features/Playlist/JoinEditorPopover.swift`, `Features/Library/SourceFoldersPopover.swift`, `Features/Library/AnalysisQueuePopover.swift` — wrapping audit.
 - Tests: `WorkspaceLayoutStoreTests.swift`, `WorkspaceHotkeysTests.swift`, plus additions to `PlaylistCatalogViewModelTests.swift`, `AppShellIntegrationTests.swift`, `PlaylistWorkspaceViewModelTests.swift`, `LiveTests.swift`.
 
 ---
@@ -47,11 +47,11 @@
 ### Task 1: Catalog create-in-place, newest-first, inline rename
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Playlists/PlaylistCatalogViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlists/PlaylistCatalogView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlists/PlaylistCardView.swift`
-- Test: `FitnessPlaylistAppTests/PlaylistCatalogViewModelTests.swift`
-- Test: `FitnessPlaylistAppTests/AppShellIntegrationTests.swift`
+- Modify: `Mixper/Features/Playlists/PlaylistCatalogViewModel.swift`
+- Modify: `Mixper/Features/Playlists/PlaylistCatalogView.swift`
+- Modify: `Mixper/Features/Playlists/PlaylistCardView.swift`
+- Test: `MixperTests/PlaylistCatalogViewModelTests.swift`
+- Test: `MixperTests/AppShellIntegrationTests.swift`
 
 **Interfaces:**
 - Consumes: existing `PlaylistCatalogViewModel.createPlaylist() -> UUID`, `rename(playlistID:to:)`, `onOpenPlaylist`.
@@ -128,7 +128,7 @@ Expected: PASS.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Playlists/PlaylistCatalogViewModel.swift FitnessPlaylistApp/Features/Playlists/PlaylistCatalogView.swift FitnessPlaylistApp/Features/Playlists/PlaylistCardView.swift FitnessPlaylistAppTests/PlaylistCatalogViewModelTests.swift FitnessPlaylistAppTests/AppShellIntegrationTests.swift
+git add Mixper/Features/Playlists/PlaylistCatalogViewModel.swift Mixper/Features/Playlists/PlaylistCatalogView.swift Mixper/Features/Playlists/PlaylistCardView.swift MixperTests/PlaylistCatalogViewModelTests.swift MixperTests/AppShellIntegrationTests.swift
 git commit -m "fix: create playlists in place with inline naming"
 ```
 
@@ -137,9 +137,9 @@ git commit -m "fix: create playlists in place with inline naming"
 ### Task 2: Persisted layout store and resize chrome
 
 **Files:**
-- Create: `FitnessPlaylistApp/Features/Playlist/WorkspaceLayoutStore.swift`
-- Create: `FitnessPlaylistApp/Features/Playlist/WorkspaceChrome.swift`
-- Test: `FitnessPlaylistAppTests/WorkspaceLayoutStoreTests.swift`
+- Create: `Mixper/Features/Playlist/WorkspaceLayoutStore.swift`
+- Create: `Mixper/Features/Playlist/WorkspaceChrome.swift`
+- Test: `MixperTests/WorkspaceLayoutStoreTests.swift`
 
 **Interfaces:**
 - Produces:
@@ -214,7 +214,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Playlist/WorkspaceLayoutStore.swift FitnessPlaylistApp/Features/Playlist/WorkspaceChrome.swift FitnessPlaylistAppTests/WorkspaceLayoutStoreTests.swift
+git add Mixper/Features/Playlist/WorkspaceLayoutStore.swift Mixper/Features/Playlist/WorkspaceChrome.swift MixperTests/WorkspaceLayoutStoreTests.swift
 git commit -m "feat: add persisted resizable workspace layout store"
 ```
 
@@ -223,11 +223,11 @@ git commit -m "feat: add persisted resizable workspace layout store"
 ### Task 3: Shared waveform + Edit top band
 
 **Files:**
-- Create: `FitnessPlaylistApp/Features/Playlist/SharedWaveformPanel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
-- Test: `FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift`
+- Create: `Mixper/Features/Playlist/SharedWaveformPanel.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceView.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTransportStrip.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Test: `MixperTests/PlaylistWorkspaceViewModelTests.swift`
 
 **Interfaces:**
 - `struct SharedWaveformPanel: View { @ObservedObject var editor: WaveformEditorViewModel; var isInteractive: Bool; var placeholderText: String? = nil; var unavailableMessage: String? = nil; var onSelectHit: ((WaveformHit) -> Void)? = nil }`
@@ -282,7 +282,7 @@ Expected: PASS and app compiles. If `PlaylistWorkspaceView` is not compiled by `
 - [ ] **Step 6: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Playlist/SharedWaveformPanel.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift
+git add Mixper/Features/Playlist/SharedWaveformPanel.swift Mixper/Features/Playlist/PlaylistWorkspaceView.swift Mixper/Features/Playlist/PlaylistTransportStrip.swift Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift MixperTests/PlaylistWorkspaceViewModelTests.swift
 git commit -m "refactor: share waveform in resizable edit top band"
 ```
 
@@ -291,8 +291,8 @@ git commit -m "refactor: share waveform in resizable edit top band"
 ### Task 4: Live top band, compact unlock, shared waveform, sidebar resize
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift` (pass layout to LiveView)
+- Modify: `Mixper/Features/Live/LiveView.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceView.swift` (pass layout to LiveView)
 - Test: build + existing Live tests
 
 **Interfaces:**
@@ -322,7 +322,7 @@ Expected: PASS.
 - [ ] **Step 4: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Live/LiveView.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift
+git add Mixper/Features/Live/LiveView.swift Mixper/Features/Playlist/PlaylistWorkspaceView.swift
 git commit -m "refactor: share top band and waveform in live view"
 ```
 
@@ -331,9 +331,9 @@ git commit -m "refactor: share top band and waveform in live view"
 ### Task 5: Live row hold-to-jump traversal
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveTransport.swift`
-- Modify: `FitnessPlaylistApp/Features/Live/LiveView.swift`
-- Test: `FitnessPlaylistAppTests/LiveTests.swift`
+- Modify: `Mixper/Features/Live/LiveTransport.swift`
+- Modify: `Mixper/Features/Live/LiveView.swift`
+- Test: `MixperTests/LiveTests.swift`
 
 **Interfaces:**
 - `LiveViewModel`:
@@ -432,7 +432,7 @@ Expected: PASS.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Live/LiveTransport.swift FitnessPlaylistApp/Features/Live/LiveView.swift FitnessPlaylistAppTests/LiveTests.swift
+git add Mixper/Features/Live/LiveTransport.swift Mixper/Features/Live/LiveView.swift MixperTests/LiveTests.swift
 git commit -m "feat: hold a live track row to jump there"
 ```
 
@@ -441,11 +441,11 @@ git commit -m "feat: hold a live track row to jump there"
 ### Task 6: Edit hotkeys
 
 **Files:**
-- Create: `FitnessPlaylistApp/Features/Playlist/WorkspaceHotkeys.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift`
-- Test: `FitnessPlaylistAppTests/WorkspaceHotkeysTests.swift`
-- Test: `FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift`
+- Create: `Mixper/Features/Playlist/WorkspaceHotkeys.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceView.swift`
+- Test: `MixperTests/WorkspaceHotkeysTests.swift`
+- Test: `MixperTests/PlaylistWorkspaceViewModelTests.swift`
 
 **Interfaces:**
 - `enum WorkspaceEditKeyCommand: Equatable { case previousEntry, nextEntry, seekBackward, seekForward, togglePlayPause }`
@@ -553,7 +553,7 @@ Expected: PASS.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Playlist/WorkspaceHotkeys.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift FitnessPlaylistAppTests/WorkspaceHotkeysTests.swift FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift
+git add Mixper/Features/Playlist/WorkspaceHotkeys.swift Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift Mixper/Features/Playlist/PlaylistWorkspaceView.swift MixperTests/WorkspaceHotkeysTests.swift MixperTests/PlaylistWorkspaceViewModelTests.swift
 git commit -m "feat: add edit workspace traversal and seek hotkeys"
 ```
 
@@ -562,9 +562,9 @@ git commit -m "feat: add edit workspace traversal and seek hotkeys"
 ### Task 7: Tracklist drag reorder with insertion indicator
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift`
-- Test: `FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTracklistView.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift`
+- Test: `MixperTests/PlaylistWorkspaceViewModelTests.swift`
 
 **Interfaces:**
 - `PlaylistWorkspaceViewModel`: `@discardableResult func moveEntry(id: UUID, beforeOrAfter targetID: UUID, after: Bool) -> Bool`
@@ -622,7 +622,7 @@ Expected: PASS.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceViewModel.swift FitnessPlaylistAppTests/PlaylistWorkspaceViewModelTests.swift
+git add Mixper/Features/Playlist/PlaylistTracklistView.swift Mixper/Features/Playlist/PlaylistWorkspaceViewModel.swift MixperTests/PlaylistWorkspaceViewModelTests.swift
 git commit -m "fix: drag-reorder playlist tracks with insertion indicator"
 ```
 
@@ -631,12 +631,12 @@ git commit -m "fix: drag-reorder playlist tracks with insertion indicator"
 ### Task 8: Native waveform popovers and wrapping audit
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift` (Edit top band waveform box if popover anchor lives there)
-- Modify: `FitnessPlaylistApp/Features/Playlist/JoinEditorPopover.swift`
-- Modify: `FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift` (`AddTracksPickerView`)
-- Modify: `FitnessPlaylistApp/Features/Library/SourceFoldersPopover.swift`
-- Modify: `FitnessPlaylistApp/Features/Library/AnalysisQueuePopover.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistWorkspaceView.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTransportStrip.swift` (Edit top band waveform box if popover anchor lives there)
+- Modify: `Mixper/Features/Playlist/JoinEditorPopover.swift`
+- Modify: `Mixper/Features/Playlist/PlaylistTracklistView.swift` (`AddTracksPickerView`)
+- Modify: `Mixper/Features/Library/SourceFoldersPopover.swift`
+- Modify: `Mixper/Features/Library/AnalysisQueuePopover.swift`
 
 **Interfaces:**
 - `WorkspaceWaveformPopoverView(viewModel:popover:)` unchanged inputs; now presented in a native `.popover`.
@@ -662,7 +662,7 @@ Expected: PASS.
 - [ ] **Step 4: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Playlist/PlaylistWorkspaceView.swift FitnessPlaylistApp/Features/Playlist/PlaylistTransportStrip.swift FitnessPlaylistApp/Features/Playlist/JoinEditorPopover.swift FitnessPlaylistApp/Features/Playlist/PlaylistTracklistView.swift FitnessPlaylistApp/Features/Library/SourceFoldersPopover.swift FitnessPlaylistApp/Features/Library/AnalysisQueuePopover.swift
+git add Mixper/Features/Playlist/PlaylistWorkspaceView.swift Mixper/Features/Playlist/PlaylistTransportStrip.swift Mixper/Features/Playlist/JoinEditorPopover.swift Mixper/Features/Playlist/PlaylistTracklistView.swift Mixper/Features/Library/SourceFoldersPopover.swift Mixper/Features/Library/AnalysisQueuePopover.swift
 git commit -m "fix: present waveform forms in native popovers and wrap content"
 ```
 
@@ -676,12 +676,12 @@ git commit -m "fix: present waveform forms in native popovers and wrap content"
 
 Run: `swift test`
 Expected: all tests PASS.
-Run: `xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`
+Run: `xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`
 Expected: all tests PASS.
 
 - [ ] **Step 2: Build and try the real app**
 
-Build the app (`xcodebuild build -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'`). If a GUI session is available and launching is safe, open the built app and visually confirm: Edit/Live top band ~120px, no controls over waveform, no scrubber strip, resize handles persist, popovers float and wrap, track drag shows insertion line, Live hold-row jump, Edit hotkeys, catalog create/rename in place. Capture screenshots if possible.
+Build the app (`xcodebuild build -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'`). If a GUI session is available and launching is safe, open the built app and visually confirm: Edit/Live top band ~120px, no controls over waveform, no scrubber strip, resize handles persist, popovers float and wrap, track drag shows insertion line, Live hold-row jump, Edit hotkeys, catalog create/rename in place. Capture screenshots if possible.
 
 - [ ] **Step 3: Delegate a separate Paseo UX sweep agent**
 

@@ -22,7 +22,7 @@
 - Live: dark-first, text ≥24 pt, targets ≥44 pt, never color-only; no auto-play; preflight still blocks; hold-to-edit ≥1.2 s; manual scroll pauses auto-follow for 8 s.
 - Schema version is 4; existing v3 stores must migrate without data loss; update tests that assert version 3.
 - No redo feature; keep existing backward undo markers.
-- Run `swift test` for every task; after adding/removing files run `xcodegen generate` and final `xcodebuild test -scheme FitnessPlaylistApp -destination 'platform=macOS'`. Keep the existing 133 tests green.
+- Run `swift test` for every task; after adding/removing files run `xcodegen generate` and final `xcodebuild test -scheme Mixper -destination 'platform=macOS'`. Keep the existing 133 tests green.
 
 ## Review Focus
 
@@ -39,8 +39,8 @@ Tests that pin the spec's implied failure modes are in the named tasks.
 ### Task 0: Baseline commit (existing Mac-step work)
 
 **Files:**
-- Already modified: `FitnessPlaylistApp/Core/Audio/PlaybackEngine.swift`, `Core/Backup/ExportBundle.swift`, `Core/Ingest/Importer.swift`, `Features/Build/LibraryViewModel.swift`, `FitnessPlaylistAppTests/{BPMTests,BuildUITests,ExportTests,IngestTests}.swift`, `README.md`, `docs/acceptance-checklist.md`
-- Already untracked: `FitnessPlaylistApp.xcodeproj/`, `Package.resolved`, `project.yml`
+- Already modified: `Mixper/Core/Audio/PlaybackEngine.swift`, `Core/Backup/ExportBundle.swift`, `Core/Ingest/Importer.swift`, `Features/Build/LibraryViewModel.swift`, `MixperTests/{BPMTests,BuildUITests,ExportTests,IngestTests}.swift`, `README.md`, `docs/acceptance-checklist.md`
+- Already untracked: `Mixper.xcodeproj/`, `Package.resolved`, `project.yml`
 
 - [ ] **Step 1: Verify baseline is green**
 
@@ -50,7 +50,7 @@ Expected: `Executed 133 tests, with 0 failures`.
 - [ ] **Step 2: Commit baseline**
 
 ```bash
-git add FitnessPlaylistApp FitnessPlaylistAppTests README.md docs/acceptance-checklist.md FitnessPlaylistApp.xcodeproj Package.resolved project.yml docs/superpowers/specs/2026-12-24-song-cue-sheets-live-traversal-design.md docs/superpowers/plans/2026-12-24-song-cue-sheets-live-traversal.md
+git add Mixper MixperTests README.md docs/acceptance-checklist.md Mixper.xcodeproj Package.resolved project.yml docs/superpowers/specs/2026-12-24-song-cue-sheets-live-traversal-design.md docs/superpowers/plans/2026-12-24-song-cue-sheets-live-traversal.md
 git commit -m "chore: mac build fixes, xcode project, pinned versions, cue-sheet plan"
 ```
 
@@ -59,10 +59,10 @@ git commit -m "chore: mac build fixes, xcode project, pinned versions, cue-sheet
 ### Task 1: Song cue domain types, normalization, and schema v4
 
 **Files:**
-- Create: `FitnessPlaylistApp/Core/Domain/SongCueSheet.swift`
-- Modify: `FitnessPlaylistApp/Core/Storage/LibraryStore.swift` (schemaVersion + v4 migration)
-- Test: `FitnessPlaylistAppTests/SongCueSheetTests.swift` (new)
-- Test: `FitnessPlaylistAppTests/StorageTests.swift`
+- Create: `Mixper/Core/Domain/SongCueSheet.swift`
+- Modify: `Mixper/Core/Storage/LibraryStore.swift` (schemaVersion + v4 migration)
+- Test: `MixperTests/SongCueSheetTests.swift` (new)
+- Test: `MixperTests/StorageTests.swift`
 
 **Interfaces:**
 - Produces:
@@ -101,7 +101,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Core/Domain/SongCueSheet.swift FitnessPlaylistApp/Core/Storage/LibraryStore.swift FitnessPlaylistAppTests/SongCueSheetTests.swift FitnessPlaylistAppTests/StorageTests.swift
+git add Mixper/Core/Domain/SongCueSheet.swift Mixper/Core/Storage/LibraryStore.swift MixperTests/SongCueSheetTests.swift MixperTests/StorageTests.swift
 git commit -m "feat: song cue domain types and schema v4"
 ```
 
@@ -110,9 +110,9 @@ git commit -m "feat: song cue domain types and schema v4"
 ### Task 2: Repository cue persistence, undo snapshots, and safe item reconciliation
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Build/BuildRepository.swift`
-- Test: `FitnessPlaylistAppTests/SongCueRepositoryTests.swift` (new)
-- Test: `FitnessPlaylistAppTests/BuildUITests.swift` (only if existing assertions need new snapshot fields; avoid behavior changes)
+- Modify: `Mixper/Features/Build/BuildRepository.swift`
+- Test: `MixperTests/SongCueRepositoryTests.swift` (new)
+- Test: `MixperTests/BuildUITests.swift` (only if existing assertions need new snapshot fields; avoid behavior changes)
 
 **Interfaces:**
 - Produces on `BuildRepository`:
@@ -164,7 +164,7 @@ Expected: PASS; existing Build tests green.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Build/BuildRepository.swift FitnessPlaylistAppTests/SongCueRepositoryTests.swift
+git add Mixper/Features/Build/BuildRepository.swift MixperTests/SongCueRepositoryTests.swift
 git commit -m "feat: persist song details/cue sections with undo and safe item writes"
 ```
 
@@ -173,8 +173,8 @@ git commit -m "feat: persist song details/cue sections with undo and safe item w
 ### Task 3: Bundle manifest counts and cue-sheet round-trip
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Core/Backup/ExportBundle.swift`
-- Test: `FitnessPlaylistAppTests/ExportTests.swift`
+- Modify: `Mixper/Core/Backup/ExportBundle.swift`
+- Test: `MixperTests/ExportTests.swift`
 
 **Interfaces:**
 - Produces: `ExportManifest.songDetailCount: Int` and `ExportManifest.songSectionCount: Int` (init params default 0; decoder `decodeIfPresent` default 0; CodingKeys updated). `loadInventory` counts `SELECT COUNT(*) FROM song_detail` / `song_section`.
@@ -202,7 +202,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Core/Backup/ExportBundle.swift FitnessPlaylistAppTests/ExportTests.swift
+git add Mixper/Core/Backup/ExportBundle.swift MixperTests/ExportTests.swift
 git commit -m "feat: include song cue sheet inventory in export manifests"
 ```
 
@@ -211,9 +211,9 @@ git commit -m "feat: include song cue sheet inventory in export manifests"
 ### Task 4: Track file location helper and Show in Finder
 
 **Files:**
-- Create: `FitnessPlaylistApp/Core/Domain/TrackFileAccess.swift`
-- Modify: `FitnessPlaylistApp/Features/Build/LibraryView.swift` (context menu on library rows)
-- Test: `FitnessPlaylistAppTests/TrackFileAccessTests.swift` (new)
+- Create: `Mixper/Core/Domain/TrackFileAccess.swift`
+- Modify: `Mixper/Features/Build/LibraryView.swift` (context menu on library rows)
+- Test: `MixperTests/TrackFileAccessTests.swift` (new)
 
 **Interfaces:**
 - Produces:
@@ -242,7 +242,7 @@ Run: `swift test --filter 'TrackFileAccessTests|BuildUITests'`
 Expected: PASS.
 
 ```bash
-git add FitnessPlaylistApp/Core/Domain/TrackFileAccess.swift FitnessPlaylistApp/Features/Build/LibraryView.swift FitnessPlaylistAppTests/TrackFileAccessTests.swift
+git add Mixper/Core/Domain/TrackFileAccess.swift Mixper/Features/Build/LibraryView.swift MixperTests/TrackFileAccessTests.swift
 git commit -m "feat: add track file location helper and Show in Finder menu"
 ```
 
@@ -251,8 +251,8 @@ git commit -m "feat: add track file location helper and Show in Finder menu"
 ### Task 5: Build workspace state — selection, details, cues, revision
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Build/PlaylistBuilderViewModel.swift`
-- Test: `FitnessPlaylistAppTests/BuildWorkspaceViewModelTests.swift` (new)
+- Modify: `Mixper/Features/Build/PlaylistBuilderViewModel.swift`
+- Test: `MixperTests/BuildWorkspaceViewModelTests.swift` (new)
 
 **Interfaces:**
 - Produces on `PlaylistBuilderViewModel`:
@@ -297,7 +297,7 @@ Run: `swift test --filter 'BuildWorkspaceViewModelTests|BuildUITests'`
 Expected: PASS.
 
 ```bash
-git add FitnessPlaylistApp/Features/Build/PlaylistBuilderViewModel.swift FitnessPlaylistAppTests/BuildWorkspaceViewModelTests.swift
+git add Mixper/Features/Build/PlaylistBuilderViewModel.swift MixperTests/BuildWorkspaceViewModelTests.swift
 git commit -m "feat: Build workspace selection and cue sheet state"
 ```
 
@@ -306,9 +306,9 @@ git commit -m "feat: Build workspace selection and cue sheet state"
 ### Task 6: Song-editor view model (cue interactions, detail drafts, cut draft guard)
 
 **Files:**
-- Create: `FitnessPlaylistApp/Features/Build/SongEditorViewModel.swift`
-- Modify: `FitnessPlaylistApp/Features/Build/CutEditorViewModel.swift` (add `hasUnsavedChanges`)
-- Test: `FitnessPlaylistAppTests/SongEditorViewModelTests.swift` (new)
+- Create: `Mixper/Features/Build/SongEditorViewModel.swift`
+- Modify: `Mixper/Features/Build/CutEditorViewModel.swift` (add `hasUnsavedChanges`)
+- Test: `MixperTests/SongEditorViewModelTests.swift` (new)
 
 **Interfaces:**
 - `CutEditorViewModel` adds:
@@ -375,7 +375,7 @@ Run: `swift test --filter 'SongEditorViewModelTests|BuildUITests'`
 Expected: PASS.
 
 ```bash
-git add FitnessPlaylistApp/Features/Build/SongEditorViewModel.swift FitnessPlaylistApp/Features/Build/CutEditorViewModel.swift FitnessPlaylistAppTests/SongEditorViewModelTests.swift
+git add Mixper/Features/Build/SongEditorViewModel.swift Mixper/Features/Build/CutEditorViewModel.swift MixperTests/SongEditorViewModelTests.swift
 git commit -m "feat: song editor view model and cut draft guard"
 ```
 
@@ -384,13 +384,13 @@ git commit -m "feat: song editor view model and cut draft guard"
 ### Task 7: Three-pane Build UI, waveform editor, and Show in Finder across Build
 
 **Files:**
-- Create: `FitnessPlaylistApp/Features/Build/SongWaveformView.swift`
-- Create: `FitnessPlaylistApp/Features/Build/SongEditorView.swift`
-- Create: `FitnessPlaylistApp/Features/Build/CutEditorForm.swift`
-- Modify: `FitnessPlaylistApp/Features/Build/PlaylistBuilderView.swift`
-- Modify: `FitnessPlaylistApp/Features/Build/CutEditorView.swift` (remove/replace with CutEditorForm; delete file if no longer referenced)
-- Modify: `FitnessPlaylistApp/App/AppShell.swift` (create SongEditorViewModel; pass to BuildShellView; 3-pane layout)
-- Test: `FitnessPlaylistAppTests/BuildUITests.swift` (existing tests remain green; add compile-only/UI-style tests only if VM accessible)
+- Create: `Mixper/Features/Build/SongWaveformView.swift`
+- Create: `Mixper/Features/Build/SongEditorView.swift`
+- Create: `Mixper/Features/Build/CutEditorForm.swift`
+- Modify: `Mixper/Features/Build/PlaylistBuilderView.swift`
+- Modify: `Mixper/Features/Build/CutEditorView.swift` (remove/replace with CutEditorForm; delete file if no longer referenced)
+- Modify: `Mixper/App/AppShell.swift` (create SongEditorViewModel; pass to BuildShellView; 3-pane layout)
+- Test: `MixperTests/BuildUITests.swift` (existing tests remain green; add compile-only/UI-style tests only if VM accessible)
 
 **Interfaces:**
 - Consumes: Task 4 TrackFileAccess; Task 5 PlaylistBuilderViewModel; Task 6 SongEditorViewModel + CutEditorViewModel.
@@ -456,14 +456,14 @@ Run:
 ```bash
 xcodegen generate
 swift test --filter BuildUITests
-xcodebuild -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS' build
+xcodebuild -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS' build
 ```
 Expected: tests PASS; build succeeds with no errors. Manual visual check recorded in Task 10.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add FitnessPlaylistApp/Features/Build FitnessPlaylistApp/App/AppShell.swift FitnessPlaylistAppTests/BuildUITests.swift FitnessPlaylistApp.xcodeproj
+git add Mixper/Features/Build Mixper/App/AppShell.swift MixperTests/BuildUITests.swift Mixper.xcodeproj
 git commit -m "feat: three-pane Build workspace with song cue editor and file reveal"
 ```
 
@@ -472,8 +472,8 @@ git commit -m "feat: three-pane Build workspace with song cue editor and file re
 ### Task 8: Live traversal plan (pure mapping and cue rules)
 
 **Files:**
-- Create: `FitnessPlaylistApp/Features/Live/LiveTraversal.swift`
-- Test: `FitnessPlaylistAppTests/LiveTraversalTests.swift` (new)
+- Create: `Mixper/Features/Live/LiveTraversal.swift`
+- Test: `MixperTests/LiveTraversalTests.swift` (new)
 
 **Interfaces:**
 - `struct LiveCue: Identifiable, Equatable { let id: UUID; var startSeconds: Double; var endSeconds: Double?; var tag: CueTag; var note: String; var label: String }` (`label` = first non-empty line of note trimmed, else `tag.label` or "Cue").
@@ -510,7 +510,7 @@ Run: `swift test --filter LiveTraversalTests`
 Expected: PASS.
 
 ```bash
-git add FitnessPlaylistApp/Features/Live/LiveTraversal.swift FitnessPlaylistAppTests/LiveTraversalTests.swift
+git add Mixper/Features/Live/LiveTraversal.swift MixperTests/LiveTraversalTests.swift
 git commit -m "feat: pure live traversal plan and cue lookup"
 ```
 
@@ -519,10 +519,10 @@ git commit -m "feat: pure live traversal plan and cue lookup"
 ### Task 9: LiveViewModel traversal state, auto-follow, and Live UI
 
 **Files:**
-- Modify: `FitnessPlaylistApp/Features/Live/LiveTransport.swift`
-- Modify: `FitnessPlaylistApp/Features/Live/LiveView.swift`
-- Modify: `FitnessPlaylistApp/App/AppShell.swift` (`liveInfo(from:)` builds `LiveTraversal`)
-- Test: `FitnessPlaylistAppTests/LiveTests.swift` (or new `LiveTraversalViewModelTests.swift`; keep existing tests green)
+- Modify: `Mixper/Features/Live/LiveTransport.swift`
+- Modify: `Mixper/Features/Live/LiveView.swift`
+- Modify: `Mixper/App/AppShell.swift` (`liveInfo(from:)` builds `LiveTraversal`)
+- Test: `MixperTests/LiveTests.swift` (or new `LiveTraversalViewModelTests.swift`; keep existing tests green)
 
 **Interfaces:**
 - `LiveProgramInfo` adds `var traversal: LiveTraversal = .empty`.
@@ -579,12 +579,12 @@ Run:
 ```bash
 xcodegen generate
 swift test --filter 'LiveTests|LiveTraversalViewModelTests'
-xcodebuild -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS' build
+xcodebuild -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS' build
 ```
 Expected: PASS/build succeeds.
 
 ```bash
-git add FitnessPlaylistApp/Features/Live FitnessPlaylistApp/App/AppShell.swift FitnessPlaylistAppTests/LiveTests.swift FitnessPlaylistAppTests/LiveTraversalViewModelTests.swift FitnessPlaylistApp.xcodeproj
+git add Mixper/Features/Live Mixper/App/AppShell.swift MixperTests/LiveTests.swift MixperTests/LiveTraversalViewModelTests.swift Mixper.xcodeproj
 git commit -m "feat: whole-class live traversal view and state"
 ```
 
@@ -593,7 +593,7 @@ git commit -m "feat: whole-class live traversal view and state"
 ### Task 10: Full verification, project regeneration, and manual Mac checklist
 
 **Files:**
-- Regenerate: `FitnessPlaylistApp.xcodeproj` (via `xcodegen generate` after all files exist)
+- Regenerate: `Mixper.xcodeproj` (via `xcodegen generate` after all files exist)
 - Modify: `docs/acceptance-checklist.md` (add a short manual-verification note for new Build/Live UX only if evidence recorded; do not claim acceptance sessions)
 
 - [ ] **Step 1: Regenerate project and run both suites**
@@ -602,14 +602,14 @@ Run:
 ```bash
 xcodegen generate
 swift test
-xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'
+xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'
 ```
 Expected: all tests pass in both; no compiler errors; review warnings (Swift 6 concurrency warnings allowed as before, but no new warnings in changed files where avoidable).
 
 - [ ] **Step 2: Manual Mac visual/behavior check (record result in final message; do not tick instructor sessions)**
 
 Launch the built app and verify:
-- Library/sequence rows: Show in Finder reveals managed copy in `~/Library/Application Support/FitnessPlaylist/Audio/...` and reference in place; missing file shows disabled "File missing".
+- Library/sequence rows: Show in Finder reveals managed copy in `~/Library/Application Support/Mixper/Audio/...` and reference in place; missing file shows disabled "File missing".
 - Build three panes render at 960×680 min; selecting block child opens its editor; Block header/resize retains timing.
 - Cues: drag ≥2 s → pending; choose tag or Note only persists; Escape/click-away cancels; Add cue at playhead works; numeric start/end edit splits overlapping range; note edit commits on focus loss; Undo restores cue/detail/cut.
 - Trim & Fades: edit a field → switch song prompts; Cancel keeps song; Discard moves; Save cut validates and refreshes.
@@ -619,6 +619,6 @@ Launch the built app and verify:
 - [ ] **Step 3: Commit final state**
 
 ```bash
-git add FitnessPlaylistApp FitnessPlaylistAppTests FitnessPlaylistApp.xcodeproj project.yml docs/acceptance-checklist.md
+git add Mixper MixperTests Mixper.xcodeproj project.yml docs/acceptance-checklist.md
 git commit -m "chore: verify three-pane Build and live traversal on Mac"
 ```

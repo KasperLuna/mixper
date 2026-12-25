@@ -1,4 +1,4 @@
-# Fitness Playlist App
+# mixper
 
 A macOS app for preparing and running fitness classes from local audio tracks: arranging playlists with coaching cues and audio edits, then following them in a locked live player.
 

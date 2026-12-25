@@ -1,4 +1,4 @@
-# Fitness Playlist App
+# mixper
 
 Fully local macOS app for building and running fitness-class playlists from
 DRM-free audio files. The app is organized around a Start Page (Track Library
@@ -11,14 +11,14 @@ and `CONTEXT.md`.
 ## Build
 
 `project.yml` is the source of truth for the Xcode app target
-(`FitnessPlaylistApp.xcodeproj` is generated from it on macOS with XcodeGen
+(`Mixper.xcodeproj` is generated from it on macOS with XcodeGen
 2.49.1). SwiftPM can compile-check too:
 
 ```bash
 xcodegen generate
 swift build
 swift test
-xcodebuild test -project FitnessPlaylistApp.xcodeproj -scheme FitnessPlaylistApp -destination 'platform=macOS'
+xcodebuild test -project Mixper.xcodeproj -scheme Mixper -destination 'platform=macOS'
 ```
 
 Test suites cover storage/foreign keys, repositories, import/analysis/source
@@ -28,7 +28,7 @@ updater, and `AppShellIntegrationTests` for navigation, Live gating, and
 relaunch restore.
 
 The app target is ad-hoc signed (`CODE_SIGN_IDENTITY = "-"`), non-sandboxed,
-macOS 14+, arm64, bundle id `com.kasperluna.FitnessPlaylistApp`.
+macOS 14+, arm64, bundle id `com.kasperluna.mixper`.
 
 ## Acceptance status
 
@@ -52,7 +52,7 @@ there passes.**
 | GRDB | 7.12.1 (revision `ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d`; `Package.resolved` committed) |
 | SQLite | macOS 27.3 SDK libsqlite3 3.54.0 (≥ 3.51.3, WAL-reset fix present) |
 | ONNX Runtime | 1.24.2 via `w20labs/onnxruntime-swift-package-manager` (exact pin; revision `9366a7c8120c9db8d03c645d0737a28cc138d466`) |
-| BeatThis! models | `small0` / `final0` + fixed `logmel`, bundled in `FitnessPlaylistApp/Resources/Models`; MIT (CPJKU BeatThis!, converted by `nilsbc/beat-this-onnx`); hashes in `Resources/Models/SHA256SUMS` |
+| BeatThis! models | `small0` / `final0` + fixed `logmel`, bundled in `Mixper/Resources/Models`; MIT (CPJKU BeatThis!, converted by `nilsbc/beat-this-onnx`); hashes in `Resources/Models/SHA256SUMS` |
 | Loudness | BS.1770 Swift (`bs1770-swift-v1`) with Accelerate vDSP true-peak convolution; libebur128 **not vendored** (revisit only if true-peak parity fails at Mac step) |
 
 Model file SHA-256 pins:
@@ -101,7 +101,7 @@ The app is ad-hoc signed and **not notarized** (free distribution, no paid Apple
 Developer ID), delivered as a zip from a public GitHub Release. On a new Mac the
 first launch is blocked once:
 
-1. Unzip and move `FitnessPlaylistApp.app` to `/Applications` (or wherever it will live).
+1. Unzip and move `Mixper.app` to `/Applications` (or wherever it will live).
 2. Try to open it once. macOS reports that it cannot verify the app.
 3. Open System Settings → Privacy & Security, scroll to the blocked-app notice,
    click **Open Anyway**, authenticate.
@@ -151,7 +151,7 @@ the base64 public key, and keep the private key outside the repository.
 ```json
 {
   "version": "1.2.0",
-  "zipURL": "https://github.com/<owner>/<repo>/releases/download/v1.2.0/FitnessPlaylistApp-1.2.0.zip",
+  "zipURL": "https://github.com/<owner>/<repo>/releases/download/v1.2.0/Mixper-1.2.0.zip",
   "sha256": "<lowercase hex SHA-256 of the zip bytes>",
   "signature": "<base64 Ed25519 signature over the zip bytes>"
 }
@@ -165,7 +165,7 @@ only when **both** the SHA-256 matches **and** the Ed25519 signature verifies
 closed with `.unconfiguredKey`. Extraction uses `/usr/bin/ditto -x -k`.
 
 Swap/rollback: the new bundle is staged beside the running app; the current
-`.app` moves to `../PreviousVersions/FitnessPlaylistApp-<version>.app` (collision
+`.app` moves to `../PreviousVersions/Mixper-<version>.app` (collision
 is a named error, never an overwrite), then the staged bundle moves in. Any
 failure before the swap leaves the running bundle untouched. Relaunch activates
 the new bundle and terminates the old process after 0.5 s. Rollback swaps the
@@ -182,10 +182,10 @@ track/playlist counts. No paths or usernames, no audio, no telemetry, no network
 ## Release checklist
 
 1. Build the app, then ad-hoc sign it:
-   `codesign --force --deep --sign - FitnessPlaylistApp.app`.
+   `codesign --force --deep --sign - Mixper.app`.
 2. Zip the bundle with its parent:
-   `ditto -c -k --keepParent FitnessPlaylistApp.app FitnessPlaylistApp-<version>.zip`.
-3. Hash the zip: `shasum -a 256 FitnessPlaylistApp-<version>.zip`.
+   `ditto -c -k --keepParent Mixper.app Mixper-<version>.zip`.
+3. Hash the zip: `shasum -a 256 Mixper-<version>.zip`.
 4. Sign the zip bytes with the release Ed25519 private key (held outside the
    repo), base64 the signature, and write `appcast.json` with the four fields.
 5. Create the GitHub Release on the public repo tagged `v<version>`; attach the
