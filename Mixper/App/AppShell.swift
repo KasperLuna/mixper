@@ -675,10 +675,11 @@ struct AppShellView: View {
                 StartPageView(
                     library: library,
                     catalog: catalog,
-                    tab: $shell.startTab,
                     onboarding: shell.onboarding,
+                    tab: $shell.startTab,
                     onImportAudio: { shell.importAudioFiles(mode: .copyDefault) },
-                    onOpenPlaylist: { shell.openPlaylist(id: $0) }
+                    onOpenPlaylist: { shell.openPlaylist(id: $0) },
+                    onShowHelp: { shell.showHelp() }
                 )
             } else {
                 Text("Loading Track Library…")

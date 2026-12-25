@@ -600,4 +600,23 @@ final class LibraryViewModelTests: XCTestCase {
 
         XCTAssertFalse(vm.needsSourceFolderForDownload)
     }
+
+    func testTempoFilterTitleAndHelpCopy() {
+        XCTAssertEqual(
+            LibraryView.tempoFilterTitle(targetBPM: nil, tolerance: nil),
+            "Tempo Filter"
+        )
+        XCTAssertEqual(
+            LibraryView.tempoFilterTitle(targetBPM: 128, tolerance: 2),
+            "Tempo 128 ±2 BPM"
+        )
+        XCTAssertEqual(
+            LibraryView.tempoFilterTitle(targetBPM: 127.5, tolerance: 1.26),
+            "Tempo 127.5 ±1.3 BPM"
+        )
+        XCTAssertEqual(
+            LibraryView.tempoFilterHelp(targetBPM: 128, tolerance: 2),
+            "Show Tracks within ± 2 BPM of 128."
+        )
+    }
 }

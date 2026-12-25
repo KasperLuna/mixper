@@ -75,6 +75,7 @@ struct LibraryView: View {
     @State private var showingDownloadFolderPrerequisite = false
     @State private var autoUpdateTools = false
     @State private var showingAnalysisQueue = false
+    @State private var showingTempoFilter = false
     @State private var isDropTargeted = false
     @State private var renameRequest: SegmentRenameRequest?
     @State private var newFolderName = ""
@@ -307,51 +308,107 @@ struct LibraryView: View {
                 .accessibilityLabel("Restore Selected Tracks")
             }
 
-            Button {
-                showingSourceFolders.toggle()
+            Menu {
+                Button("Import Audio Files…") {
+                    onImportAudio()
+                }
+                Button("Source Folders…") {
+                    showingSourceFolders = true
+                }
+                Button("Download Audio…") {
+                    requestDownloadAudio()
+                }
             } label: {
-                Label("Source Folders", systemImage: "folder")
+                Label("Add Music…", systemImage: "plus")
             }
-            .help("Configure Source Folders")
+            .buttonStyle(.borderedProminent)
             .popover(isPresented: $showingSourceFolders, arrowEdge: .bottom) {
                 SourceFoldersPopover(viewModel: viewModel)
             }
-
-            Button {
-                requestDownloadAudio()
-            } label: {
-                Label("Download Audio…", systemImage: "arrow.down.circle")
-            }
-            .help(
-                viewModel.sourceFolders.isEmpty
-                    ? "Add a Source Folder before downloading audio"
-                    : "Download audio from SoundCloud and other supported sites into a Source Folder"
-            )
 
             analysisQueueButton
 
             Divider().frame(height: 18)
 
-            Toggle("BPM band", isOn: bpmBandEnabled)
-                .toggleStyle(.checkbox)
-                .help("Filter Tracks by a fixed BPM band")
-            TextField("128", value: bpmTargetBinding, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 52)
-                .disabled(viewModel.bpmFilter == nil)
-                .accessibilityLabel("Target BPM")
-            Text("±")
-                .foregroundStyle(.secondary)
-            TextField("2", value: bpmToleranceBinding, format: .number)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 40)
-                .disabled(viewModel.bpmFilter == nil)
-                .accessibilityLabel("BPM tolerance")
+            Button {
+                showingTempoFilter.toggle()
+            } label: {
+                Label(
+                    Self.tempoFilterTitle(
+                        targetBPM: viewModel.bpmFilter?.targetBPM,
+                        tolerance: viewModel.bpmFilter?.tolerance
+                    ),
+                    systemImage: "metronome"
+                )
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("Tempo filter")
+            .popover(isPresented: $showingTempoFilter, arrowEdge: .bottom) {
+                tempoFilterPopover
+            }
 
             Spacer(minLength: 4)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+    }
+
+    private var tempoFilterPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Filter by tempo")
+                .font(.headline)
+            Toggle("Filter by tempo", isOn: bpmBandEnabled)
+                .help(
+                    Self.tempoFilterHelp(
+                        targetBPM: viewModel.bpmFilter?.targetBPM ?? 128,
+                        tolerance: viewModel.bpmFilter?.tolerance ?? 2
+                    )
+                )
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Target BPM")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("128", value: bpmTargetBinding, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 80)
+                        .disabled(viewModel.bpmFilter == nil)
+                        .accessibilityLabel("Target BPM")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("± BPM")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("2", value: bpmToleranceBinding, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 80)
+                        .disabled(viewModel.bpmFilter == nil)
+                        .accessibilityLabel("BPM tolerance")
+                }
+            }
+            Text("Shows Tracks within ±2 BPM of 128 by default. Adjust the target or range.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    static func tempoFilterTitle(targetBPM: Double?, tolerance: Double?) -> String {
+        guard let targetBPM, let tolerance else { return "Tempo Filter" }
+        return "Tempo \(formatTempoValue(targetBPM)) ±\(formatTempoValue(tolerance)) BPM"
+    }
+
+    static func tempoFilterHelp(targetBPM: Double, tolerance: Double) -> String {
+        "Show Tracks within ± \(formatTempoValue(tolerance)) BPM of \(formatTempoValue(targetBPM))."
+    }
+
+    private static func formatTempoValue(_ value: Double) -> String {
+        if value.rounded() == value {
+            return String(format: "%.0f", value)
+        }
+        return String(format: "%.1f", value)
     }
 
     @ViewBuilder
