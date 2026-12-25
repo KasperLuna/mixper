@@ -66,7 +66,12 @@ final class PlaylistCatalogViewModel: ObservableObject {
                 }
             }
             beatsByTrack = beats
-            cards = snapshots.map(makeCard)
+            cards = snapshots.sorted { lhs, rhs in
+                if lhs.playlist.createdAt != rhs.playlist.createdAt {
+                    return lhs.playlist.createdAt > rhs.playlist.createdAt
+                }
+                return lhs.playlist.id.uuidString < rhs.playlist.id.uuidString
+            }.map(makeCard)
             errorMessage = nil
         } catch {
             errorMessage = "Could not load Playlists: \(error.localizedDescription)"
@@ -113,7 +118,6 @@ final class PlaylistCatalogViewModel: ObservableObject {
             let playlist = try playlistRepository.createPlaylist(name: nextPlaylistName())
             reload()
             onPlaylistsChanged?()
-            onOpenPlaylist?(playlist.id)
             return playlist.id
         } catch {
             errorMessage = "Could not create Playlist: \(error.localizedDescription)"

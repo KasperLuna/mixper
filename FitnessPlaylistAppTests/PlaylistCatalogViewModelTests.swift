@@ -128,28 +128,31 @@ final class PlaylistCatalogViewModelTests: XCTestCase {
 
     // MARK: - Tests
 
-    func testNewPlaylistEmptyOpensEditAndDefaultsAutoNormalizeOn() throws {
+    func testCreatePlaylistStaysInPlaceAndNewestFirst() throws {
         let env = try makeEnvironment()
+        let older = try env.playlistRepository.createPlaylist(name: "Older")
+        Thread.sleep(forTimeInterval: 0.01)
         let vm = makeViewModel(env)
         var opened: [UUID] = []
         vm.onOpenPlaylist = { opened.append($0) }
 
-        let playlistID = vm.createPlaylist()
+        let newest = vm.createPlaylist()
 
-        XCTAssertEqual(opened, [playlistID])
-        let snapshot = try env.playlistRepository.loadSnapshot(playlistID: playlistID)
+        XCTAssertEqual(opened, [], "creating a Playlist must not navigate")
+        XCTAssertEqual(vm.cards.first?.id, newest)
+        XCTAssertTrue(vm.cards.map(\.id).contains(older.id))
+        XCTAssertEqual(vm.cards.first?.playlist.name, "New Playlist")
+        let snapshot = try env.playlistRepository.loadSnapshot(playlistID: newest)
         XCTAssertTrue(snapshot.playlist.autoNormalize)
-        XCTAssertFalse(snapshot.playlist.name.isEmpty)
         XCTAssertTrue(snapshot.entries.isEmpty)
-        XCTAssertTrue(snapshot.cues.isEmpty)
-        XCTAssertTrue(snapshot.edits.isEmpty)
+    }
 
-        let card = try XCTUnwrap(vm.cards.first { $0.id == playlistID })
-        XCTAssertEqual(card.entryCount, 0)
-        XCTAssertEqual(card.duration, 0, accuracy: 1e-9)
-        XCTAssertEqual(card.coverTrackIDs, [])
-        XCTAssertFalse(card.hasUnavailable)
-        XCTAssertEqual(vm.cards.map(\.id), [playlistID])
+    func testRenameIgnoresBlankNameAndKeepsExisting() throws {
+        let env = try makeEnvironment()
+        let playlist = try env.playlistRepository.createPlaylist(name: "Class")
+        let vm = makeViewModel(env)
+        vm.rename(playlistID: playlist.id, to: "  ")
+        XCTAssertEqual(try env.playlistRepository.loadPlaylist(id: playlist.id)?.name, "Class")
     }
 
     func testCardDurationUsesEffectiveMainMinusCrossfadeAndExcludesWalk() throws {

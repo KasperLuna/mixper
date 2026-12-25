@@ -14,29 +14,39 @@ struct PlaylistCardView: View {
     let onDelete: () -> Void
     let onSetAutoNormalize: (Bool) -> Void
     let onDropTracks: ([UUID]) -> Void
+    var isEditingName: Bool = false
+    var nameDraft: Binding<String> = .constant("")
+    var onCommitName: (() -> Void)? = nil
+    var onCancelName: (() -> Void)? = nil
 
     @State private var isDropTargeted = false
 
     var body: some View {
-        Button(action: onOpen) {
-            cardContent
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityText)
-        .help(card.playlist.name)
-        .contextMenu {
-            Button("Open", action: onOpen)
-            Button("Rename…", action: onRename)
-            Button("Duplicate", action: onDuplicate)
-            Divider()
-            Button("Delete…", role: .destructive, action: onDelete)
-            Toggle(
-                "Auto Normalize",
-                isOn: Binding(
-                    get: { card.playlist.autoNormalize },
-                    set: { onSetAutoNormalize($0) }
-                )
-            )
+        Group {
+            if isEditingName {
+                cardContent
+            } else {
+                Button(action: onOpen) {
+                    cardContent
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(accessibilityText)
+                .help(card.playlist.name)
+                .contextMenu {
+                    Button("Open", action: onOpen)
+                    Button("Rename…", action: onRename)
+                    Button("Duplicate", action: onDuplicate)
+                    Divider()
+                    Button("Delete…", role: .destructive, action: onDelete)
+                    Toggle(
+                        "Auto Normalize",
+                        isOn: Binding(
+                            get: { card.playlist.autoNormalize },
+                            set: { onSetAutoNormalize($0) }
+                        )
+                    )
+                }
+            }
         }
         .dropDestination(for: LibraryTrackDragPayload.self) { payloads, _ in
             let trackIDs = payloads.flatMap(\.trackIDs)
@@ -67,10 +77,19 @@ struct PlaylistCardView: View {
                 }
                 .accessibilityHidden(true)
 
-            Text(card.playlist.name.isEmpty ? "Untitled Playlist" : card.playlist.name)
-                .font(.headline)
-                .lineLimit(1)
-                .foregroundStyle(.primary)
+            if isEditingName {
+                InlineNameField(
+                    text: nameDraft,
+                    onCommit: { onCommitName?() },
+                    onCancel: { onCancelName?() }
+                )
+                .frame(minHeight: 20)
+            } else {
+                Text(card.playlist.name.isEmpty ? "Untitled Playlist" : card.playlist.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .foregroundStyle(.primary)
+            }
 
             HStack(spacing: 6) {
                 Image(systemName: "clock")
@@ -190,5 +209,87 @@ struct PlaylistCardView: View {
             return String(format: "%d:%02d:%02d", hours, minutes, secs)
         }
         return String(format: "%d:%02d", minutes, secs)
+    }
+}
+
+private struct InlineNameField: NSViewRepresentable {
+    @Binding var text: String
+    let onCommit: () -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(string: text)
+        field.delegate = context.coordinator
+        field.isBordered = false
+        field.drawsBackground = false
+        field.font = .systemFont(ofSize: 13, weight: .semibold)
+        field.placeholderString = "Playlist name"
+        field.setAccessibilityLabel("Playlist name")
+        context.coordinator.field = field
+        DispatchQueue.main.async {
+            guard let window = field.window else { return }
+            window.makeFirstResponder(field)
+            field.currentEditor()?.selectAll(nil)
+        }
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: InlineNameField
+        weak var field: NSTextField?
+        private var finished = false
+
+        init(_ parent: InlineNameField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            parent.text = field.stringValue
+        }
+
+        func control(
+            _ control: NSControl,
+            textView: NSTextView,
+            doCommandBy commandSelector: Selector
+        ) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                finish(commit: true)
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                finish(commit: false)
+                return true
+            }
+            return false
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            finish(commit: true)
+        }
+
+        private func finish(commit: Bool) {
+            guard !finished else { return }
+            finished = true
+            if commit, let field {
+                parent.text = field.stringValue
+            }
+            if commit {
+                parent.onCommit()
+            } else {
+                parent.onCancel()
+            }
+        }
     }
 }

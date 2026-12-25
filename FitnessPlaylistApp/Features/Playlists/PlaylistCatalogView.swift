@@ -4,11 +4,12 @@ import SwiftUI
 /// confirmations, and drop targets for Library Tracks.
 struct PlaylistCatalogView: View {
     @ObservedObject var viewModel: PlaylistCatalogViewModel
-    @State private var renameRequest: RenameRequest?
+    @State private var inlineEdit: InlineNameEdit?
 
-    private struct RenameRequest: Identifiable {
+    private struct InlineNameEdit: Equatable {
         let id: UUID
         var draftName: String
+        let openedName: String
     }
 
     private let columns = [
@@ -27,32 +28,6 @@ struct PlaylistCatalogView: View {
             } else {
                 catalogGrid
             }
-        }
-        .alert(
-            "Rename Playlist",
-            isPresented: Binding(
-                get: { renameRequest != nil },
-                set: { if !$0 { renameRequest = nil } }
-            )
-        ) {
-            TextField(
-                "Name",
-                text: Binding(
-                    get: { renameRequest?.draftName ?? "" },
-                    set: { renameRequest?.draftName = $0 }
-                )
-            )
-            Button("Cancel", role: .cancel) {
-                renameRequest = nil
-            }
-            Button("Rename") {
-                if let request = renameRequest {
-                    viewModel.rename(playlistID: request.id, to: request.draftName)
-                }
-                renameRequest = nil
-            }
-        } message: {
-            Text("Choose a title for this Playlist.")
         }
         .alert(
             Text("Delete “\(viewModel.pendingDeletion?.name ?? "Playlist")”?")
@@ -79,11 +54,11 @@ struct PlaylistCatalogView: View {
     private var toolbar: some View {
         HStack(spacing: 10) {
             Button {
-                viewModel.createPlaylist()
+                createPlaylistInPlace()
             } label: {
                 Label("New Playlist", systemImage: "plus")
             }
-            .help("Create an empty Playlist and open it in Edit Mode")
+            .help("Create an empty Playlist and ask for its name")
             Spacer()
         }
         .padding(.horizontal, 16)
@@ -96,15 +71,17 @@ struct PlaylistCatalogView: View {
         ScrollView {
             LazyVGrid(columns: columns, spacing: 18) {
                 ForEach(viewModel.cards) { card in
+                    let isEditing = inlineEdit?.id == card.id
                     PlaylistCardView(
                         card: card,
                         artworkURL: { viewModel.artworkURL(for: $0) },
                         isTrackUnavailable: { viewModel.isTrackUnavailable($0) },
                         onOpen: { viewModel.open(playlistID: card.id) },
                         onRename: {
-                            renameRequest = RenameRequest(
+                            inlineEdit = InlineNameEdit(
                                 id: card.id,
-                                draftName: card.playlist.name
+                                draftName: card.playlist.name,
+                                openedName: card.playlist.name
                             )
                         },
                         onDuplicate: { viewModel.duplicate(playlistID: card.id) },
@@ -114,7 +91,18 @@ struct PlaylistCatalogView: View {
                         },
                         onDropTracks: { trackIDs in
                             viewModel.handleDrop(tracks: trackIDs, playlistID: card.id)
-                        }
+                        },
+                        isEditingName: isEditing,
+                        nameDraft: Binding(
+                            get: { isEditing ? (inlineEdit?.draftName ?? "") : card.playlist.name },
+                            set: { newValue in
+                                guard var edit = inlineEdit, edit.id == card.id else { return }
+                                edit.draftName = newValue
+                                inlineEdit = edit
+                            }
+                        ),
+                        onCommitName: { commitInlineEdit() },
+                        onCancelName: { inlineEdit = nil }
                     )
                 }
             }
@@ -134,13 +122,32 @@ struct PlaylistCatalogView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button {
-                viewModel.createPlaylist()
+                createPlaylistInPlace()
             } label: {
                 Label("New Playlist", systemImage: "plus")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
+    }
+
+    private func createPlaylistInPlace() {
+        commitInlineEdit()
+        let playlistID = viewModel.createPlaylist()
+        guard let card = viewModel.cards.first(where: { $0.id == playlistID }) else { return }
+        inlineEdit = InlineNameEdit(
+            id: playlistID,
+            draftName: card.playlist.name,
+            openedName: card.playlist.name
+        )
+    }
+
+    private func commitInlineEdit() {
+        guard let edit = inlineEdit else { return }
+        inlineEdit = nil
+        let trimmed = edit.draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != edit.openedName else { return }
+        viewModel.rename(playlistID: edit.id, to: trimmed)
     }
 
     private func errorBanner(_ message: String) -> some View {

@@ -325,18 +325,13 @@ final class AppShellIntegrationTests: XCTestCase {
         )
     }
 
-    func testCatalogCreateThenOpenEdit() throws {
+    func testCatalogCreateStaysOnPlaylistsTab() throws {
         let environment = try makeEnvironment()
-
+        environment.shell.startTab = .playlists
         let playlistID = try XCTUnwrap(environment.shell.catalog?.createPlaylist())
-
-        let workspace = try XCTUnwrap(environment.shell.workspace)
-        XCTAssertEqual(workspace.playlistID, playlistID)
-        XCTAssertEqual(workspace.mode, .edit)
-        XCTAssertEqual(workspace.snapshot.playlist.id, playlistID)
-        XCTAssertTrue(workspace.snapshot.playlist.autoNormalize)
+        XCTAssertNil(environment.shell.workspace)
         XCTAssertEqual(environment.shell.startTab, .playlists)
-        XCTAssertEqual(environment.shell.catalog?.cards.map(\.id), [playlistID])
+        XCTAssertEqual(environment.shell.catalog?.cards.first?.id, playlistID)
         XCTAssertEqual(environment.liveEngine.playCount, 0)
     }
 
