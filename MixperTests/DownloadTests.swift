@@ -127,6 +127,122 @@ final class DownloadTests: XCTestCase {
         XCTAssertNil(incompleteLocator.locateSet())
     }
 
+    func testInstalledToolSetLocatorFallsBackWhenManagedFileMissingOrNotExecutable() throws {
+        let fallback = FakeLocator(tools: [
+            "yt-dlp": URL(fileURLWithPath: "/opt/homebrew/bin/yt-dlp"),
+            "ffmpeg": URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        ])
+        let versions = ["yt-dlp": "2026.12.12", "ffmpeg": "9.1"]
+
+        let missingFileDirectory = try makeTempDir()
+        try makeExecutable(named: "yt-dlp", in: missingFileDirectory)
+        try makeExecutable(named: "ffmpeg", in: missingFileDirectory)
+        try makeManifest(in: missingFileDirectory, versions: versions)
+        let missingFileLocator = InstalledToolSetLocator(
+            toolsDirectory: missingFileDirectory,
+            fallback: fallback
+        )
+        XCTAssertEqual(
+            missingFileLocator.locateSet(),
+            InstalledToolSet(source: .system, versions: [:])
+        )
+
+        let nonExecutableDirectory = try makeTempDir()
+        try makeExecutable(named: "yt-dlp", in: nonExecutableDirectory)
+        try makeExecutable(named: "ffmpeg", in: nonExecutableDirectory)
+        let ffprobe = nonExecutableDirectory.appendingPathComponent("ffprobe")
+        try Data("#!/bin/sh\n".utf8).write(to: ffprobe)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o644],
+            ofItemAtPath: ffprobe.path
+        )
+        try makeManifest(in: nonExecutableDirectory, versions: versions)
+        let nonExecutableLocator = InstalledToolSetLocator(
+            toolsDirectory: nonExecutableDirectory,
+            fallback: fallback
+        )
+        XCTAssertEqual(
+            nonExecutableLocator.locateSet(),
+            InstalledToolSet(source: .system, versions: [:])
+        )
+    }
+
+    func testInstalledToolSetLocatorFallsBackWhenManifestCorruptOrMissing() throws {
+        let fallback = FakeLocator(tools: [
+            "yt-dlp": URL(fileURLWithPath: "/opt/homebrew/bin/yt-dlp"),
+            "ffmpeg": URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        ])
+        let corruptDirectory = try makeTempDir()
+        for name in ["yt-dlp", "ffmpeg", "ffprobe"] {
+            try makeExecutable(named: name, in: corruptDirectory)
+        }
+        try Data("not json".utf8).write(
+            to: corruptDirectory.appendingPathComponent("manifest.json")
+        )
+        let corruptLocator = InstalledToolSetLocator(
+            toolsDirectory: corruptDirectory,
+            fallback: fallback
+        )
+        XCTAssertEqual(
+            corruptLocator.locateSet(),
+            InstalledToolSet(source: .system, versions: [:])
+        )
+
+        let missingManifestDirectory = try makeTempDir()
+        for name in ["yt-dlp", "ffmpeg", "ffprobe"] {
+            try makeExecutable(named: name, in: missingManifestDirectory)
+        }
+        let missingManifestLocator = InstalledToolSetLocator(
+            toolsDirectory: missingManifestDirectory,
+            fallback: fallback
+        )
+        XCTAssertEqual(
+            missingManifestLocator.locateSet(),
+            InstalledToolSet(source: .system, versions: [:])
+        )
+
+        let noFallback = FakeLocator(tools: [:])
+        let unresolvedLocator = InstalledToolSetLocator(
+            toolsDirectory: corruptDirectory,
+            fallback: noFallback
+        )
+        XCTAssertNil(unresolvedLocator.locateSet())
+    }
+
+    func testToolUpdateGatingRequiresIdleQueueAndModel() {
+        XCTAssertFalse(DownloadSheet.canUpdateTools(hasActiveJobs: true, isBusy: false))
+        XCTAssertFalse(DownloadSheet.canUpdateTools(hasActiveJobs: false, isBusy: true))
+        XCTAssertTrue(DownloadSheet.canUpdateTools(hasActiveJobs: false, isBusy: false))
+        XCTAssertFalse(
+            DownloadSheet.shouldStartAutoUpdate(
+                autoUpdate: true,
+                didAutoUpdate: false,
+                hasActiveJobs: true
+            )
+        )
+        XCTAssertFalse(
+            DownloadSheet.shouldStartAutoUpdate(
+                autoUpdate: false,
+                didAutoUpdate: false,
+                hasActiveJobs: false
+            )
+        )
+        XCTAssertFalse(
+            DownloadSheet.shouldStartAutoUpdate(
+                autoUpdate: true,
+                didAutoUpdate: true,
+                hasActiveJobs: false
+            )
+        )
+        XCTAssertTrue(
+            DownloadSheet.shouldStartAutoUpdate(
+                autoUpdate: true,
+                didAutoUpdate: false,
+                hasActiveJobs: false
+            )
+        )
+    }
+
     func testInstalledToolLocatorPrefersManagedBinaries() throws {
         let toolsDirectory = try makeTempDir()
         try makeExecutable(named: "yt-dlp", in: toolsDirectory)
@@ -164,6 +280,14 @@ final class DownloadTests: XCTestCase {
             "Download tools are not installed. Open Download Audio and choose Update Tools."
         )
         XCTAssertEqual(DownloadError.invalidURL.localizedDescription, "Enter a valid https URL.")
+        XCTAssertEqual(
+            DownloadError.unsupportedSource("example.com").localizedDescription,
+            "Unsupported source: example.com. Use a SoundCloud or other supported https URL."
+        )
+        XCTAssertEqual(
+            DownloadError.spotifyUnsupported.localizedDescription,
+            "Spotify audio is DRM-protected and cannot be downloaded. Use a SoundCloud or other supported https URL."
+        )
     }
 
     func testMediaDownloadServiceRunsYtDlpWith320kMP3AndDestination() async throws {

@@ -386,4 +386,63 @@ final class DownloadToolsModelTests: XCTestCase {
         XCTAssertNil(model.notice)
         XCTAssertFalse(model.isBusy)
     }
+
+    func testFailedUpdateFromManagedStillAllowsDownloadWithPreviousTools() async {
+        let locator = FakeLocator()
+        let previous = InstalledToolSet(
+            source: .managed,
+            versions: ["yt-dlp": "2026.01.01", "ffmpeg": "8.0"]
+        )
+        locator.set = previous
+        let installer = FakeInstaller()
+        installer.errorToThrow = ToolInstallError.downloadFailed(
+            tool: "ffmpeg",
+            reason: "offline"
+        )
+        let model = DownloadToolsModel(locator: locator, installer: installer)
+        model.refresh()
+
+        await model.updateTools()
+
+        guard case .failed = model.state else {
+            XCTFail("Expected failed state, got \(model.state)")
+            return
+        }
+        XCTAssertEqual(installer.installedSpecCalls.count, 1)
+
+        let ready = await model.prepareForDownload()
+
+        XCTAssertTrue(ready)
+        XCTAssertEqual(model.state, .ready(previous))
+        XCTAssertEqual(installer.installedSpecCalls.count, 1)
+        XCTAssertNil(model.notice)
+    }
+
+    func testFailedUpdateFromSystemStillAllowsDownloadWithPreviousTools() async {
+        let locator = FakeLocator()
+        let previous = InstalledToolSet(source: .system, versions: [:])
+        locator.set = previous
+        let installer = FakeInstaller()
+        installer.errorToThrow = ToolInstallError.downloadFailed(
+            tool: "yt-dlp",
+            reason: "offline"
+        )
+        let model = DownloadToolsModel(locator: locator, installer: installer)
+        model.refresh()
+
+        await model.updateTools()
+
+        guard case .failed = model.state else {
+            XCTFail("Expected failed state, got \(model.state)")
+            return
+        }
+        XCTAssertEqual(installer.installedSpecCalls.count, 1)
+
+        let ready = await model.prepareForDownload()
+
+        XCTAssertTrue(ready)
+        XCTAssertEqual(model.state, .ready(previous))
+        XCTAssertEqual(installer.installedSpecCalls.count, 1)
+        XCTAssertNil(model.notice)
+    }
 }

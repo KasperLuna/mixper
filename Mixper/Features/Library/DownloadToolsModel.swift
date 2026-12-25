@@ -57,8 +57,11 @@ final class DownloadToolsModel: ObservableObject {
     }
 
     func prepareForDownload() async -> Bool {
-        if case .checking = state {
+        switch state {
+        case .checking, .failed:
             refresh()
+        case .needsInstall, .ready, .installing:
+            break
         }
         if isReady {
             notice = nil

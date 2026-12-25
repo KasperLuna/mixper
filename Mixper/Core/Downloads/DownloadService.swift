@@ -13,9 +13,9 @@ enum DownloadError: Error, LocalizedError, Equatable {
         case .invalidURL:
             return "Enter a valid https URL."
         case let .unsupportedSource(host):
-            return "Unsupported source: \(host). Use a YouTube or SoundCloud URL."
+            return "Unsupported source: \(host). Use a SoundCloud or other supported https URL."
         case .spotifyUnsupported:
-            return "Spotify audio is DRM-protected and cannot be downloaded. Use a YouTube or SoundCloud URL."
+            return "Spotify audio is DRM-protected and cannot be downloaded. Use a SoundCloud or other supported https URL."
         case .missingTool:
             return "Download tools are not installed. Open Download Audio and choose Update Tools."
         case let .processFailed(reason):

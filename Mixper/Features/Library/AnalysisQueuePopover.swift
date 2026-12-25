@@ -59,27 +59,33 @@ struct AnalysisQueuePopover: View {
                 .font(.subheadline.weight(.semibold))
             ForEach(downloadQueue.jobs) { job in
                 HStack(alignment: .top, spacing: 8) {
-                    downloadStatusIcon(job.state)
-                        .frame(width: 16)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(job.titleText)
-                            .font(.callout.weight(.medium))
-                            .lineLimit(1)
-                        Text(downloadDetailText(job.state))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .top, spacing: 8) {
+                        downloadStatusIcon(job.state)
+                            .frame(width: 16)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(job.titleText)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                            Text(downloadDetailText(job.state))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "\(job.titleText), \(downloadDetailText(job.state))"
+                    )
                     if case let .failed(error) = job.state, error.offersToolUpdate {
                         Spacer(minLength: 6)
                         Button("Update Tools…") {
+                            guard !downloadQueue.hasActiveJobs else { return }
                             onUpdateTools?()
                         }
                         .controlSize(.small)
+                        .disabled(downloadQueue.hasActiveJobs)
                     }
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(job.titleText), \(downloadDetailText(job.state))")
             }
         }
     }

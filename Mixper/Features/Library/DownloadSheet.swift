@@ -60,7 +60,7 @@ struct DownloadSheet: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let errorMessage {
+            if let errorMessage, !isShownInToolStatus(errorMessage) {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -91,10 +91,10 @@ struct DownloadSheet: View {
             if folderID == nil {
                 folderID = viewModel.sourceFolders.first?.id
             }
-            if autoUpdate && !didAutoUpdate {
-                didAutoUpdate = true
-                Task { await viewModel.downloadTools.updateTools() }
-            }
+            startAutoUpdateIfAllowed()
+        }
+        .onChange(of: downloadQueue.hasActiveJobs) { _, _ in
+            startAutoUpdateIfAllowed()
         }
         .onDisappear {
             cancelPendingWork()
@@ -118,10 +118,15 @@ struct DownloadSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button("Update Tools") {
-                        Task { await downloadTools.updateTools() }
+                        Task { await runToolUpdate() }
                     }
                     .controlSize(.small)
-                    .disabled(downloadQueue.hasActiveJobs || downloadTools.isBusy)
+                    .disabled(
+                        !DownloadSheet.canUpdateTools(
+                            hasActiveJobs: downloadQueue.hasActiveJobs,
+                            isBusy: downloadTools.isBusy
+                        )
+                    )
                 }
             case let .installing(progress, _):
                 installingStatus(progress)
@@ -133,9 +138,15 @@ struct DownloadSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button("Retry") {
-                        Task { await downloadTools.updateTools() }
+                        Task { await runToolUpdate() }
                     }
                     .controlSize(.small)
+                    .disabled(
+                        !DownloadSheet.canUpdateTools(
+                            hasActiveJobs: downloadQueue.hasActiveJobs,
+                            isBusy: downloadTools.isBusy
+                        )
+                    )
                 }
             }
         }
@@ -220,6 +231,52 @@ struct DownloadSheet: View {
         case ToolManifest.ytDlp.id: return "yt-dlp"
         default: return toolID
         }
+    }
+
+    static func canUpdateTools(hasActiveJobs: Bool, isBusy: Bool) -> Bool {
+        !hasActiveJobs && !isBusy
+    }
+
+    static func shouldStartAutoUpdate(
+        autoUpdate: Bool,
+        didAutoUpdate: Bool,
+        hasActiveJobs: Bool
+    ) -> Bool {
+        autoUpdate && !didAutoUpdate && !hasActiveJobs
+    }
+
+    private func startAutoUpdateIfAllowed() {
+        guard DownloadSheet.shouldStartAutoUpdate(
+            autoUpdate: autoUpdate,
+            didAutoUpdate: didAutoUpdate,
+            hasActiveJobs: downloadQueue.hasActiveJobs
+        ) else {
+            return
+        }
+        didAutoUpdate = true
+        Task { await runToolUpdate() }
+    }
+
+    @MainActor
+    private func runToolUpdate() async {
+        guard DownloadSheet.canUpdateTools(
+            hasActiveJobs: downloadQueue.hasActiveJobs,
+            isBusy: downloadTools.isBusy
+        ) else {
+            return
+        }
+        errorMessage = nil
+        await downloadTools.updateTools()
+        if downloadTools.isReady {
+            errorMessage = nil
+        }
+    }
+
+    private func isShownInToolStatus(_ message: String) -> Bool {
+        if case let .failed(statusMessage) = downloadTools.state {
+            return statusMessage == message
+        }
+        return false
     }
 
     private func beginStartDownload() {

@@ -356,6 +356,7 @@ struct ToolInstaller: DownloadToolInstalling {
         progress: @escaping (ToolInstallProgress) -> Void,
         preserveStaging: inout Bool
     ) throws {
+        try Task.checkCancellation()
         let backupDirectory = staging.appendingPathComponent("backup", isDirectory: true)
         var backups: [(backup: URL, destination: URL)] = []
         var placed: [URL] = []
@@ -395,6 +396,7 @@ struct ToolInstaller: DownloadToolInstalling {
 
             for stagedSpec in staged {
                 for payload in stagedSpec.payloads {
+                    try Task.checkCancellation()
                     let destination = toolsDirectory.appendingPathComponent(payload.fileName)
                     var isDirectory: ObjCBool = false
                     if fileManager.fileExists(atPath: destination.path, isDirectory: &isDirectory) {
@@ -414,6 +416,7 @@ struct ToolInstaller: DownloadToolInstalling {
             }
 
             for stagedSpec in staged {
+                try Task.checkCancellation()
                 progress(
                     ToolInstallProgress(
                         toolID: stagedSpec.spec.id,
@@ -423,6 +426,7 @@ struct ToolInstaller: DownloadToolInstalling {
                     )
                 )
                 for payload in stagedSpec.payloads {
+                    try Task.checkCancellation()
                     let destination = toolsDirectory.appendingPathComponent(payload.fileName)
                     try fileManager.moveItem(at: payload.source, to: destination)
                     placed.append(destination)
@@ -434,6 +438,7 @@ struct ToolInstaller: DownloadToolInstalling {
                     }
                 }
             }
+            try Task.checkCancellation()
 
             var versions = existing?.versions ?? [:]
             var hashes = existing?.hashes ?? [:]
@@ -441,6 +446,7 @@ struct ToolInstaller: DownloadToolInstalling {
                 versions[stagedSpec.spec.id] = stagedSpec.spec.version
                 hashes[stagedSpec.spec.id] = stagedSpec.spec.sha256
             }
+            try Task.checkCancellation()
             try InstalledToolManifest(
                 versions: versions,
                 hashes: hashes,
@@ -460,6 +466,9 @@ struct ToolInstaller: DownloadToolInstalling {
                     tool: tool,
                     reason: "Could not restore previous files after failed install: \(rollbackError.localizedDescription). Staged files were kept at \(staging.path)."
                 )
+            }
+            if error is CancellationError {
+                throw CancellationError()
             }
             if let installError = error as? ToolInstallError {
                 throw installError
@@ -494,7 +503,11 @@ struct ToolInstaller: DownloadToolInstalling {
 }
 
 struct URLSessionToolDownloader: ToolDownloading, ToolDownloadedFileCleaning {
-    init() {}
+    private let configuration: URLSessionConfiguration
+
+    init(configuration: URLSessionConfiguration = .ephemeral) {
+        self.configuration = configuration
+    }
 
     func removeDownloadedFile(at url: URL) {
         let fileManager = FileManager.default
@@ -513,7 +526,7 @@ struct URLSessionToolDownloader: ToolDownloading, ToolDownloadedFileCleaning {
     ) async throws -> URL {
         let delegate = ToolDownloadDelegate(progress: progress)
         let session = URLSession(
-            configuration: .ephemeral,
+            configuration: configuration,
             delegate: delegate,
             delegateQueue: nil
         )
@@ -527,6 +540,14 @@ struct URLSessionToolDownloader: ToolDownloading, ToolDownloadedFileCleaning {
     }
 }
 
+private struct ToolDownloadHTTPStatusError: Error, LocalizedError {
+    let statusCode: Int
+
+    var errorDescription: String? {
+        "Download failed with HTTP status \(statusCode)."
+    }
+}
+
 private final class ToolDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private let lock = NSLock()
     private let progress: (Int64, Int64?) -> Void
@@ -534,6 +555,7 @@ private final class ToolDownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private var task: URLSessionDownloadTask?
     private var continuation: CheckedContinuation<URL, Error>?
     private var downloadedFile: URL?
+    private var responseError: Error?
     private var isCancelled = false
     private var isFinished = false
 
@@ -588,6 +610,13 @@ private final class ToolDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        if let httpResponse = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(httpResponse.statusCode) {
+            lock.lock()
+            responseError = ToolDownloadHTTPStatusError(statusCode: httpResponse.statusCode)
+            lock.unlock()
+            return
+        }
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent("mixper-tool-\(UUID().uuidString)")
         do {
@@ -616,10 +645,12 @@ private final class ToolDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         self.continuation = nil
         let cancellationRequested = isCancelled
         let file = downloadedFile
+        let statusError = responseError
         let sessionToInvalidate = session
         self.session = nil
         self.task = nil
         downloadedFile = nil
+        responseError = nil
         lock.unlock()
 
         sessionToInvalidate.finishTasksAndInvalidate()
@@ -634,6 +665,9 @@ private final class ToolDownloadDelegate: NSObject, URLSessionDownloadDelegate {
             } else {
                 continuation.resume(throwing: error)
             }
+        } else if let statusError {
+            if let file { try? FileManager.default.removeItem(at: file) }
+            continuation.resume(throwing: statusError)
         } else if let file {
             continuation.resume(returning: file)
         } else {
