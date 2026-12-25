@@ -111,6 +111,74 @@ final class SourceFolderTests: XCTestCase {
         return count
     }
 
+    // MARK: - Copy
+
+    func testStorageModeChoiceCopy() {
+        XCTAssertEqual(
+            StorageModeChoice.copyDefault.settingTitle,
+            "Copy files into Mixper (recommended)"
+        )
+        XCTAssertEqual(
+            StorageModeChoice.copyDefault.settingSummary,
+            "Keeps its own copy of each audio file. Safe if the original folder moves or is deleted. Uses extra disk space."
+        )
+        XCTAssertEqual(StorageModeChoice.copyDefault.rowBadge, "Copied")
+        XCTAssertEqual(
+            StorageModeChoice.reference.settingTitle,
+            "Use files where they are"
+        )
+        XCTAssertEqual(
+            StorageModeChoice.reference.settingSummary,
+            "Plays files from this folder without copying. If a file moves or is deleted, its track becomes unavailable. Uses no extra space."
+        )
+        XCTAssertEqual(StorageModeChoice.reference.rowBadge, "Referenced")
+    }
+
+    func testSourceFolderCopyHasExactRemovalAndHelperText() {
+        XCTAssertEqual(
+            SourceFolderCopy.addButtonTitle,
+            "Add a Folder of Music…"
+        )
+        XCTAssertEqual(SourceFolderCopy.addPanelTitle, "Add a Folder of Music")
+        XCTAssertEqual(SourceFolderCopy.addPanelPrompt, "Add Folder")
+        XCTAssertEqual(
+            SourceFolderCopy.modeSectionLabel,
+            "How should Mixper use this folder?"
+        )
+        XCTAssertEqual(
+            SourceFolderCopy.scanGuidance,
+            "Adding a folder scans it now. Mixper watches it for new music and analyzes imported Tracks automatically."
+        )
+        XCTAssertEqual(
+            SourceFolderCopy.emptyState,
+            "No Source Folders yet. Choose how Mixper should use your folder, then add it."
+        )
+        XCTAssertEqual(
+            SourceFolderCopy.footer,
+            "Removing a Source Folder keeps your audio files. Tracks can be restored from Deleted, and Playlist entries show them as unavailable."
+        )
+        XCTAssertEqual(
+            SourceFolderCopy.removalTitle(name: "Music"),
+            "Remove Source Folder “Music”?"
+        )
+        XCTAssertEqual(
+            SourceFolderCopy.removalMessage,
+            "Tracks from this Source Folder are removed from the Track Library. Audio files are kept and can be restored from Deleted. Playlist entries become unavailable."
+        )
+        XCTAssertEqual(SourceFolderCopy.removeButtonTitle, "Remove Folder and Tracks")
+        XCTAssertEqual(SourceFolderCopy.cancelButtonTitle, "Cancel")
+    }
+
+    func testSourceFolderRemovalCopyNeverMentionsTombstones() {
+        let copy = [
+            SourceFolderCopy.footer,
+            SourceFolderCopy.removalTitle(name: "Music"),
+            SourceFolderCopy.removalMessage,
+            SourceFolderCopy.removeButtonTitle
+        ].joined(separator: "\n")
+        XCTAssertFalse(copy.lowercased().contains("tombstone"))
+    }
+
     // MARK: - Scanner
 
     func testRecursiveScanFindsNestedAudioAndIgnoresNonAudioAndHidden() throws {

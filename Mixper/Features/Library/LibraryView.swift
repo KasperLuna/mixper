@@ -622,7 +622,7 @@ struct LibraryView: View {
     private var folderSidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Folders")
+                Text("Library Folders")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
