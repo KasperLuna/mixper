@@ -55,6 +55,8 @@ final class WaveformCanvasView: NSView {
 
     override var isOpaque: Bool { true }
 
+    override var acceptsFirstResponder: Bool { true }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func configureAccessibility() {
@@ -441,8 +443,17 @@ final class WaveformCanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let viewModel, !viewModel.isReadOnly else { return }
+        window?.makeFirstResponder(self)
         didDragDuringPress = false
         viewModel.pointerDown(atNormalizedX: normalizedX(for: event))
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let viewModel, !viewModel.isReadOnly else { return }
+        window?.makeFirstResponder(self)
+        let x = normalizedX(for: event)
+        guard let hit = viewModel.hitTest(at: CGPoint(x: x, y: 0.5)) else { return }
+        onSelectHit?(hit)
     }
 
     override func mouseDragged(with event: NSEvent) {

@@ -445,6 +445,18 @@ struct WorkspaceWaveformPopoverView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel(PlaylistWorkspaceViewModel.sharedSegmentHint)
             HStack {
+                if let segmentID {
+                    Button(role: .destructive) {
+                        if viewModel.deleteSegment(id: segmentID) {
+                            viewModel.dismissWaveformPopover(clearSelection: true)
+                        }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Delete this Segment from every Playlist using this Track")
+                    .accessibilityLabel("Delete Segment")
+                }
                 Spacer()
                 Button("Cancel") {
                     viewModel.dismissWaveformPopover(clearSelection: true)

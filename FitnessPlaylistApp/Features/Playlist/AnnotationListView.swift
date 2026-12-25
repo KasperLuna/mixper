@@ -7,8 +7,87 @@ struct AnnotationListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             cuesSection
+            segmentsSection
             editsSection
         }
+    }
+
+    private var segmentsSection: some View {
+        let rows = viewModel.segments(for: entryID).sorted { lhs, rhs in
+            if lhs.startSeconds != rhs.startSeconds {
+                return lhs.startSeconds < rhs.startSeconds
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Segments")
+                    .font(.headline)
+                    .help("Track-level Segments shared by every Playlist using this Track")
+                Text("\(rows.count)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if rows.isEmpty {
+                Text("No Segments for this Track.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(rows) { segment in
+                        segmentRow(segment)
+                    }
+                }
+            }
+        }
+    }
+
+    private func segmentRow(_ segment: TrackSegment) -> some View {
+        let isSelected = viewModel.selectedAnnotation == .segment(segment.id)
+        let label = "\(PlaylistTiming.timeText(segment.startSeconds))–\(PlaylistTiming.timeText(segment.endSeconds))"
+        return HStack(alignment: .center, spacing: 10) {
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityLabel("Selected Segment")
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    TagChip(tag: segment.tag)
+                    Text(segment.name.isEmpty ? "Segment" : segment.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(2)
+                }
+                Text(label)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .help(label)
+                    .accessibilityLabel(label)
+            }
+            Spacer(minLength: 8)
+            WorkspaceGlyphButton(
+                systemName: "trash",
+                label: "Delete Segment \(segment.name)",
+                helpText: "Delete Segment from every Playlist using this Track"
+            ) {
+                viewModel.deleteSegment(id: segment.id)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .frame(minHeight: 44)
+        .background(
+            isSelected
+                ? Color.accentColor.opacity(0.16)
+                : Color.secondary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onTapGesture {
+            viewModel.selectSegment(id: segment.id)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Segment \(segment.name), \(label)")
     }
 
     private var cuesSection: some View {

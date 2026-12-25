@@ -2,18 +2,22 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-extension UTType {
-    static let playlistEntryID = UTType(
-        exportedAs: "com.kasperluna.fitnessplaylist.playlist-entry-id",
-        conformingTo: .data
-    )
-}
+private enum PlaylistEntryDrag {
+    static let acceptedTypes: [UTType] = [.utf8PlainText, .text]
 
-struct PlaylistEntryDragPayload: Codable, Equatable, Transferable {
-    let entryIDs: [UUID]
+    static func provider(for entryID: UUID) -> NSItemProvider {
+        NSItemProvider(object: entryID.uuidString as NSString)
+    }
 
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: .playlistEntryID)
+    static func loadEntryID(
+        from provider: NSItemProvider,
+        completion: @escaping @MainActor (UUID?) -> Void
+    ) {
+        provider.loadObject(ofClass: NSString.self) { object, _ in
+            let string = (object as? NSString).map { $0 as String }
+            let id = string.flatMap { UUID(uuidString: $0) }
+            Task { @MainActor in completion(id) }
+        }
     }
 }
 
@@ -148,11 +152,14 @@ private struct TracklistSectionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    .dropDestination(for: PlaylistEntryDragPayload.self) { payloads, _ in
-                        handleEntryDrop(payloads)
-                    } isTargeted: { targeted in
-                        isEntryDropTargeted = targeted
-                    }
+                    .onDrop(
+                        of: PlaylistEntryDrag.acceptedTypes,
+                        delegate: EmptySectionEntryDropDelegate(
+                            role: section.role,
+                            viewModel: viewModel,
+                            isTargeted: $isEntryDropTargeted
+                        )
+                    )
             } else {
                 ForEach(section.rows) { row in
                     TracklistRowView(
@@ -195,17 +202,6 @@ private struct TracklistSectionView: View {
         return rows[index + 1].id
     }
 
-    private func handleEntryDrop(_ payloads: [PlaylistEntryDragPayload]) -> Bool {
-        guard let sourceID = payloads.first?.entryIDs.first,
-              viewModel.snapshot.entries.contains(where: { $0.id == sourceID }) else {
-            return false
-        }
-        let remaining = viewModel.snapshot.entries.filter {
-            $0.role == section.role && $0.id != sourceID
-        }
-        _ = viewModel.moveEntry(id: sourceID, toRole: section.role, index: remaining.count)
-        return true
-    }
 }
 
 private struct TracklistRowView: View {
@@ -225,7 +221,7 @@ private struct TracklistRowView: View {
             .onTapGesture {
                 viewModel.selectEntry(id: row.id)
             }
-            .draggable(PlaylistEntryDragPayload(entryIDs: [row.id]))
+            .onDrag { PlaylistEntryDrag.provider(for: row.id) }
             .background(
                 GeometryReader { proxy in
                     Color.clear.preference(
@@ -240,7 +236,7 @@ private struct TracklistRowView: View {
                 }
             }
             .onDrop(
-                of: [UTType.playlistEntryID],
+                of: PlaylistEntryDrag.acceptedTypes,
                 delegate: TracklistRowDropDelegate(
                     targetID: row.id,
                     rowHeight: rowHeight,
@@ -415,7 +411,7 @@ private struct TracklistRowDropDelegate: DropDelegate {
     @Binding var dropEdge: TracklistRowDropEdge?
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        let providers = info.itemProviders(for: [UTType.playlistEntryID])
+        let providers = info.itemProviders(for: PlaylistEntryDrag.acceptedTypes)
         guard !providers.isEmpty else {
             dropEdge = nil
             return nil
@@ -432,7 +428,7 @@ private struct TracklistRowDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        guard let provider = info.itemProviders(for: [UTType.playlistEntryID]).first else {
+        guard let provider = info.itemProviders(for: PlaylistEntryDrag.acceptedTypes).first else {
             dropEdge = nil
             return false
         }
@@ -440,12 +436,9 @@ private struct TracklistRowDropDelegate: DropDelegate {
         let targetID = self.targetID
         let viewModel = self.viewModel
         dropEdge = nil
-        provider.loadTransferable(type: PlaylistEntryDragPayload.self) { result in
-            guard case let .success(payload) = result,
-                  let sourceID = payload.entryIDs.first else { return }
-            Task { @MainActor in
-                _ = viewModel.moveEntry(id: sourceID, beforeOrAfter: targetID, after: after)
-            }
+        PlaylistEntryDrag.loadEntryID(from: provider) { sourceID in
+            guard let sourceID else { return }
+            _ = viewModel.moveEntry(id: sourceID, beforeOrAfter: targetID, after: after)
         }
         return true
     }
@@ -497,7 +490,7 @@ private struct JoinChipView: View {
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
         .onDrop(
-            of: [UTType.playlistEntryID],
+            of: PlaylistEntryDrag.acceptedTypes,
             delegate: JoinChipDropDelegate(
                 targetID: dropTargetID,
                 viewModel: viewModel,
@@ -551,7 +544,7 @@ private struct JoinChipDropDelegate: DropDelegate {
     @Binding var isTargeted: Bool
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        guard !info.itemProviders(for: [UTType.playlistEntryID]).isEmpty else {
+        guard !info.itemProviders(for: PlaylistEntryDrag.acceptedTypes).isEmpty else {
             isTargeted = false
             return nil
         }
@@ -565,17 +558,50 @@ private struct JoinChipDropDelegate: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         isTargeted = false
-        guard let provider = info.itemProviders(for: [UTType.playlistEntryID]).first else {
+        guard let provider = info.itemProviders(for: PlaylistEntryDrag.acceptedTypes).first else {
             return false
         }
         let targetID = self.targetID
         let viewModel = self.viewModel
-        provider.loadTransferable(type: PlaylistEntryDragPayload.self) { result in
-            guard case let .success(payload) = result,
-                  let sourceID = payload.entryIDs.first else { return }
-            Task { @MainActor in
-                _ = viewModel.moveEntry(id: sourceID, beforeOrAfter: targetID, after: false)
+        PlaylistEntryDrag.loadEntryID(from: provider) { sourceID in
+            guard let sourceID else { return }
+            _ = viewModel.moveEntry(id: sourceID, beforeOrAfter: targetID, after: false)
+        }
+        return true
+    }
+}
+
+private struct EmptySectionEntryDropDelegate: DropDelegate {
+    let role: PlaylistEntryRole
+    let viewModel: PlaylistWorkspaceViewModel
+    @Binding var isTargeted: Bool
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard !info.itemProviders(for: PlaylistEntryDrag.acceptedTypes).isEmpty else {
+            isTargeted = false
+            return nil
+        }
+        isTargeted = true
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard let provider = info.itemProviders(for: PlaylistEntryDrag.acceptedTypes).first else {
+            return false
+        }
+        let role = self.role
+        let viewModel = self.viewModel
+        PlaylistEntryDrag.loadEntryID(from: provider) { sourceID in
+            guard let sourceID else { return }
+            let remaining = viewModel.snapshot.entries.filter {
+                $0.role == role && $0.id != sourceID
             }
+            _ = viewModel.moveEntry(id: sourceID, toRole: role, index: remaining.count)
         }
         return true
     }
