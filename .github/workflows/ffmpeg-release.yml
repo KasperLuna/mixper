@@ -1,3 +1,4 @@
+# Pinned LGPL FFmpeg tool release
 name: FFmpeg LGPL universal release
 
 on:
