@@ -84,12 +84,18 @@ tag read at ingest. Schema tables: `track`, `library_folder`, `track_segment`,
 
 ## Downloads and appearance
 
-**Download Audio…** in the Track Library downloads explicit YouTube or
-SoundCloud URLs as 320 kbps MP3 into a chosen Source Folder, then scans/imports
-through the normal pipeline. The app does not bundle tool binaries: it invokes
-local `yt-dlp` and `ffmpeg` (install with Homebrew) and reports missing tools or
-unsupported Spotify URLs per job/validation. Download research and MediaHuman
-capability notes live in `docs/research/07-mediahuman-download-curation.md`.
+**Download Audio…** in the Track Library downloads audio links from any HTTPS
+site yt-dlp supports (for example SoundCloud) as 320 kbps MP3 into a chosen
+Source Folder, then scans/imports through the normal pipeline. Spotify links
+are rejected (DRM). No terminal or Homebrew is needed: on first download,
+Mixper installs pinned `yt-dlp` and FFmpeg (`ffmpeg`/`ffprobe`) into
+`~/Library/Application Support/Mixper/Tools/` and verifies each download's
+SHA-256 before installing. **Update Tools** in the Download Audio sheet
+re-fetches the pinned versions; a failed download job caused by a missing or
+broken tool offers **Update Tools…**. See
+`docs/superpowers/specs/2026-12-25-in-app-download-tools-design.md`. Download
+research and MediaHuman capability notes live in
+`docs/research/07-mediahuman-download-curation.md`.
 
 Appearance is System / Light / Dark from the app menu or Start Page; the Live
 stage stays dark. See

@@ -71,6 +71,7 @@ struct LibraryView: View {
 
     @State private var showingSourceFolders = false
     @State private var showingDownloadSheet = false
+    @State private var autoUpdateTools = false
     @State private var showingAnalysisQueue = false
     @State private var isDropTargeted = false
     @State private var renameRequest: SegmentRenameRequest?
@@ -170,8 +171,8 @@ struct LibraryView: View {
         } message: {
             Text("Tracks stay in the Track Library and become Unfiled.")
         }
-        .sheet(isPresented: $showingDownloadSheet) {
-            DownloadSheet(viewModel: viewModel)
+        .sheet(isPresented: $showingDownloadSheet, onDismiss: { autoUpdateTools = false }) {
+            DownloadSheet(viewModel: viewModel, autoUpdate: autoUpdateTools)
         }
         .sheet(
             item: Binding(
@@ -312,7 +313,7 @@ struct LibraryView: View {
             .help(
                 viewModel.sourceFolders.isEmpty
                     ? "Add a Source Folder before downloading audio"
-                    : "Download audio from YouTube or SoundCloud into a Source Folder"
+                    : "Download audio from SoundCloud and other supported sites into a Source Folder"
             )
 
             analysisQueueButton
@@ -371,7 +372,11 @@ struct LibraryView: View {
                     monitor: monitor,
                     downloadQueue: viewModel.downloadQueue,
                     titleForTrack: { viewModel.trackTitle(for: $0) },
-                    onRetry: { viewModel.retryAnalysis(trackID: $0) }
+                    onRetry: { viewModel.retryAnalysis(trackID: $0) },
+                    onUpdateTools: {
+                        autoUpdateTools = true
+                        showingDownloadSheet = true
+                    }
                 )
             }
         } else {

@@ -8,6 +8,7 @@ struct AnalysisQueuePopover: View {
     @ObservedObject var downloadQueue: DownloadQueue
     let titleForTrack: (UUID) -> String
     let onRetry: (UUID) -> Void
+    var onUpdateTools: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -68,6 +69,13 @@ struct AnalysisQueuePopover: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if case let .failed(error) = job.state, error.offersToolUpdate {
+                        Spacer(minLength: 6)
+                        Button("Update Tools…") {
+                            onUpdateTools?()
+                        }
+                        .controlSize(.small)
                     }
                 }
                 .accessibilityElement(children: .combine)
