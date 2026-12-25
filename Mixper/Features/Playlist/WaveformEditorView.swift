@@ -107,7 +107,7 @@ final class WaveformCanvasView: NSView {
         setAccessibilityHelp(
             viewModel.isReadOnly
                 ? "Read-only waveform. Cut ranges are shown with gray zebra striping."
-                : "Click to move the playhead. Drag across the waveform to select a source-time range."
+                : "Click to move the playhead. Drag across the waveform to select a range in original track time."
         )
     }
 

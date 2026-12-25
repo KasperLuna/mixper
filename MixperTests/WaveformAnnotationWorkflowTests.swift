@@ -463,7 +463,7 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
         let rows = viewModel.cueRows(for: entryID)
         XCTAssertEqual(rows.count, 2)
         XCTAssertTrue(rows.allSatisfy(\.label.isInCut))
-        XCTAssertTrue(rows.allSatisfy { $0.label.editText.contains("In cut") })
+        XCTAssertTrue(rows.allSatisfy { $0.label.editText.contains("Inside a Hard Cut") })
         XCTAssertEqual(viewModel.effectiveDuration(for: entryID), 17, accuracy: 1e-9)
     }
 
@@ -738,7 +738,7 @@ final class WaveformAnnotationWorkflowTests: XCTestCase {
 
         let row = try XCTUnwrap(viewModel.cueRows(for: entryID).first)
         XCTAssertFalse(row.label.isInCut)
-        XCTAssertFalse(row.label.editText.contains("In cut"))
+        XCTAssertFalse(row.label.editText.contains("Inside a Hard Cut"))
         XCTAssertEqual(viewModel.waveformEditor.overlays.cues.first?.isDimmed, false)
         XCTAssertTrue(viewModel.waveformEditor.overlays.cutSpans.isEmpty)
     }

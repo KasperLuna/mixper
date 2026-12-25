@@ -30,7 +30,7 @@ struct AnalysisQueuePopover: View {
             Divider()
 
             if monitor.jobs.isEmpty {
-                Text("No analysis jobs yet.")
+                Text("Nothing is waiting for analysis.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -255,7 +255,7 @@ struct EditTopBand: View {
                     .lineLimit(1)
             }
             .disabled(!viewModel.canAnnotateWaveform)
-            .help("Add a point Cue at the playhead")
+            .help("Add a point Cue at the playhead’s original track time")
             .accessibilityLabel("Add Cue at playhead")
 
             if viewModel.waveformEditor.selection != nil {

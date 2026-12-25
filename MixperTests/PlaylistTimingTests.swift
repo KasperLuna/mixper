@@ -144,14 +144,16 @@ final class PlaylistTimingTests: XCTestCase {
         XCTAssertTrue(pointLabel.isInCut)
         XCTAssertNil(pointLabel.effectiveText)
         XCTAssertEqual(pointLabel.sourceText, "0:35")
-        XCTAssertEqual(pointLabel.editText, "0:35 · In cut")
+        XCTAssertEqual(pointLabel.editText, "0:35 · Inside a Hard Cut")
+        XCTAssertEqual(pointLabel.liveText, "Inside a Hard Cut")
 
         let range = PlaylistCue(id: UUID(), playlistID: p, entryID: e, startSeconds: 32, endSeconds: 38, text: "r", tag: nil)
         let rangeLabel = PlaylistTiming.cueLabel(range, mapping: m)
         XCTAssertTrue(rangeLabel.isInCut)
         XCTAssertNil(rangeLabel.effectiveText)
         XCTAssertEqual(rangeLabel.sourceText, "0:32–0:38")
-        XCTAssertEqual(rangeLabel.editText, "0:32–0:38 · In cut")
+        XCTAssertEqual(rangeLabel.editText, "0:32–0:38 · Inside a Hard Cut")
+        XCTAssertEqual(rangeLabel.liveText, "Inside a Hard Cut")
     }
 
     func testCueLabelUnaffectedPointHasSourceOnlyEditText() {

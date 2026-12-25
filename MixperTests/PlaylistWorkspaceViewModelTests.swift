@@ -1414,8 +1414,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertTrue(labels[1].isInCut)
         XCTAssertEqual(labels[1].sourceText, "0:03")
         XCTAssertNil(labels[1].effectiveText)
-        XCTAssertEqual(labels[1].editText, "0:03 · In cut")
-        XCTAssertEqual(labels[1].liveText, "In cut")
+        XCTAssertEqual(labels[1].editText, "0:03 · Inside a Hard Cut")
+        XCTAssertEqual(labels[1].liveText, "Inside a Hard Cut")
 
         XCTAssertFalse(labels[2].isInCut)
         XCTAssertEqual(labels[2].sourceText, "0:05")
@@ -1817,6 +1817,29 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
     }
 
 
+    func testAutoNormalizeAndJoinCopy() {
+        XCTAssertEqual(AutoNormalizeCopy.title, "Auto Normalize")
+        XCTAssertEqual(
+            AutoNormalizeCopy.explanation,
+            "Even out volume: matches every Track to about −16 LUFS. Adjust with Volume (Level) if needed."
+        )
+        XCTAssertEqual(JoinMode.crossfade.pickerTitle, "Crossfade")
+        XCTAssertEqual(JoinMode.fadeOutIn.pickerTitle, "Fade out / in")
+        XCTAssertEqual(JoinMode.hardCut.pickerTitle, "No transition (instant)")
+        XCTAssertEqual(
+            JoinMode.crossfade.transitionHint,
+            "Crossfade overlap is trimmed if either Track is cut shorter."
+        )
+        XCTAssertEqual(
+            JoinMode.fadeOutIn.transitionHint,
+            "Playlist wall clock counts both entries without overlap."
+        )
+        XCTAssertEqual(
+            JoinMode.hardCut.transitionHint,
+            "No fade or overlap between the two entries."
+        )
+    }
+
     func testJoinPopoverModesPersistAndValidate() throws {
         let env = try makeEnvironment()
         let trackA = try importTrack(seconds: 4, frequency: 220, into: env)
@@ -2017,7 +2040,7 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         XCTAssertFalse(cueRows[0].label.isInCut)
         XCTAssertEqual(cueRows[1].text, "Inside")
         XCTAssertNil(cueRows[1].tag)
-        XCTAssertEqual(cueRows[1].label.editText, "0:03 · In cut")
+        XCTAssertEqual(cueRows[1].label.editText, "0:03 · Inside a Hard Cut")
         XCTAssertTrue(cueRows[1].label.isInCut)
         XCTAssertNil(cueRows[1].label.effectiveText)
         XCTAssertEqual(cueRows[2].text, "Shifted")
@@ -2031,8 +2054,8 @@ final class PlaylistWorkspaceViewModelTests: XCTestCase {
         let cutRow = try XCTUnwrap(editRows.first { $0.id == cut.id })
         XCTAssertEqual(cutRow.title, "Hard Cut")
         XCTAssertEqual(cutRow.rangeText, "0:02–0:04")
-        XCTAssertEqual(cutRow.statusText, "In cut")
-        XCTAssertEqual(cutRow.detailText, "0:02–0:04 · In cut")
+        XCTAssertEqual(cutRow.statusText, "Inside a Hard Cut")
+        XCTAssertEqual(cutRow.detailText, "0:02–0:04 · Inside a Hard Cut")
         XCTAssertEqual(cutRow.actionTitle, "Restore")
         let wholeRow = try XCTUnwrap(editRows.first { $0.id == wholeLevel.id })
         XCTAssertEqual(wholeRow.title, "Volume (Level)")

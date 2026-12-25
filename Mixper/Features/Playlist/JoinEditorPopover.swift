@@ -21,12 +21,12 @@ struct JoinEditorPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Join")
+            Text("Transition (Join)")
                 .font(.headline)
             Picker("Join type", selection: modeBinding) {
-                Text("Crossfade").tag(JoinMode.crossfade)
-                Text("Fade out / in").tag(JoinMode.fadeOutIn)
-                Text("Hard cut").tag(JoinMode.hardCut)
+                Text(JoinMode.crossfade.pickerTitle).tag(JoinMode.crossfade)
+                Text(JoinMode.fadeOutIn.pickerTitle).tag(JoinMode.fadeOutIn)
+                Text(JoinMode.hardCut.pickerTitle).tag(JoinMode.hardCut)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -55,15 +55,18 @@ struct JoinEditorPopover: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             case .hardCut:
-                Text("Hard cut (0 s)")
+                Text("Starts the next entry immediately with no fade or overlap.")
                     .font(.callout)
-                    .accessibilityLabel("Hard cut, zero seconds")
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Toggle("Beat snap", isOn: beatSnapBinding)
+            Toggle("Snap timing to the beat", isOn: beatSnapBinding)
                 .toggleStyle(.checkbox)
-                .help("Align the Join to the nearest beat")
-                .accessibilityLabel("Beat snap")
+                .help("Optional: moves the Join to the nearest beat when a beat grid is available.")
+            Text("Optional: moves the Join to the nearest beat when a beat grid is available.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Text(hintText)
                 .font(.caption)
@@ -75,14 +78,7 @@ struct JoinEditorPopover: View {
     }
 
     private var hintText: String {
-        switch mode {
-        case .crossfade:
-            return "Crossfade overlap is trimmed if either Track is cut shorter."
-        case .fadeOutIn:
-            return "Playlist wall clock counts both entries without overlap."
-        case .hardCut:
-            return "No fade or overlap between the two entries."
-        }
+        mode.transitionHint
     }
 
     private func durationRow(

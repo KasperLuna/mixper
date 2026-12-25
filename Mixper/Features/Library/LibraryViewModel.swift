@@ -194,13 +194,13 @@ struct PendingTrackDeletion: Identifiable, Equatable {
 
     var message: String {
         var lines = [
-            "The Track is removed from the Track Library and Playlist entries become unavailable tombstones. Audio files are kept and can be restored from Deleted."
+            "The Track is removed from the Track Library and Playlist entries become unavailable. Audio files are kept and can be restored from Deleted."
         ]
         if affectedPlaylists.isEmpty {
             lines.append("No Playlists are affected.")
         } else {
             lines.append(
-                "Affected Playlists (entries become Tombstones): "
+                "Affected Playlists (entries become unavailable): "
                     + affectedPlaylists.map(\.name).joined(separator: ", ")
             )
         }

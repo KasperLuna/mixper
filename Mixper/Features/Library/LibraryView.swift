@@ -374,7 +374,7 @@ struct LibraryView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
                             .foregroundStyle(MixperColors.error.foreground.color)
-                            .help("\(monitor.snapshot.failed) failed analysis job(s)")
+                            .help("Failed analysis: \(monitor.snapshot.failed) Track(s)")
                     }
                 }
             }
@@ -1232,7 +1232,7 @@ private struct InlineBPMCell: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(MixperColors.warning.foreground.color)
-                    .help("Low-confidence BPM — correct inline or in Track Inspector")
+                    .help("Low confidence — enter the BPM you want here or in Track Inspector")
             }
             if row.analysis?.bpmLocked == true {
                 Image(systemName: "lock.fill")
@@ -1248,7 +1248,7 @@ private struct InlineBPMCell: View {
                     .padding(.vertical, 1)
                     .background(palette.surface.color, in: Capsule())
                     .foregroundStyle(palette.foreground.color)
-                    .help("BPM-band match")
+                    .help(matchHelp(match))
             }
         }
         .onAppear(perform: syncDraft)
@@ -1288,6 +1288,13 @@ private struct InlineBPMCell: View {
         switch match {
         case .exact: return MixperColors.success
         case .halved, .doubled: return MixperColors.warning
+        }
+    }
+
+    private func matchHelp(_ match: BeatGrid.FixedBandMatch) -> String {
+        switch match {
+        case .exact: return "Matched the Tempo filter."
+        case .halved, .doubled: return "Matched at half/double tempo."
         }
     }
 }

@@ -76,7 +76,7 @@ struct PlaylistTracklistView: View {
             .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
             HStack(spacing: 8) {
                 Toggle(
-                    "Auto Normalize",
+                    AutoNormalizeCopy.title,
                     isOn: Binding(
                         get: { viewModel.snapshot.playlist.autoNormalize },
                         set: { viewModel.setAutoNormalize($0) }
@@ -84,7 +84,8 @@ struct PlaylistTracklistView: View {
                 )
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .help("Apply automatic loudness gain to each entry")
+                .help(AutoNormalizeCopy.explanation)
+                .accessibilityValue(viewModel.snapshot.playlist.autoNormalize ? "On" : "Off")
                 Text(viewModel.snapshot.playlist.autoNormalize ? "On" : "Off")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -93,6 +94,10 @@ struct PlaylistTracklistView: View {
                     )
                 Spacer(minLength: 0)
             }
+            Text(AutoNormalizeCopy.explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -327,9 +332,11 @@ private struct TracklistRowView: View {
                         .lineLimit(1)
                 }
                 if let gain = row.autoGainDB {
-                    Text("Auto \(String(format: "%+.1f", gain)) dB")
+                    let gainText = String(format: "%+.1f", gain)
+                    Text("Auto \(gainText) dB")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Auto Normalize \(gainText) dB")
                 }
             }
             Spacer(minLength: 4)
@@ -364,7 +371,7 @@ private struct TracklistRowView: View {
         }
         parts.append("effective \(EditTopBand.formatDuration(row.effectiveDuration))")
         if let gain = row.autoGainDB {
-            parts.append("auto gain \(String(format: "%+.1f", gain)) dB")
+            parts.append("Auto Normalize \(String(format: "%+.1f", gain)) dB")
         }
         return parts.joined(separator: ", ")
     }
@@ -508,8 +515,8 @@ private struct JoinChipView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Edit Join: \(accessibleText)")
-            .accessibilityLabel("Edit Join after Track: \(accessibleText)")
+            .help("Edit Transition after Track: \(accessibleText)")
+            .accessibilityLabel("Edit Transition after Track: \(accessibleText)")
             .popover(isPresented: $showingPopover, arrowEdge: .trailing) {
                 JoinEditorPopover(viewModel: viewModel, entryID: entryID)
             }
@@ -540,16 +547,16 @@ private struct JoinChipView: View {
     private var labelText: String {
         switch join.mode {
         case .crossfade:
-            return "Crossfade \(Self.formatSeconds(join.outSeconds))"
+            return "Transition: Crossfade \(Self.formatSeconds(join.outSeconds))"
         case .fadeOutIn:
-            return "Fade out \(Self.formatSeconds(join.outSeconds)) / in \(Self.formatSeconds(join.inSeconds))"
+            return "Transition: Fade out \(Self.formatSeconds(join.outSeconds)) / in \(Self.formatSeconds(join.inSeconds))"
         case .hardCut:
-            return "Hard cut"
+            return "Transition: No transition"
         }
     }
 
     private var accessibleText: String {
-        join.beatSnap ? "\(labelText), beat snap on" : labelText
+        join.beatSnap ? "\(labelText), snap to beat on" : labelText
     }
 
     private var iconName: String {

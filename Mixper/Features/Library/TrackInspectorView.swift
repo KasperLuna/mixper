@@ -7,12 +7,9 @@ struct TrackInspectorView: View {
     @ObservedObject var viewModel: TrackInspectorViewModel
     var onClose: (() -> Void)? = nil
 
-    @State private var titleDraft = ""
-    @State private var artistDraft = ""
-    @State private var genreDraft = ""
-    @State private var bpmDraft = ""
-    @State private var commentDraft = ""
-    @State private var playCountDraft = ""
+    @State private var draft = TrackInspectorDraft(track: nil, analysis: nil)
+    @State private var savedDraft = TrackInspectorDraft(track: nil, analysis: nil)
+    @State private var showsAdvancedAudio = false
     @State private var segmentDraft: SegmentDraft?
     @State private var renameRequest: RenameRequest?
 
@@ -44,12 +41,13 @@ struct TrackInspectorView: View {
                             sharedHint(hint)
                         }
                         metadataSection
-                        curationSection
+                        organizationSection
                         bpmSection
-                        analysisSection
+                        advancedAudioSection
                         waveformSection
                         segmentsSection
                             .id("segments")
+                        saveFooter
                     }
                     .padding(16)
                 }
@@ -67,7 +65,7 @@ struct TrackInspectorView: View {
         }
         .frame(minWidth: 620, idealWidth: 680, minHeight: 620, idealHeight: 720)
         .onChange(of: viewModel.track) { _, _ in syncDrafts() }
-        .onChange(of: viewModel.analysis) { _, _ in syncBPMLater() }
+        .onChange(of: viewModel.analysis) { _, _ in syncDrafts() }
         .onReceive(viewModel.waveformEditor.$selectionDragCompleted) { request in
             handleCompletedDrag(request)
         }
@@ -121,7 +119,7 @@ struct TrackInspectorView: View {
             Spacer()
             if let onClose {
                 Button("Done", action: onClose)
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.bordered)
             }
         }
         .padding(.horizontal, 16)
@@ -178,39 +176,34 @@ struct TrackInspectorView: View {
                     Text("Title")
                         .foregroundStyle(.secondary)
                         .gridColumnAlignment(.trailing)
-                    TextField("Title", text: $titleDraft)
+                    TextField("Title", text: $draft.title)
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit(saveMetadata)
+                        .onSubmit(saveAllChanges)
                         .accessibilityLabel("Track title")
                 }
                 GridRow {
                     Text("Artist")
                         .foregroundStyle(.secondary)
-                    TextField("Artist", text: $artistDraft)
+                    TextField("Artist", text: $draft.artist)
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit(saveMetadata)
+                        .onSubmit(saveAllChanges)
                         .accessibilityLabel("Track artist")
                 }
                 GridRow {
                     Text("Genre")
                         .foregroundStyle(.secondary)
-                    TextField("Genre", text: $genreDraft)
+                    TextField("Genre", text: $draft.genre)
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit(saveMetadata)
+                        .onSubmit(saveAllChanges)
                         .accessibilityLabel("Track genre")
                 }
             }
-            HStack {
-                if let track = viewModel.track {
-                    Text("Source: \(track.sourcePath.lastPathComponent)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer()
-                Button("Save Metadata", action: saveMetadata)
-                    .disabled(viewModel.track == nil)
+            if let track = viewModel.track {
+                Text("Source: \(track.sourcePath.lastPathComponent)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Text("Metadata edits are stored in the app database only and never modify the source audio file.")
                 .font(.caption2)
@@ -218,11 +211,11 @@ struct TrackInspectorView: View {
         }
     }
 
-    // MARK: - Curation
+    // MARK: - Organization & Notes
 
-    private var curationSection: some View {
+    private var organizationSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Curation")
+            Text("Organization & Notes")
                 .font(.headline)
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 GridRow {
@@ -248,55 +241,39 @@ struct TrackInspectorView: View {
                 GridRow {
                     Text("Comments")
                         .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 6) {
-                        TextEditor(text: $commentDraft)
-                            .font(.callout)
-                            .frame(minHeight: 64)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
-                            )
-                            .accessibilityLabel("Track comments")
-                        HStack {
-                            Spacer()
-                            Button("Save Comment") {
-                                viewModel.updateComment(commentDraft)
-                            }
-                            .disabled(viewModel.track == nil)
-                        }
-                    }
+                    TextEditor(text: $draft.comment)
+                        .font(.callout)
+                        .frame(minHeight: 64)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                        )
+                        .accessibilityLabel("Track comments")
                 }
                 GridRow {
                     Text("Play count")
                         .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        TextField("0", text: $playCountDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 80)
-                            .onSubmit(commitPlayCount)
-                            .accessibilityLabel("Play count")
-                        Button("Apply") {
-                            commitPlayCount()
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            TextField("0", text: $draft.playCountText)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 80)
+                                .onSubmit(saveAllChanges)
+                                .accessibilityLabel("Play count")
+                            Button("Reset") {
+                                draft.playCountText = "0"
+                            }
+                            .disabled(viewModel.track == nil)
                         }
-                        Button("Reset") {
-                            playCountDraft = "0"
-                            viewModel.resetPlayCount()
+                        if isPlayCountInvalid {
+                            Text("Play count must be a whole number.")
+                                .font(.caption)
+                                .foregroundStyle(MixperColors.error.foreground.color)
                         }
-                        .disabled(viewModel.track == nil)
                     }
                 }
             }
         }
-    }
-
-    private func commitPlayCount() {
-        let trimmed = playCountDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Int(trimmed) else {
-            playCountDraft = String(viewModel.track?.playCount ?? 0)
-            return
-        }
-        viewModel.setPlayCount(value)
-        playCountDraft = String(viewModel.track?.playCount ?? 0)
     }
 
     // MARK: - BPM
@@ -308,9 +285,10 @@ struct TrackInspectorView: View {
                     .font(.headline)
                 Spacer()
                 if viewModel.isManualBPMLocked {
-                    Label("Manual lock", systemImage: "lock.fill")
+                    Label("Manual BPM (locked)", systemImage: "lock.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .help("This BPM was entered by you and stays fixed during re-analysis.")
                         .accessibilityLabel("Manual BPM lock")
                 }
             }
@@ -322,9 +300,10 @@ struct TrackInspectorView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     confidenceBadge
                     if viewModel.isOctaveAmbiguous {
-                        Label("Octave ambiguous", systemImage: "exclamationmark.triangle.fill")
+                        Label("BPM may be double or half", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(MixperColors.warning.foreground.color)
+                            .help("Mixper found a tempo that could be half or double. Enter the BPM you want under Set BPM.")
                     }
                     if viewModel.isLowConfidence {
                         Label("Low confidence — verify or correct", systemImage: "exclamationmark.triangle.fill")
@@ -335,25 +314,34 @@ struct TrackInspectorView: View {
                 Spacer()
             }
 
-            HStack(spacing: 8) {
-                Text("Manual correction")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                TextField("BPM", text: $bpmDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 90)
-                    .onSubmit(commitManualBPM)
-                    .accessibilityLabel("Manual BPM")
-                Button("Apply BPM", action: commitManualBPM)
-                    .disabled(Double(bpmDraft.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
-                if let detected = viewModel.analysis?.bpmDetected {
-                    Text("Detected \(formatBPM(detected))")
-                        .font(.caption)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("Set BPM")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                    TextField("BPM", text: $draft.bpmText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 90)
+                        .onSubmit(saveAllChanges)
+                        .accessibilityLabel("BPM")
+                    if let detected = viewModel.analysis?.bpmDetected {
+                        Text("Measured by Mixper \(formatBPM(detected))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let tag = viewModel.analysis?.bpmTag {
+                        Text("From file tag \(formatBPM(tag))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                if let tag = viewModel.analysis?.bpmTag {
-                    Text("Tag \(formatBPM(tag))")
+                if isBPMInvalid {
+                    Text("BPM must be a number above 0.")
                         .font(.caption)
+                        .foregroundStyle(MixperColors.error.foreground.color)
+                } else {
+                    Text("Saved with Save Changes.")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -373,12 +361,12 @@ struct TrackInspectorView: View {
     }
 
     private var bpmStateLabel: String? {
-        guard let analysis = viewModel.analysis else { return "No analysis yet" }
+        guard let analysis = viewModel.analysis else { return "Not analyzed yet" }
         switch analysis.bpmState {
         case .unmeasured:
-            return "Unmeasured"
+            return "Not analyzed yet"
         case .noBPM:
-            return "No BPM"
+            return "BPM: none found"
         case let .measured(confidence):
             switch confidence {
             case .high: return "High confidence"
@@ -388,54 +376,74 @@ struct TrackInspectorView: View {
         }
     }
 
-    // MARK: - Analysis values
+    // MARK: - Advanced audio details
 
-    private var analysisSection: some View {
+    private var advancedAudioSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Analysis Values")
-                .font(.headline)
-            if viewModel.analysis == nil {
-                Text("No analysis yet. Values appear after the Analysis Queue finishes.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow {
-                        Text("Integrated loudness")
+            Text("Mixper sets playback level automatically to keep Tracks consistent. Open Advanced audio details to see the measured numbers.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup(isExpanded: $showsAdvancedAudio) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if viewModel.analysis == nil {
+                        Text("No analysis yet. It appears after the Analysis Queue finishes.")
+                            .font(.callout)
                             .foregroundStyle(.secondary)
-                        Text(formatLUFS(viewModel.analysis?.integratedLUFS))
-                            .monospacedDigit()
-                    }
-                    GridRow {
-                        Text("True peak")
-                            .foregroundStyle(.secondary)
-                        Text(formatDBTP(viewModel.analysis?.truePeakDBTP))
-                            .monospacedDigit()
-                    }
-                    GridRow {
-                        Text("Applied gain")
-                            .foregroundStyle(.secondary)
-                        Text(formatGain(viewModel.analysis?.appliedGainDB))
-                            .monospacedDigit()
-                    }
-                    if let shortfall = viewModel.analysis?.loudnessShortfallLU, shortfall > 0 {
-                        GridRow {
-                            Text("Loudness shortfall")
-                                .foregroundStyle(.secondary)
-                            Text(String(format: "%.1f LU", shortfall))
-                                .monospacedDigit()
-                                .foregroundStyle(MixperColors.warning.foreground.color)
+                    } else {
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                            GridRow {
+                                Text("Integrated loudness")
+                                    .foregroundStyle(.secondary)
+                                Text(formatLUFS(viewModel.analysis?.integratedLUFS))
+                                    .monospacedDigit()
+                            }
+                            GridRow {
+                                Text("True peak")
+                                    .foregroundStyle(.secondary)
+                                Text(formatDBTP(viewModel.analysis?.truePeakDBTP))
+                                    .monospacedDigit()
+                            }
+                            GridRow {
+                                Text("Applied gain")
+                                    .foregroundStyle(.secondary)
+                                Text(formatGain(viewModel.analysis?.appliedGainDB))
+                                    .monospacedDigit()
+                            }
+                            if let shortfall = viewModel.analysis?.loudnessShortfallLU, shortfall > 0 {
+                                GridRow {
+                                    Text("Loudness shortfall")
+                                        .foregroundStyle(.secondary)
+                                    Text(String(format: "%.1f LU", shortfall))
+                                        .monospacedDigit()
+                                        .foregroundStyle(MixperColors.warning.foreground.color)
+                                }
+                            }
+                            if viewModel.analysis?.peakLimited == true {
+                                GridRow {
+                                    Text("Peak limited")
+                                        .foregroundStyle(.secondary)
+                                    Label("Capped by true-peak ceiling", systemImage: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(MixperColors.warning.foreground.color)
+                                }
+                            }
                         }
-                    }
-                    if viewModel.analysis?.peakLimited == true {
-                        GridRow {
-                            Text("Peak limited")
-                                .foregroundStyle(.secondary)
-                            Label("Capped by true-peak ceiling", systemImage: "exclamationmark.triangle.fill")
-                                .foregroundStyle(MixperColors.warning.foreground.color)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Integrated loudness: overall volume (LUFS).")
+                            Text("True peak: loudest moment (dBTP).")
+                            Text("Applied gain: Auto Normalize adjustment.")
+                            Text("Loudness shortfall: how much louder it would need to be to match the target.")
+                            Text("Peak limited: capped to prevent clipping.")
                         }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .padding(.top, 6)
+            } label: {
+                Text("Advanced audio details")
+                    .font(.subheadline.weight(.semibold))
             }
         }
     }
@@ -528,7 +536,7 @@ struct TrackInspectorView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("New Segment")
                     .font(.headline)
-                Text("\(formatTime(range.start)) – \(formatTime(range.end)) (source time)")
+                Text("\(formatTime(range.start)) – \(formatTime(range.end)) (original track time)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 TextField(
@@ -649,38 +657,78 @@ struct TrackInspectorView: View {
 
     // MARK: - Actions / syncing
 
-    private func syncDrafts() {
-        titleDraft = viewModel.track?.title ?? ""
-        artistDraft = viewModel.track?.artist ?? ""
-        genreDraft = viewModel.track?.genre ?? ""
-        commentDraft = viewModel.track?.comment ?? ""
-        playCountDraft = String(viewModel.track?.playCount ?? 0)
-        syncBPMLater()
+    private var isPlayCountInvalid: Bool {
+        viewModel.track != nil && draft.parsedPlayCount == nil
     }
 
-    private func syncBPMLater() {
-        if let bpm = viewModel.effectiveBPM {
-            bpmDraft = formatBPM(bpm)
+    private var isBPMInvalid: Bool {
+        let trimmed = draft.bpmText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && draft.parsedBPM == nil
+    }
+
+    private var hasInvalidDraft: Bool {
+        draft.parsedPlayCount == nil || isBPMInvalid
+    }
+
+    @ViewBuilder
+    private var saveFooter: some View {
+        if draft.hasUnsavedChanges(comparedTo: savedDraft) {
+            HStack(spacing: 10) {
+                Text("Unsaved changes")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(MixperColors.warning.foreground.color)
+                Spacer(minLength: 0)
+                Button("Save Changes", action: saveAllChanges)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.track == nil || hasInvalidDraft)
+            }
         } else {
-            bpmDraft = ""
+            Text("All changes saved")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
-    private func saveMetadata() {
-        viewModel.saveMetadata(
-            title: titleDraft,
-            artist: artistDraft,
-            genre: genreDraft
+    private func syncDrafts() {
+        let synced = TrackInspectorDraft(
+            track: viewModel.track,
+            analysis: viewModel.analysis
         )
+        draft = synced
+        savedDraft = synced
     }
 
-    private func commitManualBPM() {
-        let trimmed = bpmDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Double(trimmed), value.isFinite, value > 0 else {
-            syncBPMLater()
-            return
+    private func saveAllChanges() {
+        guard viewModel.track != nil else { return }
+        guard draft.parsedPlayCount != nil, !isBPMInvalid else { return }
+
+        let metadataChanged = draft.title != savedDraft.title
+            || draft.artist != savedDraft.artist
+            || draft.genre != savedDraft.genre
+        if metadataChanged {
+            viewModel.saveMetadata(
+                title: draft.title,
+                artist: draft.artist,
+                genre: draft.genre
+            )
         }
-        viewModel.setManualBPM(value)
+        if draft.comment != savedDraft.comment {
+            viewModel.updateComment(draft.comment)
+        }
+        if draft.playCountText != savedDraft.playCountText,
+           let playCount = draft.parsedPlayCount {
+            viewModel.setPlayCount(playCount)
+        }
+        if draft.bpmText != savedDraft.bpmText,
+           let bpm = draft.parsedBPM {
+            viewModel.setManualBPM(bpm)
+        }
+        let synced = TrackInspectorDraft(
+            track: viewModel.track,
+            analysis: viewModel.analysis
+        )
+        draft = synced
+        savedDraft = synced
     }
 
     private func handleCompletedDrag(_ request: SelectionRequest?) {

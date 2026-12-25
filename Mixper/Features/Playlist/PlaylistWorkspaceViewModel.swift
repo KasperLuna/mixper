@@ -2184,9 +2184,9 @@ final class PlaylistWorkspaceViewModel: ObservableObject {
                     edit: edit,
                     title: "Hard Cut",
                     rangeText: rangeText,
-                    statusText: "In cut",
+                    statusText: "Inside a Hard Cut",
                     gainText: nil,
-                    detailText: "\(rangeText) · In cut",
+                    detailText: "\(rangeText) · Inside a Hard Cut",
                     actionTitle: "Restore"
                 )
             case .level:

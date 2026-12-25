@@ -12,6 +12,29 @@ enum JoinMode: String, Codable, Equatable {
     case hardCut
 }
 
+extension JoinMode {
+    var pickerTitle: String {
+        switch self {
+        case .crossfade: return "Crossfade"
+        case .fadeOutIn: return "Fade out / in"
+        case .hardCut: return "No transition (instant)"
+        }
+    }
+
+    var transitionHint: String {
+        switch self {
+        case .crossfade: return "Crossfade overlap is trimmed if either Track is cut shorter."
+        case .fadeOutIn: return "Playlist wall clock counts both entries without overlap."
+        case .hardCut: return "No fade or overlap between the two entries."
+        }
+    }
+}
+
+enum AutoNormalizeCopy {
+    static let title = "Auto Normalize"
+    static let explanation = "Even out volume: matches every Track to about −16 LUFS. Adjust with Volume (Level) if needed."
+}
+
 struct Join: Equatable {
     var mode: JoinMode
     var outSeconds: Double

@@ -341,7 +341,7 @@ enum PlaylistTiming {
 
         let editText: String
         if isInCut {
-            editText = "\(sourceText) · In cut"
+            editText = "\(sourceText) · Inside a Hard Cut"
         } else if let effectiveText, effectiveText != sourceText {
             editText = "\(sourceText) → effective \(effectiveText)"
         } else {
@@ -353,7 +353,7 @@ enum PlaylistTiming {
             effectiveText: effectiveText,
             isInCut: isInCut,
             editText: editText,
-            liveText: effectiveText ?? "In cut"
+            liveText: effectiveText ?? "Inside a Hard Cut"
         )
     }
 
